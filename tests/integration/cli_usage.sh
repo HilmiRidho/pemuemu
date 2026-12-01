@@ -22,6 +22,12 @@ done
 "$P" --version >"$T/out" 2>&1 || fail "--version failed"
 grep -q '^pemu [0-9]' "$T/out" || fail "--version: $(cat "$T/out")"
 
+# ---- every option the help lists is accepted by login (the rootfs is missing here, so it ends at the lookup, exit 1, never "unknown option") ----
+for o in --host-shm --host-ipc --kill-on-exit --no-root-id --no-default-binds -l -strace -nojit; do
+    "$P" login nosuchrootfs $o >"$T/out" 2>"$T/err"; rc=$?
+    [ $rc = 1 ] && grep -q "not found" "$T/err" || fail "pemu login NAME $o: want 'rootfs not found' (exit 1), got exit $rc: $(cat "$T/err")"
+done
+
 # ---- a mistake: one diagnosis and the hint, nothing on stdout, exit 2 ----
 while IFS= read -r a; do
     "$P" $a >"$T/out" 2>"$T/err"; rc=$?
