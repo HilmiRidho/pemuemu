@@ -1,0 +1,341 @@
+/* src/guest/x86_64/linux/image_syscalls.inc.h - guest x86_64 syscalls on the image rootfs (pemu --img).  Fragment of the Linux layer. SPDX-License-Identifier: Apache-2.0
+ *
+ * img_sys() runs first in core_sys() when the rootfs is an image (src/proot/image_rootfs.inc.h).  It answers, with pv_* (image_vfs.inc.h), every
+ * call that
+ *   - names a path the image serves.  path_r() turns such a path into the pseudo host path IMG_PFX + canonical guest path; /proc, /dev,
+ *     /sys and -b binds still come out as real host paths and are not handled here (return 0: the host code below takes them);
+ *   - works on an fd that is an image file (a placeholder: vfs_rec() reads its record; anything else is a host fd and returns 0).
+ * Returns 1 and sets *res when it handled the call, 0 to let the normal translation run.
+ *
+ * Known limits (each answers with the errno a file system without the feature would give):
+ *   - mmap: the guest gets a copy of the file (pis_snap): MAP_PRIVATE and read-only MAP_SHARED work; a writable MAP_SHARED is ENODEV;
+ *   - extended attributes: user.*, trusted.*, security.* are kept in the ext2 EA block (extfs.inc.h); system.* (POSIX ACLs) is ENODATA / EOPNOTSUPP;
+ *     inotify: ENOSYS; mknod of a device by a non-fake root: EPERM; flock and POSIX record locks answer "got it" without locking;
+ *   - O_TMPFILE works (an unnamed file; linkat with AT_EMPTY_PATH or /proc/self/fd/N names it); fallocate PUNCH_HOLE / ZERO_RANGE free blocks, plain
+ *     fallocate and KEEP_SIZE only move the size; SEEK_DATA / SEEK_HOLE read the block map; FS_IOC_GETFLAGS / SETFLAGS (chattr +i / +a are enforced);
+ *   - no permission checks beyond what the guest's own ids give: the image is the guest's file system and the host user owns the file. */
+#ifndef IMG_SYS_H
+#define IMG_SYS_H
+#define PIS_MAXIO 0x7ffff000L
+struct pis_iov { void *b; u64 l; };
+
+/* a guest path -> 1: the image serves it (gc = canonical guest path), 0: not ours (or no path), < 0: -errno */
+static long pis_res(long dfd, const char *p, int follow, char *gc, unsigned rf) {
+    char host[PEMU_HP];
+    if (!p || !*p) return 0;
+    long r = path_r(dfd, p, follow, host, sizeof host, gc, rf);
+    if (r < 0) return r;
+    return r == 0 && img_is(host);
+}
+/* two paths (rename, link): both ours -> 1, none -> 0, one of each -> -EXDEV */
+static long pis_res2(long d1, const char *p1, int f1, char *g1, long d2, const char *p2, int f2, char *g2) {
+    long a = pis_res(d1, p1, f1, g1, 0); if (a < 0) return a;
+    long b = pis_res(d2, p2, f2, g2, 0); if (b < 0) return b;
+    return a && b ? 1 : (!a && !b ? 0 : -EXDEV);
+}
+
+/* ---- reading and writing: an fd that is an image file or a host fd (sendfile / copy_file_range between the two) */
+static long pis_rd(long fd, void *b, size_t n, int64_t off) {
+    struct vfs_rec rc; if (vfs_rec(fd, &rc)) return vfs_read(fd, b, n, off);
+    return off >= 0 ? hs(HOP_pread64, fd, (long) b, (long) n, (long) off, 0, 0) : hs(HOP_read, fd, (long) b, (long) n, 0, 0, 0);
+}
+static long pis_wr(long fd, const void *b, size_t n) {
+    struct vfs_rec rc; if (vfs_rec(fd, &rc)) return vfs_write(fd, b, n, -1);
+    return hs(HOP_write, fd, (long) b, (long) n, 0, 0, 0);
+}
+/* readv / writev / preadv / pwritev.  off < 0: at the file position */
+static long pis_vec(long fd, const struct pis_iov *v, u64 cnt, int64_t off, int wr) {
+    if (cnt > 1024) return -EINVAL;
+    long tot = 0;
+    for (u64 i = 0; i < cnt; i++) {
+        if (!v[i].l) continue;
+        size_t l = v[i].l; if (l > (size_t) (PIS_MAXIO - tot)) l = (size_t) (PIS_MAXIO - tot);
+        int64_t o = off < 0 ? -1 : off + tot;
+        long r = wr ? vfs_write(fd, v[i].b, l, o) : vfs_read(fd, v[i].b, l, o);
+        if (r < 0) return tot ? tot : r;
+        tot += r;
+        if ((size_t) r < v[i].l || tot >= PIS_MAXIO) break;
+    }
+    return tot;
+}
+/* sendfile (in -> out, at *off when given) and copy_file_range: at least one side is an image file */
+static long pis_copy(long in, int64_t *ioff, long out, int64_t *ooff, size_t len) {
+    static __thread unsigned char buf[65536]; long tot = 0;
+    struct vfs_rec rc; if (ooff && !vfs_rec(out, &rc)) return -EINVAL;      /* an explicit output offset is only supported on image files */
+    while ((size_t) tot < len) {
+        size_t n = len - (size_t) tot; if (n > sizeof buf) n = sizeof buf;
+        long r = pis_rd(in, buf, n, ioff ? *ioff + tot : -1);
+        if (r < 0) return tot ? tot : r;
+        if (r == 0) break;
+        long w = ooff ? vfs_write(out, buf, (size_t) r, *ooff + tot) : pis_wr(out, buf, (size_t) r);
+        if (w < 0) return tot ? tot : w;
+        tot += w;
+        if (w < r) break;
+    }
+    if (ioff) *ioff += tot;
+    if (ooff) *ooff += tot;
+    return tot;
+}
+
+/* ---- mmap: a memfd that holds the pages [off, off + len) of the file, at the same offsets (the rest is a hole); the caller maps it and closes it */
+static long pis_snap(const struct vfs_rec *rc, u64 off, u64 len) {
+    struct img_st st; long r = img_stat(rc->ino, &st); if (r < 0) return r;
+    if (S_ISDIR(st.mode)) return -ENODEV;
+    if (!S_ISREG(st.mode)) return -ENODEV;
+    if ((rc->flags & O_ACCMODE) == O_WRONLY || (rc->flags & O_PATH)) return -EACCES;
+    long m = hs(HOP_memfd_create, (long) "imgfs-map", 1 /* MFD_CLOEXEC */, 0, 0, 0, 0); if (m < 0) return m;
+    if ((r = hs(HOP_ftruncate, m, (long) st.size, 0, 0, 0, 0)) < 0) { hs(HOP_close, m, 0, 0, 0, 0, 0); return r; }
+    u64 lo = off & ~4095ULL, hi = (off + len + 4095) & ~4095ULL;
+    if (hi > st.size) hi = st.size;
+    static __thread unsigned char chunk[65536];
+    for (u64 o = lo; o < hi; ) {
+        size_t want = hi - o < sizeof chunk ? (size_t) (hi - o) : sizeof chunk;
+        long n = img_read(rc->ino, o, chunk, want);
+        if (n <= 0) { if (n < 0 || o < hi) { hs(HOP_close, m, 0, 0, 0, 0, 0); return n < 0 ? n : -EIO; } break; }
+        for (size_t i = 0; i < (size_t) n; ) {                                  /* a page of zeros stays a hole */
+            size_t pc = (size_t) n - i < 4096 ? (size_t) n - i : 4096; int z = 1;
+            for (size_t k = 0; k < pc; k++) if (chunk[i + k]) { z = 0; break; }
+            if (!z) { long w = hs(HOP_pwrite64, m, (long) (chunk + i), (long) pc, (long) (o + i), 0, 0); if (w != (long) pc) { hs(HOP_close, m, 0, 0, 0, 0, 0); return w < 0 ? w : -EIO; } }
+            i += pc;
+        }
+        o += (u64) n;
+    }
+    return m;
+}
+
+/* ---- timestamps.  kind 0: now, 1: struct timespec[2] (UTIME_NOW / UTIME_OMIT), 2: struct timeval[2], 3: struct utimbuf */
+static long pis_utime(uint32_t ino, int kind, const void *t) {
+    uint32_t now = (uint32_t) time(NULL), a = now, m = now; int sa = 1, sm = 1, ex = 0;   /* ex: a time given explicitly (owner only), not "now" */
+    const s64 *q = (const s64*) t;
+    if (kind && !q) kind = 0;
+    if (kind == 1) {
+        for (int i = 0; i < 2; i++) {
+            s64 ns = q[2 * i + 1]; uint32_t v = (uint32_t) q[2 * i]; int skip = 0, use = 1;
+            if (ns == ((1L << 30) - 1)) use = 0;                              /* UTIME_NOW */
+            else if (ns == ((1L << 30) - 2)) skip = 1;                        /* UTIME_OMIT */
+            else if (ns < 0 || ns > 999999999L) return -EINVAL;
+            if (!skip && use) ex = 1;
+            if (i == 0) { sa = !skip; if (use) a = v; } else { sm = !skip; if (use) m = v; }
+        }
+    } else if (kind == 2) { a = (uint32_t) q[0]; m = (uint32_t) q[2]; ex = 1; }
+    else if (kind == 3) { a = (uint32_t) q[0]; m = (uint32_t) q[1]; ex = 1; }
+    unsigned mask = (sa ? 8u : 0) | (sm ? 16u : 0);
+    if (!mask) return 0;
+    long pr = vfs_utime_perm(ino, ex); if (pr < 0) return pr;
+    return img_setattr(ino, mask, 0, 0, 0, a, m);
+}
+
+/* x86_64 struct statfs (120 bytes) of the image: ext2 */
+static long pis_fill_statfs(u8 *b) {
+    struct img_sf sf; memset(&sf, 0, sizeof sf); memset(b, 0, 120);
+    long e = img_statfs(&sf); if (e != 0) return e;                                  /* -EIO etc.: do not report an empty file system as success */
+    uint64_t bav = sf.bfree > sf.rblocks ? sf.bfree - sf.rblocks : 0;                  /* f_bavail excludes the blocks reserved for root */
+    *(s64*) (b + 0) = 0xEF53; *(s64*) (b + 8) = (s64) sf.bsize; *(s64*) (b + 16) = (s64) sf.blocks; *(s64*) (b + 24) = (s64) sf.bfree; *(s64*) (b + 32) = (s64) bav;
+    *(s64*) (b + 40) = (s64) sf.files; *(s64*) (b + 48) = (s64) sf.ffree; *(s64*) (b + 64) = 255; *(s64*) (b + 72) = (s64) sf.bsize;
+    return 0;
+}
+
+/* fcntl on an image fd: the guest's status flags live in the record (the memfd under it has its own) */
+static long pis_fcntl(long fd, u64 cmd, u64 arg, const struct vfs_rec *rc, int *handled) {
+    *handled = 1;
+    if (cmd == F_GETFL) return fl_h2g((long) (rc->flags & (O_ACCMODE | O_APPEND | O_NONBLOCK | O_PATH | O_NOATIME | O_DSYNC | O_DIRECT)));
+    if (cmd == F_SETFL) {
+        uint32_t keep = O_APPEND | O_NONBLOCK, nf = (rc->flags & ~keep) | ((uint32_t) fl_g2h((long) arg) & keep);
+        hs(HOP_pwrite64, fd, (long) &nf, 4, (long) offsetof(struct vfs_rec, flags), 0, 0);
+        return 0;
+    }
+    /* POSIX record locks (apt, dpkg, useradd/lckpwdf): the memfd under the fd is private to each open, so a host lock would only fail (EACCES) or
+     * mean nothing.  Like flock below, answer "got it": F_SETLK / F_SETLKW / F_OFD_SETLK(W) succeed, F_GETLK / F_OFD_GETLK report "no conflict". */
+    if (cmd == 6 || cmd == 7 || cmd == 37 || cmd == 38) return 0;
+    if (cmd == 5 || cmd == 36) { short t = 2 /* F_UNLCK */; return guest_copy(1, (void*) arg, &t, 2) < 0 ? -EFAULT : 0; }
+    *handled = 0; return 0;
+}
+
+static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *res) {
+#define RET(x) do { *res = (x); return 1; } while (0)
+#define FD(a) do { if (!vfs_rec((int) (a), &rc)) return 0; } while (0)
+#define PATH(dfd, p, fol, rf) do { r = pis_res((long) (dfd), (const char*) (p), (fol), gc, (rf)); if (r < 0) RET(r); if (r == 0) return 0; } while (0)
+    struct vfs_rec rc; char gc[PATH_MAX], g2[PATH_MAX]; long r; uint32_t ino; struct img_st st;
+    const uint32_t uid = img_uid(), gid = img_gid();
+    switch (n) {
+    /* ---- fd I/O */
+    case 0:  FD(a0); RET(vfs_read((int) a0, (void*) a1, a2 > (u64) PIS_MAXIO ? (size_t) PIS_MAXIO : (size_t) a2, -1));
+    case 1:  FD(a0); RET(vfs_write((int) a0, (const void*) a1, a2 > (u64) PIS_MAXIO ? (size_t) PIS_MAXIO : (size_t) a2, -1));
+    case 17: FD(a0); if ((s64) a3 < 0) RET(-EINVAL); RET(vfs_read((int) a0, (void*) a1, a2 > (u64) PIS_MAXIO ? (size_t) PIS_MAXIO : (size_t) a2, (int64_t) a3));
+    case 18: FD(a0); if ((s64) a3 < 0) RET(-EINVAL); RET(vfs_write((int) a0, (const void*) a1, a2 > (u64) PIS_MAXIO ? (size_t) PIS_MAXIO : (size_t) a2, (int64_t) a3));
+    case 19: FD(a0); RET(pis_vec((int) a0, (const struct pis_iov*) a1, a2, -1, 0));
+    case 20: FD(a0); RET(pis_vec((int) a0, (const struct pis_iov*) a1, a2, -1, 1));
+    case 295: FD(a0); if ((s64) a3 < 0) RET(-EINVAL); RET(pis_vec((int) a0, (const struct pis_iov*) a1, a2, (int64_t) a3, 0));
+    case 296: FD(a0); if ((s64) a3 < 0) RET(-EINVAL); RET(pis_vec((int) a0, (const struct pis_iov*) a1, a2, (int64_t) a3, 1));
+    case 327: FD(a0); RET(pis_vec((int) a0, (const struct pis_iov*) a1, a2, (s64) a3 < 0 ? -1 : (int64_t) a3, 0));        /* preadv2 / pwritev2: offset -1 = current position */
+    case 328: FD(a0); RET(pis_vec((int) a0, (const struct pis_iov*) a1, a2, (s64) a3 < 0 ? -1 : (int64_t) a3, 1));
+    case 8:  FD(a0); RET(vfs_lseek((int) a0, (int64_t) a1, (int) a2));
+    case 217: FD(a0); RET(vfs_getdents64((int) a0, (void*) a1, (size_t) a2));
+    case 77: FD(a0); RET(vfs_ftruncate((int) a0, (uint64_t) a1));
+    case 285: FD(a0);                                                                                /* fallocate: holes and growing (img_falloc) */
+              if ((s64) a2 < 0 || (s64) a3 <= 0) RET(-EINVAL);
+              if ((rc.flags & O_ACCMODE) == O_RDONLY || (rc.flags & O_PATH)) RET(-EBADF);
+              RET(img_falloc(rc.ino, (int) a1, a2, a3));
+    case 74: case 75: case 277: FD(a0); (void) img_fsync(); RET(0);
+    case 221: case 187: FD(a0); RET(0);                                                              /* fadvise64, readahead */
+    case 73: FD(a0); RET(0);                                                                         /* flock */
+    case 91: FD(a0); RET(vfs_chmod_ino(rc.ino, (uint32_t) a1 & 07777));
+    case 93: FD(a0); RET(vfs_chown_ino(rc.ino, (uint32_t) a1, (uint32_t) a2));
+    case 5:  { FD(a0); u8 *o = (u8*) a1; if ((r = img_stat(rc.ino, &st)) < 0) RET(r); vfs_fill_stat(o, &st); RET(0); }
+    case 138: FD(a0); RET(pis_fill_statfs((u8*) a1));
+    case 72: { FD(a0); int h; r = pis_fcntl((int) a0, a1, a2, &rc, &h); if (h) RET(r); return 0; }
+    case 16: FD(a0);                                                                                 /* ioctl on an image file */
+             if ((u32) a1 == 0x541B) {                                                               /* FIONREAD */
+                 if ((r = img_stat(rc.ino, &st)) < 0) RET(r);
+                 long pos = vfs_pos((int) a0); *(int*) a2 = (S_ISREG(st.mode) && pos >= 0 && (u64) pos < st.size) ? (int) (st.size - (u64) pos) : 0; RET(0);
+             }
+             if ((u32) a1 == 0x80086601) { uint32_t fl; if ((r = vfs_getflags(rc.ino, &fl)) < 0) RET(r); *(int*) a2 = (int) fl; RET(0); }          /* FS_IOC_GETFLAGS (lsattr) */
+             if ((u32) a1 == 0x40086602) { if (rc.flags & O_PATH) RET(-EBADF); RET(vfs_setflags(rc.ino, (uint32_t) *(int*) a2)); }                  /* FS_IOC_SETFLAGS (chattr) */
+             if ((u32) a1 == 0x80087601) { uint32_t g = 0; if ((r = img_getgen(rc.ino, &g)) < 0) RET(r); *(int*) a2 = (int) g; RET(0); }                /* FS_IOC_GETVERSION */
+             if ((u32) a1 == 2) { *(int*) a2 = (int) imgfs.bs; RET(0); }                                                                           /* FIGETBSZ */
+             RET(-ENOTTY);
+    case 40: { /* sendfile(out, in, off*, count) */
+               struct vfs_rec r2; int io = vfs_rec((int) a1, &rc), oo = vfs_rec((int) a0, &r2);
+               if (!io && !oo) return 0;
+               int64_t off = 0; if (a2) off = *(s64*) a2;
+               long k = pis_copy((int) a1, a2 ? &off : NULL, (int) a0, NULL, a3 > (u64) PIS_MAXIO ? (size_t) PIS_MAXIO : (size_t) a3);
+               if (a2 && k >= 0) *(s64*) a2 = off;
+               RET(k); }
+    case 326: { /* copy_file_range(in, off_in*, out, off_out*, len, flags) */
+                struct vfs_rec r2; int io = vfs_rec((int) a0, &rc), oo = vfs_rec((int) a2, &r2);
+                if (!io && !oo) return 0;
+                if (a5) RET(-EINVAL);
+                int64_t oi = a1 ? *(s64*) a1 : 0, oc = a3 ? *(s64*) a3 : 0;
+                long k = pis_copy((int) a0, a1 ? &oi : NULL, (int) a2, a3 ? &oc : NULL, a4 > (u64) PIS_MAXIO ? (size_t) PIS_MAXIO : (size_t) a4);
+                if (k >= 0) { if (a1) *(s64*) a1 = oi; if (a3) *(s64*) a3 = oc; }
+                RET(k); }
+    case 81: { FD(a0); char g[PATH_MAX];                                                             /* fchdir */
+               if ((r = img_fd2g((int) a0, g)) < 0) RET(r);
+               vfs_cwd = rc.ino; core_lock(); strcpy(core_cwd, g); core_unlock(); RET(0); }
+    /* extended attributes of an open file: fsetxattr / fgetxattr / flistxattr / fremovexattr (an O_PATH fd is EBADF) */
+    case 190: FD(a0); if (rc.flags & O_PATH) RET(-EBADF); if (a3 > 65536) RET(-E2BIG); if (a3 && !a2) RET(-EFAULT);
+              RET(vfs_xset(rc.ino, (const char*) a1, (const void*) a2, (size_t) a3, (int) a4));
+    case 193: FD(a0); if (rc.flags & O_PATH) RET(-EBADF); RET(vfs_xget(rc.ino, (const char*) a1, (void*) a2, (size_t) a3));
+    case 196: FD(a0); if (rc.flags & O_PATH) RET(-EBADF); RET(vfs_xlist(rc.ino, (char*) a1, (size_t) a2));
+    case 199: FD(a0); if (rc.flags & O_PATH) RET(-EBADF); RET(vfs_xremove(rc.ino, (const char*) a1));
+
+    /* ---- mmap */
+    case 9: {
+        if (a3 & 0x20 /* MAP_ANONYMOUS */) return 0;
+        FD(a4);
+        if ((a3 & 3) != 2 && (a2 & 2)) RET(-ENODEV);                                                 /* a writable shared map would never reach the image */
+        long m = pis_snap(&rc, a5, a1); if (m < 0) RET(m);
+        long x = (a3 & 0x40 /* MAP_32BIT */ && !a0) ? mmap32(a1, a2, a3 & ~0x40UL & ~(u64) MAP_FIXED, (u64) m, a5)
+                                                    : hs(HOP_mmap, (long) a0, (long) a1, (long) a2, (long) (a3 & ~0x40UL), m, (long) a5);
+        hs(HOP_close, m, 0, 0, 0, 0, 0);
+        RET(x); }
+
+    /* ---- open */
+    case 2:   { long hf = fl_g2h((long) a1); PATH(AT_FDCWD, a0, !(hf & O_NOFOLLOW) && !((hf & O_CREAT) && (hf & O_EXCL)), 0);
+                if ((hf & O_CREAT) && (hf & O_EXCL)) hf |= O_NOFOLLOW;
+                RET(vfs_open(IMG_ROOT, gc, hf, (uint32_t) a2 & 07777, uid, gid)); }
+    case 85:  { PATH(AT_FDCWD, a0, 1, 0); RET(vfs_open(IMG_ROOT, gc, O_CREAT | O_WRONLY | O_TRUNC, (uint32_t) a1 & 07777, uid, gid)); }
+    case 257: { long hf = fl_g2h((long) a2); PATH(a0, a1, !(hf & O_NOFOLLOW) && !((hf & O_CREAT) && (hf & O_EXCL)), 0);
+                if ((hf & O_CREAT) && (hf & O_EXCL)) hf |= O_NOFOLLOW;
+                RET(vfs_open(IMG_ROOT, gc, hf, (uint32_t) a3 & 07777, uid, gid)); }
+    case 437: { u64 how[8] = {0}; if (a3 < 24 || a3 > sizeof how) return 0;                          /* the generic code answers the size errors */
+                memcpy(how, (const void*) a2, (size_t) a3); long hf = fl_g2h((long) how[0]); unsigned rf = (unsigned) how[2];
+                if ((rf & ~0x3fu) || (how[1] & ~07777ULL) || (how[1] && !PEMU_OPEN_HAS_MODE(hf))) return 0;
+                r = pis_res((long) a0, (const char*) a1, !(hf & O_NOFOLLOW) && !((hf & O_CREAT) && (hf & O_EXCL)), gc, rf);
+                if (r < 0) RET(r);
+                if (r == 0) return 0;
+                if ((hf & O_CREAT) && (hf & O_EXCL)) hf |= O_NOFOLLOW;
+                RET(vfs_open(IMG_ROOT, gc, hf, (uint32_t) how[1], uid, gid)); }
+
+    /* ---- stat family (the path is canonical: its last symlink is resolved already when the call follows) */
+    case 4: case 6: { PATH(AT_FDCWD, a0, n == 4, 0); if ((r = vfs_stat(IMG_ROOT, gc, 0, &st)) < 0 && (r != -ENOENT || sock_mirror_stat(gc, &st) < 0)) RET(r); vfs_fill_stat((u8*) a1, &st); RET(0); }
+    case 262: {
+        if (!a1 || !*(const char*) a1) { if (!(a3 & 0x1000)) return 0; FD(a0); if ((r = img_stat(rc.ino, &st)) < 0) RET(r); vfs_fill_stat((u8*) a2, &st); RET(0); }
+        PATH(a0, a1, !(a3 & 0x100), 0); if ((r = vfs_stat(IMG_ROOT, gc, 0, &st)) < 0 && (r != -ENOENT || sock_mirror_stat(gc, &st) < 0)) RET(r); vfs_fill_stat((u8*) a2, &st); RET(0); }
+    case 332: {
+        if (!a1 || !*(const char*) a1) { if (!(a2 & 0x1000)) return 0; FD(a0); if ((r = img_stat(rc.ino, &st)) < 0) RET(r); vfs_fill_statx((u8*) a4, &st); RET(0); }
+        PATH(a0, a1, !(a2 & 0x100), 0); if ((r = vfs_stat(IMG_ROOT, gc, 0, &st)) < 0 && (r != -ENOENT || sock_mirror_stat(gc, &st) < 0)) RET(r); vfs_fill_statx((u8*) a4, &st); RET(0); }
+    case 21: case 269: case 439: {
+        u64 md = n == 21 ? a1 : a2, fl = n == 439 ? a3 : 0; long dfd = n == 21 ? AT_FDCWD : (long) a0; const char *p = (const char*) (n == 21 ? a0 : a1);
+        if (md & ~7ULL) RET(-EINVAL);
+        PATH(dfd, p, !(fl & 0x100), 0);
+        if ((r = vfs_stat(IMG_ROOT, gc, 0, &st)) < 0 && (r != -ENOENT || sock_mirror_stat(gc, &st) < 0)) RET(r);
+        if ((md & 1) && S_ISREG(st.mode) && !(st.mode & 0111)) RET(-EACCES);                       /* X_OK on a file nobody may execute */
+        RET(0); }
+    case 137: { PATH(AT_FDCWD, a0, 1, 0); if ((r = vfs_stat(IMG_ROOT, gc, 0, &st)) < 0 && (r != -ENOENT || sock_mirror_stat(gc, &st) < 0)) RET(r); RET(pis_fill_statfs((u8*) a1)); }
+
+    /* ---- names */
+    case 83:  PATH(AT_FDCWD, a0, 0, 0); RET(vfs_mkdir(IMG_ROOT, gc, (uint32_t) a1 & 07777, uid, gid));
+    case 258: PATH(a0, a1, 0, 0);       RET(vfs_mkdir(IMG_ROOT, gc, (uint32_t) a2 & 07777, uid, gid));
+    case 84:  PATH(AT_FDCWD, a0, 0, 0); RET(vfs_unlink(IMG_ROOT, gc, 0x200));
+    case 87:  PATH(AT_FDCWD, a0, 0, 0); r = vfs_unlink(IMG_ROOT, gc, 0); if (r == -ENOENT && sock_mirror_unlink(gc) == 0) r = 0; RET(r);
+    case 263: PATH(a0, a1, 0, 0);       r = vfs_unlink(IMG_ROOT, gc, (int) a2 & 0x200); if (r == -ENOENT && !((int) a2 & 0x200) && sock_mirror_unlink(gc) == 0) r = 0; RET(r);
+    case 88:  PATH(AT_FDCWD, a1, 0, 0); RET(vfs_symlink((const char*) a0, IMG_ROOT, gc, uid, gid));
+    case 266: PATH(a1, a2, 0, 0);       RET(vfs_symlink((const char*) a0, IMG_ROOT, gc, uid, gid));
+    case 89:  PATH(AT_FDCWD, a0, 0, 0); if ((s64) a2 <= 0) RET(-EINVAL); RET(vfs_readlink(IMG_ROOT, gc, (char*) a1, (size_t) a2));
+    case 267: PATH(a0, a1, 0, 0);       if ((s64) a3 <= 0) RET(-EINVAL); RET(vfs_readlink(IMG_ROOT, gc, (char*) a2, (size_t) a3));
+    case 82: case 264: case 316: {
+        long d1 = n == 82 ? AT_FDCWD : (long) a0; const char *o = (const char*) (n == 82 ? a0 : a1);
+        long d2 = n == 82 ? AT_FDCWD : (long) a2; const char *nw = (const char*) (n == 82 ? a1 : a3);
+        r = pis_res2(d1, o, 0, gc, d2, nw, 0, g2); if (r < 0) RET(r); if (r == 0) return 0;
+        if (n == 316 && (a4 & ~7ULL)) RET(-EINVAL);
+        RET(vfs_rename(IMG_ROOT, gc, IMG_ROOT, g2, n == 316 ? (unsigned) a4 : 0)); }
+    case 265: if (!(a4 & ~0x1400ULL)) {                                                                  /* linkat of an open file: AT_EMPTY_PATH, or /proc/self/fd/N with AT_SYMLINK_FOLLOW */
+        int ofd = -1;
+        if (!*(const char*) a1) { if (a4 & 0x1000) ofd = (int) a0; }
+        else if (a4 & 0x400) ofd = exec_fdpath((const char*) a1);
+        if (ofd >= 0 && vfs_rec(ofd, &rc)) {
+            r = pis_res((long) a2, (const char*) a3, 0, g2, 0); if (r < 0) RET(r);
+            if (r == 0) RET(-EXDEV);
+            RET(vfs_link_fd(ofd, IMG_ROOT, g2));
+        }
+    }
+    /* fall through */
+    case 86: {
+        long d1 = n == 86 ? AT_FDCWD : (long) a0; const char *o = (const char*) (n == 86 ? a0 : a1);
+        long d2 = n == 86 ? AT_FDCWD : (long) a2; const char *nw = (const char*) (n == 86 ? a1 : a3);
+        int fol = n == 265 && (a4 & 0x400);
+        r = pis_res2(d1, o, fol, gc, d2, nw, 0, g2); if (r < 0) RET(r); if (r == 0) return 0;
+        RET(vfs_link(IMG_ROOT, gc, 0, IMG_ROOT, g2)); }
+    case 90:  PATH(AT_FDCWD, a0, 1, 0); RET(vfs_chmod(IMG_ROOT, gc, 0, (uint32_t) a1 & 07777));
+    case 268: PATH(a0, a1, 1, 0);       RET(vfs_chmod(IMG_ROOT, gc, 0, (uint32_t) a2 & 07777));
+    case 452: PATH(a0, a1, !(a3 & 0x100), 0); RET(vfs_chmod(IMG_ROOT, gc, 0, (uint32_t) a2 & 07777));
+    case 92: case 94: { PATH(AT_FDCWD, a0, n == 92, 0); RET(vfs_chown(IMG_ROOT, gc, 0, (uint32_t) a1, (uint32_t) a2)); }
+    case 260: PATH(a0, a1, !(a4 & 0x100), 0); RET(vfs_chown(IMG_ROOT, gc, 0, (uint32_t) a2, (uint32_t) a3));
+    case 133: case 259: {
+        const char *p = (const char*) (n == 133 ? a0 : a1); u64 md = n == 133 ? a1 : a2, dv = n == 133 ? a2 : a3;
+        PATH(n == 133 ? (long) AT_FDCWD : (long) a0, p, 0, 0);
+        if (((md & S_IFMT) == S_IFCHR || (md & S_IFMT) == S_IFBLK) && !fakeroot) RET(-EPERM);   /* a device node is for root */
+        RET(vfs_mknod(IMG_ROOT, gc, (uint32_t) md, (uint64_t) dv, uid, gid)); }
+    case 76:  { PATH(AT_FDCWD, a0, 1, 0); if ((s64) a1 < 0) RET(-EINVAL); RET(vfs_truncate_path(IMG_ROOT, gc, (uint64_t) a1)); }
+    case 80:  { PATH(AT_FDCWD, a0, 1, 0); r = vfs_chdir(IMG_ROOT, gc); if (r == 0) { core_lock(); strcpy(core_cwd, gc); core_unlock(); } RET(r); }
+
+    /* ---- timestamps */
+    case 280: { if (!a1) { FD(a0); RET(pis_utime(rc.ino, a2 ? 1 : 0, (const void*) a2)); }
+                PATH(a0, a1, !(a3 & 0x100), 0); if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
+                RET(pis_utime(ino, a2 ? 1 : 0, (const void*) a2)); }
+    case 235: PATH(AT_FDCWD, a0, 1, 0); if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r); RET(pis_utime(ino, a1 ? 2 : 0, (const void*) a1));
+    case 132: PATH(AT_FDCWD, a0, 1, 0); if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r); RET(pis_utime(ino, a1 ? 3 : 0, (const void*) a1));
+    case 261: PATH(a0, a1, 1, 0);       if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r); RET(pis_utime(ino, a2 ? 2 : 0, (const void*) a2));
+
+    /* ---- extended attributes of a path (the l-forms do not follow a final symlink; the canonical path has its last symlink resolved already when they do) */
+    case 188: case 189: PATH(AT_FDCWD, a0, n == 188, 0); if (a3 > 65536) RET(-E2BIG); if (a3 && !a2) RET(-EFAULT);
+              if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
+              RET(vfs_xset(ino, (const char*) a1, (const void*) a2, (size_t) a3, (int) a4));
+    case 191: case 192: PATH(AT_FDCWD, a0, n == 191, 0);
+              if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
+              RET(vfs_xget(ino, (const char*) a1, (void*) a2, (size_t) a3));
+    case 194: case 195: PATH(AT_FDCWD, a0, n == 194, 0);
+              if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
+              RET(vfs_xlist(ino, (char*) a1, (size_t) a2));
+    case 197: case 198: PATH(AT_FDCWD, a0, n == 197, 0);
+              if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
+              RET(vfs_xremove(ino, (const char*) a1));
+    case 254: { PATH(AT_FDCWD, a1, !(a2 & 0x02000000), 0); RET(-ENOSYS); }                          /* inotify_add_watch: nothing in the image reports changes */
+    }
+    return 0;
+#undef PATH
+#undef FD
+#undef RET
+}
+#endif /* IMG_SYS_H */
