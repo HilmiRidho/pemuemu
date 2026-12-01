@@ -15,7 +15,7 @@ gcc -O1 -static -o "$T/g" tests/guests/sysvshm_guest.c 2>/dev/null || { echo "sh
 mkdir -p "$T/rf" "$T/tmp"; cp "$T/g" "$T/rf/g"
 rc=0
 fail() { echo "shm: $*"; rc=1; }
-run() { TMPDIR="$T/tmp" timeout 120 "$B/pemu" -r "$T/rf" "$@"; }
+run() { PEMU_TMPDIR="$T/tmp" timeout 120 "$B/pemu" -r "$T/rf" "$@"; }
 
 # 1. the suite, host vs pemu
 "$T/g" > "$T/native" 2>&1

@@ -16,7 +16,7 @@ $CC -O1 -ffreestanding -fno-builtin -fno-stack-protector -nostdlib -static -fno-
 printf 'welcome\n' > "$rf/etc/motd"
 tar -C "$rf" -cf "$T/rf.tar" . || { echo "fuse: FAILED, tar"; exit 1; }
 TMPDIR=$T PEMU_ROOTFS_DIR=$T/img "$B/pemu" install fuse "$T/rf.tar" --size 32 > "$T/inst" 2>&1 || { cat "$T/inst"; echo "fuse: FAILED, install"; exit 1; }
-PEMU_FUSE_CACHE_MAX=400k PEMU_FUSE_EVICT_GRACE=0 PEMU_FUSE_TIMEOUT=2 PEMU_FAKE_PROC=1 TMPDIR=$T PEMU_ROOTFS_DIR=$T/img timeout 120 "$B/pemu" login fuse -w / /bin/guest > "$T/out" 2>&1 || true
+PEMU_FUSE_CACHE_MAX=400k PEMU_FUSE_EVICT_GRACE=0 PEMU_FUSE_TIMEOUT=2 PEMU_FAKE_PROC=1 TMPDIR=$T PEMU_TMPDIR=$T PEMU_ROOTFS_DIR=$T/img timeout 120 "$B/pemu" login fuse -w / /bin/guest > "$T/out" 2>&1 || true
 if grep -q 'fuse: FAILED' "$T/out" || ! grep -q 'fuse: all ok' "$T/out"; then cat "$T/out"; echo "fuse: FAILED"; exit 1; fi
 if ls -A "$T" | grep -q '^\.pemu-fuse'; then echo "fuse: FAILED, a cache directory was left in TMPDIR"; ls -A "$T"; exit 1; fi
 echo "fuse: ok ($(grep -c ': ok' "$T/out") checks)"

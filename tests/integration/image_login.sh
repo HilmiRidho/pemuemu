@@ -16,7 +16,7 @@ printf '#include <stdio.h>\nint main(void) { puts("hi from guest"); return 0; }\
 gcc -O1 -static -o "$T/hello" "$T/hello.c" 2>/dev/null || skip "cannot build a static guest"
 mkdir -p "$T/rf/bin" "$T/rf/etc"; cp "$T/pg" "$T/rf/bin/img_guest"; cp "$T/hello" "$T/rf/bin/hello"; cp "$T/sl" "$T/rf/bin/sleep_guest"
 tar -C "$T/rf" -cf "$T/rf.tar" . || skip "tar missing"
-export PEMU_ROOTFS_DIR="$T/rootfs" TMPDIR="$T"
+export PEMU_ROOTFS_DIR="$T/rootfs" TMPDIR="$T" PEMU_TMPDIR="$T"
 rc=0
 fail() { echo "img_login: $1"; rc=1; }
 P="$B/pemu"

@@ -13,7 +13,7 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 gcc -O1 -static -o "$T/g" tests/guests/sockid_guest.c 2>/dev/null || skip "cannot build a static guest"
 mkdir -p "$T/rf/bin" "$T/rf/tmp"; cp "$T/g" "$T/rf/bin/sockid"
 tar -C "$T/rf" -cf "$T/rf.tar" . || skip "tar missing"
-export PEMU_ROOTFS_DIR="$T/rootfs" TMPDIR="$T" HOME="$T"
+export PEMU_ROOTFS_DIR="$T/rootfs" TMPDIR="$T" PEMU_TMPDIR="$T" HOME="$T"
 P="$B/pemu"
 "$P" install sid "$T/rf.tar" 32M >"$T/inst.out" 2>&1 || { cat "$T/inst.out"; echo "sockid: install failed"; exit 1; }
 rc=0

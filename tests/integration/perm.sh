@@ -14,7 +14,7 @@ cp "$T/pg" "$R/bin/perm_guest"
 echo pub > "$R/etc/pub"; echo secret > "$R/etc/secret"; echo world > "$R/etc/world"; echo f > "$R/priv/f"; echo v > "$R/wd/victim"; echo m > "$R/wd/mv"; echo r > "$R/tmp/rootfile"
 chmod 0644 "$R/etc/pub"; chmod 0600 "$R/etc/secret"; chmod 0666 "$R/etc/world"; chmod 0700 "$R/priv"; chmod 0755 "$R/wd" "$R/bin/perm_guest"; chmod 1777 "$R/tmp"
 tar -C "$R" --owner=0 --group=0 --numeric-owner -cf "$T/rf.tar" . || skip "tar missing"
-export PEMU_ROOTFS_DIR="$T/rootfs" TMPDIR="$T"
+export PEMU_ROOTFS_DIR="$T/rootfs" TMPDIR="$T" PEMU_TMPDIR="$T"
 rc=0
 fail() { echo "perm: $1"; rc=1; }
 P="$B/pemu"

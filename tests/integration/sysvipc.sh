@@ -19,8 +19,8 @@ gcc -O1 -static -o "$T/g" tests/guests/sysvipc_guest.c 2>/dev/null || { echo "sy
 mkdir -p "$T/rf" "$T/tmp"; cp "$T/g" "$T/rf/g"
 rc=0
 fail() { echo "sysvipc: $*"; rc=1; }
-runr() { TMPDIR="$T/tmp" timeout 180 "$B/pemu" -r "$T/rf" "$@"; }       # with a rootfs
-runn() { TMPDIR="$T/tmp" timeout 180 "$B/pemu" "$@"; }                  # without
+runr() { PEMU_TMPDIR="$T/tmp" timeout 180 "$B/pemu" -r "$T/rf" "$@"; }       # with a rootfs
+runn() { PEMU_TMPDIR="$T/tmp" timeout 180 "$B/pemu" "$@"; }                  # without
 
 # 1 + 2. the suite, host vs pemu
 "$T/g" > "$T/native" 2>&1
