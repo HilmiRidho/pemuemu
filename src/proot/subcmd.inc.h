@@ -203,7 +203,9 @@ static int core_login(int *pargc, char ***pargv) {
     char kv[sizeof keep / sizeof *keep][256]; int kh[sizeof keep / sizeof *keep];
     for (unsigned q = 0; q < sizeof keep / sizeof *keep; q++) { const char *v = getenv(keep[q]); kh[q] = v != NULL; if (v) snprintf(kv[q], sizeof kv[q], "%s", v); }
     (void) core_secure();                                 /* decide "openat2 on/off" while ANDROID_ROOT is still there; clearenv() drops it */
+    char htmp[PATH_MAX]; { const char *ht = host_tmp(); snprintf(htmp, sizeof htmp, "%s", ht ? ht : ""); }   /* pemu's own temp directory (~/.pemu/tmp): decided now, while HOME is still the host's */
     clearenv();
+    if (*htmp) setenv(PEMU_HOST_TMP_ENV, htmp, 1);
     for (unsigned q = 0; q < sizeof keep / sizeof *keep; q++) if (kh[q]) setenv(keep[q], kv[q], 1);
     setenv("HOME", rootid ? "/root" : "/tmp", 1); setenv("USER", rootid ? "root" : "user", 1); setenv("LOGNAME", rootid ? "root" : "user", 1);
     setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games", 1);
@@ -588,7 +590,7 @@ static int core_install(int argc, char **argv) {
     if (rootfs_dest(name, dest, sizeof dest)) return 1;
     return install_img(dest, name, tb, strip, sizeb);
 }
-/* ---- remove: delete a rootfs by name = its image NAME.img and the hidden run directory next to it (".NAME.run", or the one under $TMPDIR).
+/* ---- remove: delete a rootfs by name = its image NAME.img and the hidden run directory next to it (".NAME.run", or the one under ~/.pemu/tmp).
  * The run directory is emptied with an fd-based walk: symlinks are never followed (they are unlinked), directories that belong to another device
  * are left alone, and read-only directories are made writable first.  An image that a guest still runs on (a session holds its lock) is never deleted. */
 static int rm_children(int dfd, dev_t dev, int depth) {   /* consumes dfd */
@@ -655,7 +657,10 @@ static int core_remove(int argc, char **argv) {
     { char jp0[PATH_MAX + 16]; int jn0 = snprintf(jp0, sizeof jp0, "%s.journal", target); if (jn0 > 0 && (size_t) jn0 < sizeof jp0) (void) host_unlink(jp0); }
     char rd2[PATH_MAX + 300];
     snprintf(rd2, sizeof rd2, "%s/.%s.run", dir, nm); rm_run_dir(rd2);
-    { const char *t = getenv("TMPDIR"); snprintf(rd2, sizeof rd2, "%s/.pemu-%u-%s.run", t && *t ? t : "/tmp", (unsigned) getuid(), nm); rm_run_dir(rd2); }
+    {   /* the run folder may also be in pemu's temp directory (~/.pemu/tmp, PEMU_TMPDIR) */
+        const char *t = host_tmp();
+        if (t) { snprintf(rd2, sizeof rd2, "%s/.pemu-%u-%s.run", t, (unsigned) getuid(), nm); rm_run_dir(rd2); }
+    }
     fprintf(stderr, "pemu: removed %s\n", target);
     return 0;
 }

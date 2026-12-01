@@ -5,7 +5,7 @@
  * Two things the guest sees as "the host's" unless this file is in the way:
  *
  *  1. /dev/shm.  /dev is bound from the host (raw), so /dev/shm was the host's tmpfs, shared with every host process and every other session.
- *     Now (without --host-shm) the launching pemu makes <tmp>/.pemu-shm-<uid>-<pid>/shm (mode 1777; <tmp> = $TMPDIR, else the image's run folder, else /tmp) and binds it at /dev/shm after /dev:
+ *     Now (without --host-shm) the launching pemu makes <tmp>/.pemu-shm-<uid>-<pid>/shm (mode 1777; <tmp> = host_tmp(): $PEMU_TMPDIR, else ~/.pemu/tmp, else the image's run folder; never the host's TMPDIR or /tmp) and binds it at /dev/shm after /dev:
  *     POSIX shm (shm_open, sem_open, Chrome / Firefox / Postgres' dynamic shared memory) lives in a directory of this session only, removed when the
  *     session ends (shm_cleanup, from ph_cleanup).  -b DIR:/dev/shm wins over it; --no-default-binds skips it (as it skips /dev).
  *
@@ -21,7 +21,7 @@
  *     The directory is made by the launching pemu (and handed on to a re-exec'd one, hidden --ipc-session), the table by the first shmget;
  *     both go with the session.  Each change of the table runs under flock(2) on a descriptor opened for that call and closed after
  *     it (the kernel drops the lock of a process that dies, and no descriptor number is taken from the guest, as in idtab.inc.h).
- *     TMPDIR picks the file system: a tmpfs gives RAM-backed segments; on flash (Termux) the kernel writes dirty pages back.
+ *     PEMU_TMPDIR (default ~/.pemu/tmp) picks the file system: a tmpfs gives RAM-backed segments; on flash (Termux) the kernel writes dirty pages back.
  *
  *     nattch is the number of ATTACHMENT RECORDS whose process is alive (kill(pid, 0)), so a process killed with SIGKILL stops counting without
  *     any hook.  The records follow the kernel's rules: a guest fork gives the child copies of the parent's (clone_common: sysv_fork_prepare / sysv_fork_end, made by the PARENT), an execve drops
@@ -67,14 +67,13 @@ static void shm_cleanup(void) {
     fuse_rmrf(shm_base);
     shm_base[0] = 0;
 }
-/* A private (0700) directory of this session, .pemu-<what>-<uid>-<pid>, in the first place that accepts it: $TMPDIR, the run folder of the image,
- * /tmp.  (`pemu login` sets TMPDIR=/tmp for the GUEST before it gets here, which a host without /tmp - Termux - cannot use: hence the list.)
+/* A private (0700) directory of this session, .pemu-<what>-<uid>-<pid>, in the first place that accepts it: host_tmp() (~/.pemu/tmp, PEMU_TMPDIR), then the
+ * run folder of the image.  Never the host's TMPDIR or /tmp.  (`pemu login` sets TMPDIR=/tmp for the GUEST; that is not read here.)
  * Returns 0 and the real path in out, or -1: the caller then keeps the old, host-backed behaviour. */
 static int ses_dir(const char *what, char *out, size_t osz) {
-    const char *t = getenv("TMPDIR"), *cand[3]; int nc = 0;
-    if (t && *t == '/') cand[nc++] = t;
+    const char *t = host_tmp(), *cand[2]; int nc = 0;
+    if (t) cand[nc++] = t;
     if (img_on && img_run[0]) cand[nc++] = img_run;
-    cand[nc++] = "/tmp";
     for (int i = 0; i < nc; i++) {
         char b[PATH_MAX], rb[PATH_MAX]; struct stat st;
         if (snprintf(b, sizeof b, "%s/.pemu-%s-%u-%d", cand[i], what, (unsigned) getuid(), (int) host_getpid()) >= (int) sizeof b - 64) continue;

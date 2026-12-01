@@ -158,12 +158,41 @@ static int fuse_tab_open(int create) {
 }
 /* the first pemu of a session: <tmp>/.pemu-fuse-<uid>-<pid> (private, ours) and the table in it.  On any failure FUSE stays off (fuse_bl = 0). */
 static void fuse_conf_read(void);                        /* below, with the settings */
+/* ---- the HOST directory for pemu's temporary files (FUSE cache, /dev/shm, SysV IPC, the run folder of an image whose own folder is read-only).
+ * It is ALWAYS a pemu directory, never the host's temp: not the host's TMPDIR, not /tmp.  In this order:
+ *     $PEMU_HOST_TMP   set by `pemu login` (below): login clears the environment, sets HOME and TMPDIR for the GUEST, and the host side must not read those
+ *     $PEMU_TMPDIR     the user's own choice (an absolute path)
+ *     $HOME/.pemu/tmp  the default, next to .pemu/rootfs and .pemu/pemu.log; made (0700) when missing
+ * The first that exists (or can be made) and is writable wins; none -> NULL and the callers turn their feature off (FUSE, /dev/shm) or fail with a message.
+ * `pemu login` calls this BEFORE clearenv() and keeps the answer in PEMU_HOST_TMP. */
+#define PEMU_HOST_TMP_ENV "PEMU_HOST_TMP"
+static int tmp_mkdir_p(const char *path) {               /* every missing level, mode 0700 */
+    char b[PATH_MAX]; if (snprintf(b, sizeof b, "%s", path) >= (int) sizeof b) return -1;
+    for (char *p = b + 1; *p; p++) if (*p == '/') { *p = 0; if (host_mkdir(b, 0700) != 0 && errno != EEXIST) return -1; *p = '/'; }
+    return host_mkdir(b, 0700) != 0 && errno != EEXIST ? -1 : 0;
+}
+static const char *host_tmp(void) {
+    static char got[PATH_MAX];
+    if (got[0]) return got;
+    const char *h = getenv("HOME"); char hd[PATH_MAX]; hd[0] = 0;
+    if (h && *h == '/') snprintf(hd, sizeof hd, "%s/.pemu/tmp", h);
+    const char *c[] = { getenv(PEMU_HOST_TMP_ENV), getenv("PEMU_TMPDIR"), hd[0] ? hd : NULL };
+    for (unsigned q = 0; q < sizeof c / sizeof *c; q++) {
+        struct stat st;
+        if (!c[q] || *c[q] != '/' || tmp_mkdir_p(c[q]) != 0 || host_stat(c[q], &st) != 0 || !S_ISDIR(st.st_mode) || access(c[q], W_OK | X_OK) != 0) continue;
+        if (snprintf(got, sizeof got, "%s", c[q]) < (int) sizeof got) return got;
+        got[0] = 0;
+    }
+    return NULL;
+}
 static void fuse_init_base(void) {
-    char b[PATH_MAX], rb[PATH_MAX]; const char *t = getenv("TMPDIR");
-    snprintf(b, sizeof b, "%s/.pemu-fuse-%u-%d", t && *t == '/' ? t : "/tmp", (unsigned) getuid(), (int) host_getpid());
+    char b[PATH_MAX], rb[PATH_MAX]; const char *t = host_tmp();
+    if (!t) { core_note(PEMU_WARNING, "FUSE off: no pemu temp directory (~/.pemu/tmp cannot be made; set PEMU_TMPDIR to a writable directory)"); return; }
+    int bn = snprintf(b, sizeof b, "%s/.pemu-fuse-%u-%d", t, (unsigned) getuid(), (int) host_getpid());
     struct stat st;
-    if (host_mkdir(b, 0700) != 0 && errno != EEXIST) return;
-    if (host_lstat(b, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077)) return;
+    if (bn < 0 || (size_t) bn >= sizeof b) { core_note(PEMU_WARNING, "FUSE off: the temp directory path is too long"); return; }
+    if (host_mkdir(b, 0700) != 0 && errno != EEXIST) { core_note(PEMU_WARNING, "FUSE off: cannot create %s: %s (see PEMU_TMPDIR)", b, strerror(errno)); return; }
+    if (host_lstat(b, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077)) { core_note(PEMU_WARNING, "FUSE off: %s is not a private directory of ours", b); return; }
     if (!realpath(b, rb)) return;                                        /* binds hold real paths: fuse_on must compare with one */
     fuse_set_base(rb); fuse_owner = host_getpid(); fuse_conf_read();
     if (fuse_bl && fuse_tab_open(1) < 0) { fuse_bl = 0; fuse_base[0] = 0; host_rmdir(rb); }

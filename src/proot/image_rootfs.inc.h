@@ -167,7 +167,7 @@ static int img_busy(const char *path) {
     return r == 0 ? 0 : (r == -EAGAIN || r == -EACCES) ? 1 : (int) r;
 }
 static int add_pb(const char *h, const char *g, int must);   /* defined in cmdline.inc.h, which comes later */
-/* -r equivalent: --img FILE.  The bind table needs a host path for "/": a hidden directory next to the image (or in $TMPDIR when that one cannot be written) */
+/* -r equivalent: --img FILE.  The bind table needs a host path for "/": a hidden directory next to the image (or in the pemu temp directory, host_tmp(), when that one cannot be written) */
 static int img_opt(const char *v) {
     char rp[PATH_MAX]; if (!realpath(v, rp)) { core_note(PEMU_ERROR, "image %s: %s", v, strerror(errno)); return -1; }
     snprintf(img_path, sizeof img_path, "%s", rp);
@@ -176,8 +176,10 @@ static int img_opt(const char *v) {
     int pn = snprintf(img_run, sizeof img_run, "%.*s/.%s.run", (int) (sl - rp > 1 ? sl - rp - 1 : 0), rp, nm);
     if (pn < 0 || (size_t) pn >= sizeof img_run) { core_note(PEMU_ERROR, "image %s: the path is too long", v); return -1; }     /* a cut-off path would name another directory */
     if (host_mkdir(img_run, 0700) != 0 && errno != EEXIST) {
-        const char *t = getenv("TMPDIR"); pn = snprintf(img_run, sizeof img_run, "%s/.pemu-%u-%s.run", t && *t ? t : "/tmp", (unsigned) getuid(), nm);
-        if (pn < 0 || (size_t) pn >= sizeof img_run) { core_note(PEMU_ERROR, "image %s: $TMPDIR is too long", v); return -1; }
+        const char *t = host_tmp();
+        if (!t) { core_note(PEMU_ERROR, "cannot create %s: %s, and there is no pemu temp directory (~/.pemu/tmp / PEMU_TMPDIR)", img_run, strerror(errno)); return -1; }
+        pn = snprintf(img_run, sizeof img_run, "%s/.pemu-%u-%s.run", t, (unsigned) getuid(), nm);
+        if (pn < 0 || (size_t) pn >= sizeof img_run) { core_note(PEMU_ERROR, "image %s: the temp directory path is too long", v); return -1; }
         if (host_mkdir(img_run, 0700) != 0 && errno != EEXIST) { core_note(PEMU_ERROR, "cannot create %s: %s", img_run, strerror(errno)); return -1; }
     }
     rootarg = img_run;
