@@ -63,18 +63,35 @@ static void core_usage(FILE *f) {
           "      --no-root-id           do not fake root\n"
           "      --no-default-binds     do not share /dev, /proc, /sys\n"
           "      --kill-on-exit         kill leftover processes on exit\n"
+          "      --host-shm             /dev/shm is the host's\n"
+          "      --host-ipc             System V IPC goes to the host\n"
           "  -v, --verbose N            log level\n"
           "  -strace, -nojit            trace syscalls / disable the JIT\n\n"
+          "Examples:\n"
+          "  pemu install debian        download and unpack a rootfs\n"
+          "  pemu login debian          enter it as fake root\n"
+          "  pemu login debian -b $HOME:/mnt/home apt update\n"
+          "  pemu resize debian +4G     grow the image\n"
+          "  pemu ./prog arg            run one x86_64 program\n\n"
           "Environment:\n"
           "  PEMU_ROOTFS_DIR       folder for root filesystems\n"
+          "  PEMU_TMPDIR=DIR       temp dir (default ~/.pemu/tmp)\n"
           "  PEMU_JIT=0            disable the JIT\n"
           "  PEMU_JIT_CACHE=DIR    keep translated code\n"
           "  PEMU_STRACE=1         trace system calls\n"
+          "  PEMU_STRACE_FILE=F    append the trace to a file\n"
           "  PEMU_SET_ENV=A=1,B=2  extra guest variables\n"
           "  PEMU_SECURE_OPEN=0|1  race-free opens\n"
           "  PEMU_FAKE_PROC=1      always fake /proc files\n"
           "  PEMU_FAKE_OWNER=0     disable fake owners\n"
-          "  PEMU_PID_FENCE=0      disable the PID fence\n", f);
+          "  PEMU_PID_FENCE=0      disable the PID fence\n"
+          "  PEMU_FUSE_CACHE_MAX   FUSE cache limit (MiB, k/m/g)\n"
+          "  PEMU_FUSE_TIMEOUT=S   seconds per FUSE request\n"
+          "  PEMU_FUSE_EVICT_GRACE=S  spare recent files (seconds)\n\n"
+          "Files:\n"
+          "  ~/.pemu/rootfs/NAME.img    images\n"
+          "  ~/.pemu/pemu.log           problem log\n\n"
+          "More: README.md (Electron / Chromium need --no-sandbox)\n", f);
 }
 /* A mistake on the command line: say what is wrong in one line, then where to read more.  Returns 2, the exit status for a usage error. */
 static int usage_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -182,6 +199,7 @@ static int core_login(int *pargc, char ***pargv) {
         else if (!strcmp(o, "--no-root-id")) rootid = 0;
         else if (!strcmp(o, "--no-default-binds")) nodef = 1;
         else if (!strcmp(o, "-l") || !strcmp(o, "--link2symlink") || !strcmp(o, "--kill-on-exit")
+                 || !strcmp(o, "--host-shm") || !strcmp(o, "--host-ipc")
                  || !strcmp(o, "-strace") || !strcmp(o, "-nojit")) { if (nx + 1 > 96) return 2; xo[nx++] = o; }
         else return usage_error("pemu login: unknown option %s", o);
 #undef LOPT
