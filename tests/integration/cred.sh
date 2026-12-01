@@ -8,7 +8,10 @@ B=${1:-build}
 [ "$(uname -m)" = x86_64 ] || { echo "cred: x86_64 host required, skipping"; exit 0; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 gcc -O1 -static -o "$T/g" tests/guests/cred_guest.c 2>/dev/null || { echo "cred: cannot build a static guest, skipping"; exit 0; }
-mkdir -p "$T/rf"; cp "$T/g" "$T/rf/g.bin"; chmod -R a+rX "$T"
+mkdir -p "$T/rf" "$T/tmp"; cp "$T/g" "$T/rf/g.bin"; chmod -R a+rX "$T"
+# the unprivileged user (setpriv, HOME unchanged = /root, unwritable) needs a writable pemu temp dir,
+# else pemu warns "FUSE off: no pemu temp directory" on stderr and the output no longer matches
+chmod 777 "$T/tmp"; export PEMU_TMPDIR="$T/tmp"
 if [ "$(id -u)" = 0 ]; then
     command -v setpriv >/dev/null 2>&1 || { echo "cred: setpriv missing, skipping"; exit 0; }
     RUN="setpriv --reuid=1000 --regid=1000 --clear-groups"
