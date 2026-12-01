@@ -56,7 +56,10 @@ Version = file `VERSION` (`pemu --version`). Remove: `sudo apt remove pemu` (roo
     pemu [-strace] [-nojit] program [args...]       run one program, no rootfs
     pemu --version | -h | --help
 
-Examples: `pemu login debian apt update` · `pemu login debian -b $HOME:/mnt/home` · `pemu install debian --release trixie` · `pemu install debian rootfs.tar.xz`
+Examples: `pemu login debian apt update` · `pemu login debian -b $HOME:/mnt/home` · `pemu install debian --release trixie` · `pemu install debian rootfs.tar.xz` · `pemu resize debian +4G` · `pemu ./prog arg`
+
+`pemu --help` (also `pemu login --help`, ...) prints the same options, examples, environment variables and file locations as this README, in 72 columns for a phone terminal.
+A mistake on the command line prints one line saying what is wrong plus a pointer to `--help`, and exits with status 2.
 
 ### Login options (after the rootfs name; use `--` before a command starting with `-`)
 
@@ -146,6 +149,9 @@ The log is always on, rotates at 8 MiB (`pemu.log.1`), and records what a progra
 | `PEMU_PID_FENCE=0` | disable the PID fence |
 | `PEMU_JIT_OPT=MASK` | debug: bit mask of JIT optimisations (see `src/guest/x86_64/cpu/cpu.inc.h`) |
 | `PEMU_HOST_STATS`, `PEMU_JIT_STATS=/path` | debug: host-call / JIT statistics at exit (`/path.<pid>`) |
+| `PEMU_FUSE_CACHE_MAX=N` | FUSE cache limit per mount (MiB, or a number with `k`/`m`/`g`; default 1024; `0` = no limit), see *FUSE and AppImage* |
+| `PEMU_FUSE_TIMEOUT=S` | seconds one FUSE request may take (default 60) |
+| `PEMU_FUSE_EVICT_GRACE=S` | files used in the last S seconds are not evicted from the FUSE cache (default 5) |
 | `PEMU_TMPDIR=/abs/dir` | pemu's temp directory (FUSE cache, `/dev/shm`, SysV IPC, fallback `.NAME.run`); default `~/.pemu/tmp`. The host's `TMPDIR` and `/tmp` are never used |
 
 `login` starts the guest with a clean environment (`HOME`, `USER`, `PATH`, plus `TERM`, `COLORTERM`, `LANG` from your shell) and keeps only the `PEMU_*` settings above except `PEMU_ROOTFS_DIR`
@@ -176,6 +182,16 @@ In an image the owner lives in the ext2 inode (code: `src/proot/fake_owner.inc.h
 pemu links no libc and reads none of its headers (`-nostdlib -nostdinc -static-pie`): `host/rt/` is the runtime (start-up, `malloc`, stdio, math, `long double`), `host/abi/include/` the kernel ABI under libc names.
 `nm -u build/pemu` is empty. `static-pie` is needed because a non-PIE image sits at `0x400000`, where the guest is mapped 1:1. Only host-side unit tests use the system libc.
 Tested on x86_64; other hosts are cross-compiled only (their `host/rt/` assembly has not run on hardware).
+
+## Troubleshooting
+
+| symptom | cause / fix |
+|---|---|
+| `pemu warning: FUSE off: no pemu temp directory` | pemu could not create `~/.pemu/tmp` (unwritable or missing `HOME`, e.g. after dropping from root). Set `PEMU_TMPDIR=/abs/writable/dir`. Without it FUSE / AppImage, `/dev/shm` and SysV IPC are unavailable |
+| Electron / Chromium app: `The SUID sandbox helper binary was found, but is not configured correctly` | there is no `ptrace` / namespace support and no real setuid: start the app with `--no-sandbox` (for an AppImage: `./App.AppImage --no-sandbox`) |
+| `error while loading shared libraries: libXXX.so` | the library is missing in the rootfs or the AppImage (`./App.AppImage --appimage-extract` and look). Install it in the rootfs, e.g. `pemu login debian apt install libXXX` |
+| `pemu login: unknown option ...` | options go after the rootfs NAME; put `--` before a command that starts with `-` |
+| something fails without a message | look at `~/.pemu/pemu.log`, or run with `-strace` / `PEMU_STRACE=1` |
 
 ## More
 
