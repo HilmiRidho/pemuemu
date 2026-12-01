@@ -83,7 +83,7 @@ Examples: `pemu login debian apt update` · `pemu login debian -b $HOME:/mnt/hom
 - Android: hidden `/proc` files (`stat`, `loadavg`, `uptime`, ...) are faked; `/proc/mounts` and `/proc/<pid>/mountinfo` show the guest's mount table.
 - Guest `seccomp` (strict + classic BPF), so a program's own sandbox works.
 - Guests may only signal/re-prioritise processes of their own session (*PID fence*).
-- System V IPC and shared memory without the host: `/dev/shm` is a directory of the session (POSIX shm, `sem_open`, browsers' shared memory) and System V shm, semaphores and message queues (`shm*`, `sem*`, `msg*`) have their own key space, so two sessions never collide on a key and it works on hosts that block SysV IPC (Android). `nattch`, `SHM_DEST`, fork / execve / `SIGKILL` / `munmap` follow the kernel; `SEM_UNDO` is applied at exit. It works with or without a rootfs (`pemu PROGRAM`). The temp files live in `$TMPDIR` (else the image's run folder, else `/tmp`); on flash storage prefer a tmpfs. Details and limits: top of `src/proot/shm.inc.h`.
+- System V IPC and shared memory without the host: `/dev/shm` is a directory of the session (POSIX shm, `sem_open`, browsers' shared memory) and System V shm, semaphores and message queues (`shm*`, `sem*`, `msg*`) have their own key space, so two sessions never collide on a key and it works on hosts that block SysV IPC (Android). `nattch`, `SHM_DEST`, fork / execve / `SIGKILL` / `munmap` follow the kernel; `SEM_UNDO` is applied at exit. It works with or without a rootfs (`pemu PROGRAM`). The temp files live in the host temp directory: `$PEMU_TMPDIR`, else `~/.pemu/tmp` (then the image's run folder); never the host's `$TMPDIR` or `/tmp`; on flash storage prefer a tmpfs. Details and limits: top of `src/proot/shm.inc.h`.
 
 ## Limitations
 
@@ -114,7 +114,7 @@ Each rootfs is one sparse ext2 file `NAME.img`, read and written by pemu itself:
   Shrink: contents of the removed part are moved into free space and the file is cut; if it does not fit, nothing changes and the needed size is reported. The result may be slightly bigger than asked.
 - **Journal:** a resize logs old blocks to `NAME.img.journal` (undo log) and commits at the end; after a crash the next `login`/`resize` rolls back or completes it. `pemu remove` deletes it.
   Guest writes are **not** journaled and nothing protects against a failing disk: keep backups.
-- **Run folder:** hidden `.NAME.run` next to the image (bind table root, sockets); if unwritable, `$TMPDIR/.pemu-UID-NAME.run` (`/tmp` default). `pemu remove` deletes it and refuses while a session uses the image. Several sessions may share an image.
+- **Run folder:** hidden `.NAME.run` next to the image (bind table root, sockets); if unwritable, `~/.pemu/tmp/.pemu-UID-NAME.run` (`$PEMU_TMPDIR` overrides). `pemu remove` deletes it and refuses while a session uses the image. Several sessions may share an image.
 - `/dev`, `/proc`, `/sys` and `-b` binds come from the host.
 - **Also supported:** extended attributes (`user.`, `trusted.`, `security.`, stored in the ext2 EA block, readable by Linux and e2fsprogs; `system.*` / POSIX ACLs are not kept),
   `O_TMPFILE` (named later with `linkat`), `fallocate` `PUNCH_HOLE` / `ZERO_RANGE`, `SEEK_DATA` / `SEEK_HOLE` from the block map, `chattr` / `lsattr` (immutable and append-only are enforced; changing them needs fake root).
@@ -146,7 +146,7 @@ The log is always on, rotates at 8 MiB (`pemu.log.1`), and records what a progra
 | `PEMU_PID_FENCE=0` | disable the PID fence |
 | `PEMU_JIT_OPT=MASK` | debug: bit mask of JIT optimisations (see `src/guest/x86_64/cpu/cpu.inc.h`) |
 | `PEMU_HOST_STATS`, `PEMU_JIT_STATS=/path` | debug: host-call / JIT statistics at exit (`/path.<pid>`) |
-| `TMPDIR` | fallback place for `.NAME.run` |
+| `PEMU_TMPDIR=/abs/dir` | pemu's temp directory (FUSE cache, `/dev/shm`, SysV IPC, fallback `.NAME.run`); default `~/.pemu/tmp`. The host's `TMPDIR` and `/tmp` are never used |
 
 `login` starts the guest with a clean environment (`HOME`, `USER`, `PATH`, plus `TERM`, `COLORTERM`, `LANG` from your shell) and keeps only the `PEMU_*` settings above except `PEMU_ROOTFS_DIR`
 and `PEMU_SET_ENV` (applied to the guest). `PEMU_SECURE_OPEN`, `PEMU_PID_FENCE`, `PEMU_JIT_CACHE` are read by the session's first pemu and passed down, so a guest cannot change them via `execve`.
