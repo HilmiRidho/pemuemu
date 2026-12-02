@@ -87,6 +87,10 @@ static void core_note(int sev, const char *fmt, ...) {
 /* ids put in the auxiliary vector of a new program */
 /* the identity image_vfs.inc.h checks file permissions with (PV_CRED): a fake non-root user only; fake root and a session without fake ids are not checked */
 static int pv_cred(uint32_t *u, uint32_t *g) { if (!fakeroot || core_uid[PEMU_F] == 0) return 0; *u = core_uid[PEMU_F]; *g = core_gid[PEMU_F]; return 1; }
+/* supplementary groups of the fake identity (setgroups / getgroups under fake ids): kept per process like core_uid, handed on by fork and by --groups on exec */
+#define PEMU_NGRP 1024
+static uint32_t core_grp[PEMU_NGRP]; static unsigned core_ngrp;
+static int pv_ingrp(uint32_t g) { for (unsigned i = 0; i < core_ngrp; i++) if (core_grp[i] == g) return 1; return 0; }
 static unsigned at_uid(void)  { return fakeroot ? core_uid[PEMU_R] : (unsigned) getuid(); }
 static unsigned at_euid(void) { return fakeroot ? core_uid[PEMU_E] : (unsigned) geteuid(); }
 static unsigned at_gid(void)  { return fakeroot ? core_gid[PEMU_R] : (unsigned) getgid(); }

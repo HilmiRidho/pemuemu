@@ -73,6 +73,12 @@ static int core_opt(int argc, char **argv, int *a) {
         if (!bset) { buid = core_uid[PEMU_R]; core_bgid = core_gid[PEMU_R]; bset = 1; }   /* old caller without --base-ids */
         fakeroot = 1; return 1;
     }
+    if (!strcmp(o, "--groups")) {                                 /* hidden: the supplementary groups g1,g2,... (after --ids) */
+        if (*a + 1 >= argc) return -1;
+        const char *q = argv[++*a]; core_ngrp = 0;
+        while (*q && core_ngrp < PEMU_NGRP) { char *e; unsigned long v = strtoul(q, &e, 10); if (e == q) return -1; core_grp[core_ngrp++] = (uint32_t) v; q = *e == ',' ? e + 1 : e; if (e == q && *e) return -1; }
+        return 1;
+    }
     if (!strcmp(o, "--root-id")) { set_ids(0, 0); return 1; }
     if (!strcmp(o, "--no-default-binds")) { nodefb = 1; return 1; }
     if (!strcmp(o, "--host-shm")) { shm_host = 1; return 1; }       /* /dev/shm stays the host's (the old behaviour) */

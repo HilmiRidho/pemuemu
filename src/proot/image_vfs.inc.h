@@ -34,14 +34,17 @@ struct vfs_rec { uint64_t magic; uint32_t ino, flags; uint64_t cookie; };
  * chattr flags (immutable, append-only) are enforced by extfs.inc.h; changing them needs fake root.
  * RLIMIT_FSIZE and --max-file-size apply to writes, truncate and fallocate (vfs_fs_cap / vfs_fs_grow).
  * execve and access(X_OK) need x in the class that applies (exec.inc.h, image_syscalls.inc.h); a file without any x bit is refused for everybody.
- * Not done: supplementary groups (setgroups is not recorded). */
+ * Supplementary groups (setgroups under fake ids) count as the group class and as targets of chown/chgrp by the owner. */
+#ifndef PV_INGRP
+#define PV_INGRP(g) ((void) (g), 0)                                      /* the includer's hook: is g one of the supplementary groups of the fake user */
+#endif
 #ifndef PV_CRED
 #define PV_CRED(u, g) ((void) (u), (void) (g), 0)                        /* the includer's hook: 1 and the fake fsuid / fsgid when a non-root user is to be checked, 0 for none (proot.h sets it) */
 #endif
 static long vfs_perm(uint32_t ino, unsigned want) {                  /* want: 4 read, 2 write, 1 search / execute */
     uint32_t fu = 0, fg = 0; if (!PV_CRED(&fu, &fg)) return 0;
     struct img_st st; long r = img_stat(ino, &st); if (r < 0) return r;
-    unsigned have = (st.uid == fu ? st.mode >> 6 : st.gid == fg ? st.mode >> 3 : st.mode) & 7u;
+    unsigned have = (st.uid == fu ? st.mode >> 6 : (st.gid == fg || PV_INGRP(st.gid)) ? st.mode >> 3 : st.mode) & 7u;
     return (want & ~have) ? -EACCES : 0;
 }
 static long vfs_owner(uint32_t ino, struct img_st *st) {            /* 0 when the fake user may change the attributes of ino (st gets its attributes) */
@@ -381,7 +384,7 @@ static long vfs_chmod_ino(uint32_t ino, uint32_t mode) {              /* also fo
 }
 static long vfs_chown_ino(uint32_t ino, uint32_t uid, uint32_t gid) {      /* uid / gid of (uint32_t) -1: unchanged; also for fchown */
     struct img_st st; long r = vfs_owner(ino, &st); if (r < 0) return r;
-    { uint32_t fu = 0, fg = 0; if (PV_CRED(&fu, &fg) && ((uid != 0xffffffffu && uid != st.uid) || (gid != 0xffffffffu && gid != st.gid && gid != fg))) return -EPERM; }
+    { uint32_t fu = 0, fg = 0; if (PV_CRED(&fu, &fg) && ((uid != 0xffffffffu && uid != st.uid) || (gid != 0xffffffffu && gid != st.gid && gid != fg && !PV_INGRP(gid)))) return -EPERM; }
     unsigned m = (uid != 0xffffffffu ? 2u : 0) | (gid != 0xffffffffu ? 4u : 0);
     return m ? img_setattr(ino, m, 0, uid, gid, 0, 0) : 0;
 }

@@ -51,6 +51,7 @@
 #include "extfs.inc.h"        /* the image file system and its guest-facing operations (--img): independent of the rest */
 #include "tar.inc.h"
 #define PV_CRED(u, g) pv_cred(u, g)
+#define PV_INGRP(g) pv_ingrp(g)
 #include "image_vfs.inc.h"
 #include "log.inc.h"
 #include "fake_owner.inc.h"

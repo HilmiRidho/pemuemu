@@ -123,6 +123,11 @@ static int core_reexec_opts(char **nv, int k) {
         if (bset) { char *b = malloc(32); RXOK(b); snprintf(b, 32, "%u,%u", buid, core_bgid); nv[k++] = "--base-ids"; nv[k++] = b; }
         nv[k++] = "--ids"; nv[k++] = s;
     }
+    if (fakeroot && core_ngrp) {                                 /* supplementary groups: --groups g1,g2,... */
+        char *s = malloc((size_t) core_ngrp * 11 + 1); RXOK(s); size_t o = 0; s[0] = 0;
+        for (unsigned i = 0; i < core_ngrp; i++) o += (size_t) sprintf(s + o, i ? ",%u" : "%u", core_grp[i]);
+        nv[k++] = "--groups"; nv[k++] = s;
+    }
     if (kset) { char *s = malloc(512); RXOK(s); uts_string(s, 512); nv[k++] = "--uts"; nv[k++] = s; }
     if (fsz_cur != FSZ_INF || fsz_max != FSZ_INF || fsz_quota != FSZ_INF) { char *s = malloc(72); RXOK(s); snprintf(s, 72, "%llu,%llu,%llu", (unsigned long long) fsz_cur, (unsigned long long) fsz_max, (unsigned long long) fsz_quota); nv[k++] = "--fsize"; nv[k++] = s; }   /* RLIMIT_FSIZE / quota (state.inc.h) */
     if (core_l2s) nv[k++] = "--link2symlink";
@@ -132,4 +137,4 @@ static int core_reexec_opts(char **nv, int k) {
     return k;
 #undef RXOK
 }
-static int reexec_count(void) { return 42 + 2 * core_nb + 2 * nph; }
+static int reexec_count(void) { return 44 + 2 * core_nb + 2 * nph; }
