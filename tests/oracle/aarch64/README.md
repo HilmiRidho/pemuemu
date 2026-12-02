@@ -1,12 +1,9 @@
-# tests/oracle/aarch64/ - an AArch64 interpreter for the JIT tests
+# tests/oracle/aarch64
 
-This is **not** an AArch64 guest of `pemu`. `pemu` runs x86_64 programs only; AArch64 guest support was removed.
+A small AArch64 interpreter used to test the JIT on machines without an aarch64 CPU. It is not a pemu guest and is never linked into `pemu`.
 
-What this directory is: a small AArch64 interpreter (`oracle.c` and the `*.inc.h` next to it). The JIT back end in `src/jit/x86_64-aarch64/` translates x86_64 to AArch64
-machine code. On an x86_64 machine that code cannot run natively, so the JIT tests build `src/pemu.c` with `-DPEMU_JIT_EMBED` and hand every block the JIT emits to
-this interpreter (`embed_hook.inc.h`). That is how the aarch64 back end is tested without an aarch64 CPU.
+The JIT (`src/jit/x86_64-aarch64/`) translates x86_64 to AArch64 machine code. The JIT tests build `src/pemu.c` with `-DPEMU_JIT_EMBED`; every block the JIT emits is run by this interpreter (`embed_hook.inc.h`). It is compiled with the system libc (`-DPEMU_UNIT_TEST_LIBC -DPEMU_EMBED`).
 
-- Used by: `tests/integration/jit_embed.sh`, `tests/integration/jit_cache.sh`, `tests/integration/jit_mprotect.sh`, `tests/integration/acq.sh` (four JIT tests). Removing this directory removes those tests.
-- Never linked into the `pemu` binary: `build.sh` does not compile it, and `nm -u` / the `nolibc` checks cover `pemu` only.
-- Compiled with the system's libc (`-DPEMU_UNIT_TEST_LIBC -DPEMU_EMBED`), like the other host-side test programs.
-- What it cannot show: how a real CPU behaves (memory ordering, cache maintenance, FPCR/FPSR corners). That is what `tests/manual/jit_hw.sh` is for, on a device.
+Used by `tests/integration/jit_embed.sh`, `jit_cache.sh`, `jit_mprotect.sh` and `acq.sh`.
+
+It cannot show real-CPU behaviour (memory ordering, cache maintenance, FPCR/FPSR corners); `tests/manual/jit_hw.sh` covers that on a device.
