@@ -105,7 +105,7 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 Images are for the supported guest architecture, whatever your CPU is. Cloud/desktop variants and BSDs are not listed. With several releases a terminal asks; in scripts use `--release`.
 
 Unpacking needs no external tool: pemu reads .tar, .gz, .xz, .bz2 and .zst itself and verifies CRC/SHA-256/XXH64.
-Unsupported: zstd dictionaries, the xz RISC-V filter, `.lzma`, bzip2 randomised blocks.
+Unsupported: zstd dictionaries, the xz RISC-V filter, `.lzma`.
 
 Each rootfs is one sparse ext2 file `NAME.img`, read and written by pemu itself: nothing is mounted and no root is needed.
 `login NAME`, `login NAME.img` and `login /path/NAME.img` are equivalent. Directory rootfs of older versions are not found.
