@@ -26,7 +26,7 @@ static int audio_opt(const char *v) {
     return 0;
 }
 static int aud_isdev(const char *p) { return p && (!strcmp(p, "/dev/dsp") || !strcmp(p, "/dev/dsp0") || !strcmp(p, "/dev/audio")); }
-static struct aud_dev *aud_find(int fd) { if (fd < 0) return NULL; for (int i = 0; i < AUD_MAXFD; i++) if (aud_t[i].fd == fd) return &aud_t[i]; return NULL; }
+static struct aud_dev *aud_find(int fd) { if (fd <= 0) return NULL; for (int i = 0; i < AUD_MAXFD; i++) if (aud_t[i].fd == fd) return &aud_t[i]; return NULL; }
 static long aud_open(long flags) {
     if ((flags & 3) == 0) return -ENODEV;                  /* recording is not supported */
     struct aud_dev *d = NULL; for (int i = 0; i < AUD_MAXFD; i++) if (aud_t[i].fd <= 0) { d = &aud_t[i]; break; }
