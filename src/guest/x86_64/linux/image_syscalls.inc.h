@@ -193,6 +193,9 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
              if ((u32) a1 == 0x80086601) { uint32_t fl; if ((r = vfs_getflags(rc.ino, &fl)) < 0) RET(r); *(int*) a2 = (int) fl; RET(0); }          /* FS_IOC_GETFLAGS (lsattr) */
              if ((u32) a1 == 0x40086602) { if (rc.flags & O_PATH) RET(-EBADF); RET(vfs_setflags(rc.ino, (uint32_t) *(int*) a2)); }                  /* FS_IOC_SETFLAGS (chattr) */
              if ((u32) a1 == 0x80087601) { uint32_t g = 0; if ((r = img_getgen(rc.ino, &g)) < 0) RET(r); *(int*) a2 = (int) g; RET(0); }                /* FS_IOC_GETVERSION */
+             if ((u32) a1 == 0x5451 || (u32) a1 == 0x5450) { RET(hs(HOP_fcntl, (long) a0, F_SETFD, (u32) a1 == 0x5451 ? 1 : 0, 0, 0, 0)); }     /* FIOCLEX / FIONCLEX */
+             if ((u32) a1 == 0x5421) { uint32_t nf = (rc.flags & ~(uint32_t) O_NONBLOCK) | (*(int*) a2 ? (uint32_t) O_NONBLOCK : 0);               /* FIONBIO */
+                 hs(HOP_pwrite64, (long) a0, (long) &nf, 4, (long) offsetof(struct vfs_rec, flags), 0, 0); RET(0); }
              if ((u32) a1 == 2) { *(int*) a2 = (int) imgfs.bs; RET(0); }                                                                           /* FIGETBSZ */
              RET(-ENOTTY);
     case 40: { /* sendfile(out, in, off*, count) */

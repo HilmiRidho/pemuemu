@@ -332,6 +332,12 @@ static long gsys(CPU*c, int*noset) {
                 return core_callat(HOP_utimensat, (long) a0, (const char*) a1, 1, (long) tp, 0, 0, 0); }
     case 253: return hs(HOP_inotify_init1, 0, 0, 0, 0, 0, 0);
     case 282: return hs(HOP_signalfd4, (long) a0, (long) a1, (long) a2, 0, 0, 0);
+    case 219: return -EINTR;                                                                                 /* restart_syscall called directly: nothing to restart */
+    case 330: return -ENOSPC;                                                                                /* pkey_alloc: no protection keys, as a CPU without PKU */
+    case 331: return -EINVAL;                                                                                /* pkey_free: no key was ever allocated */
+    case 329: if ((int) a3 != -1) return -EINVAL;                                                            /* pkey_mprotect(addr, len, prot, -1) is mprotect */
+              r = hs(HOP_mprotect, (long) a0, (long) a1, (long) a2, 0, 0, 0);
+              return r;
     case 334: return -ENOSYS;                                                                                /* rseq: glibc and others fall back (seccomp is answered by sc_call) */
     /* io_uring: its OPENAT / STATX / UNLINKAT / RENAMEAT / MKDIRAT / SYMLINKAT / LINKAT / BIND / CONNECT operations carry guest
      * paths that the KERNEL resolves later, asynchronously, from the submission ring - pemu never sees them, so they would act on the
