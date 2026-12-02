@@ -97,11 +97,11 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
   An open that the file mode forbids is retried with a temporary host `chmod` (not on images); other processes may briefly see it, and a `SIGKILL` in that window leaves it set.
 - No `ptrace`, namespaces (`unshare`, `setns`) or `io_uring`; only bind mounts. Chromium/Electron need `--no-sandbox`.
 - Slower than native, most of all on hosts without a JIT.
-- HTTPS is used for downloads, but no checksum or signature is verified.
+- Downloads are checked against the server's `SHA256SUMS`, which finds a damaged or replaced file but not a compromised server: the list comes from the same server and its GPG signature is not verified.
 
 ## Root filesystem images
 
-`pemu install` lists <https://images.linuxcontainers.org>; `pemu install NAME` downloads that distribution's `rootfs.tar.xz` into `~/.pemu/rootfs/NAME.img`.
+`pemu install` lists <https://images.linuxcontainers.org>; `pemu install NAME` downloads that distribution's `rootfs.tar.xz` into `~/.pemu/rootfs/NAME.img`, after checking its SHA-256 against the `SHA256SUMS` of that build (a mismatch installs nothing; a missing list only prints a warning).
 Images are for the supported guest architecture, whatever your CPU is. Cloud/desktop variants and BSDs are not listed. With several releases a terminal asks; in scripts use `--release`.
 
 Unpacking needs no external tool: pemu reads .tar, .gz, .xz, .bz2 and .zst itself and verifies CRC/SHA-256/XXH64.
@@ -180,6 +180,7 @@ Limits:
 | Electron / Chromium: `The SUID sandbox helper binary was found, but is not configured correctly` | there is no `ptrace`, namespace or setuid support: start the app with `--no-sandbox` |
 | `error while loading shared libraries: libXXX.so` | the library is missing in the rootfs or AppImage; install it in the rootfs (`pemu login debian apt install libXXX`) |
 | `pemu login: unknown option ...` | options go after the rootfs NAME; put `--` before a command that starts with `-` |
+| `pemu: the SHA-256 of the download is not the one in ...` | the download is damaged or was replaced: nothing was installed; run `pemu install` again, and report it if it keeps happening |
 | something fails without a message | check `~/.pemu/pemu.log`, or run with `-strace` / `PEMU_STRACE=1` |
 
 ## Development
