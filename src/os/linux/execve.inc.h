@@ -27,6 +27,7 @@ static long do_execve(const char*path, char**argv, char**envp) {
     int k = 0, keep = -1; char xs[16];
     nv[k++] = g_self;
     k = log_reexec_opts(nv, k);                           /* .pemu/pemu.log: the new image writes to the same file even if the guest changed HOME */
+    if (aud_on) { static char as[80]; snprintf(as, sizeof as, "%s:%u", aud_host, aud_port); nv[k++] = "--audio"; nv[k++] = as; }      /* /dev/dsp keeps playing on the same server */
     if (jcache_set) { nv[k++] = "--jit-cache"; nv[k++] = core_jcache; }      /* the translation cache decision, not the environment it was taken from */
     /* set-uid file: effective + saved id become the file's owner for the new image.  This must happen BEFORE core_reexec_opts() writes
        the --ids option: it was done after, so the new image always started with the old ids and a set-uid helper (dbus-daemon-launch-helper)
