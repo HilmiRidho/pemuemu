@@ -1,4 +1,4 @@
-/* tests/unit/test_fixes.c - regression tests for the second review round (see docs/REVIEW.md, "Round 2").  SPDX-License-Identifier: Apache-2.0
+/* tests/unit/test_fixes.c - regression tests.  SPDX-License-Identifier: Apache-2.0
  *   1. the openat2 default (off on Android) must survive `pemu login`'s clearenv() and reach re-exec'd children;
  *   2. openat2 gets a mode only when a file can be created (host O_TMPFILE, not a hard-coded x86 constant);
  *   3. fake root's temporary chmod (core_open_priv): inode pinned, threads serialised, mode always restored;
