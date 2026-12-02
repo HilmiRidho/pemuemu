@@ -123,6 +123,12 @@ int main(void) {
         sh("gzip -c %s > %s; head -c 3 /dev/urandom >> %s", fa, cf, cf); { unsigned char *o; size_t n; long r = decode(cf, &o, &n, 400000); tests++; if (r == 0) { fails++; printf("FAIL: garbage after a gzip member was accepted\n"); } free(o); }
         free(a); free(b); free(ab);
     }
+    /* a randomised bzip2 block (bzip2 0.9.0 wrote them; the file is made by tests/data: block CRC and combined CRC recomputed, "randomised" bit set) */
+    {
+        size_t n; unsigned char *want = slurp("tests/data/bz2_randomised.txt", &n);
+        if (!want) { tests++; fails++; printf("FAIL: tests/data/bz2_randomised.txt is missing (run from the repository root)\n"); }
+        else { expect("randomised bzip2 block", "tests/data/bz2_randomised.bz2", want, n); damage("randomised bzip2 block", "tests/data/bz2_randomised.bz2", want, n); free(want); }
+    }
     /* xz behind BCJ / delta filters (the zstd tests are in test_decompress_ext.c) */
     {
         unsigned char *data = make(120000, 0); put(f, data, 120000);
