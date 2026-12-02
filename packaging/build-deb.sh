@@ -8,7 +8,7 @@ flavor=$1 arch=$2 version=$3 bindir=$4 outdir=$5
 [ -n "$outdir" ] || { echo "usage: $0 debian|termux ARCH VERSION BINDIR OUTDIR" >&2; exit 2; }
 here=$(cd "$(dirname "$0")/.." && pwd)
 case "$flavor" in
-  # pemu is one static binary with no libc (see README "Without libc"): nothing to depend on. curl or wget is only needed by `pemu install NAME`;
+  # pemu is one static binary with no libc: nothing to depend on. curl or wget is only needed by `pemu install NAME`;
   # nothing is needed to unpack a rootfs: pemu reads .tar, .gz, .xz, .bz2 and .zst itself.
   debian) prefix=/usr; deps=""; rec="curl | wget"; sug="" ;;
   termux) prefix=/data/data/com.termux/files/usr; deps=""; rec="curl"; sug="" ;;
