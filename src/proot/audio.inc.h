@@ -80,7 +80,7 @@ static long aud_write(struct aud_dev *d, const uint8_t *in, size_t n) {
     if (no) { long e = aud_send(d->fd, (const uint8_t*) out, no * 2); if (e < 0) return e; }
     return (long) n;
 }
-static long aud_ioctl(struct aud_dev *d, u64 cmd, int *p) {
+static long aud_ioctl(struct aud_dev *d, uint64_t cmd, int *p) {
     switch ((uint32_t) cmd) {
     case 0x5000: d->acc = 0; return 0;                                   /* SNDCTL_DSP_RESET */
     case 0x5001: case 0x5008: return 0;                                  /* SYNC, POST */
@@ -106,7 +106,7 @@ static long aud_ioctl(struct aud_dev *d, u64 cmd, int *p) {
     return -ENOTTY;
 }
 /* the syscall hook: 1 = handled (*res set) */
-static int aud_sys(u64 n, u64 a0, u64 a1, u64 a2, long *res) {
+static int aud_sys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, long *res) {
     struct aud_dev *d;
     switch (n) {
     case 2:   if (aud_isdev((const char*) a0)) { *res = aud_open((long) a1); return 1; } return 0;
@@ -115,7 +115,7 @@ static int aud_sys(u64 n, u64 a0, u64 a1, u64 a2, long *res) {
     case 1:   if (!(d = aud_find((int) a0))) return 0; *res = aud_write(d, (const uint8_t*) a1, (size_t) a2); return 1;
     case 20:  { if (!(d = aud_find((int) a0))) return 0;               /* writev */
                 const struct { const uint8_t *b; size_t l; } *v = (const void*) a1; long t = 0;
-                for (u64 i = 0; i < a2; i++) { long w = aud_write(d, v[i].b, v[i].l); if (w < 0) { if (!t) t = w; break; } t += w; }
+                for (uint64_t i = 0; i < a2; i++) { long w = aud_write(d, v[i].b, v[i].l); if (w < 0) { if (!t) t = w; break; } t += w; }
                 *res = t; return 1; }
     case 16:  if (!(d = aud_find((int) a0))) return 0; *res = aud_ioctl(d, a1, (int*) a2); return 1;
     }
