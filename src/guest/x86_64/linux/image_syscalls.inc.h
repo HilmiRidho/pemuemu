@@ -205,6 +205,18 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
                long k = pis_copy((int) a1, a2 ? &off : NULL, (int) a0, NULL, a3 > (u64) PIS_MAXIO ? (size_t) PIS_MAXIO : (size_t) a3);
                if (a2 && k >= 0) *(s64*) a2 = off;
                RET(k); }
+    case 275: { /* splice(in, off_in*, out, off_out*, len, flags): one chunk, as splice returns after the first data; an offset is only valid on an image file */
+                struct vfs_rec r2; int io = vfs_rec((int) a0, &rc), oo = vfs_rec((int) a2, &r2);
+                if (!io && !oo) return 0;
+                if ((a1 && !io) || (a3 && !oo)) RET(-ESPIPE);
+                static __thread unsigned char sb[65536];
+                size_t n = a4 > sizeof sb ? sizeof sb : (size_t) a4;
+                long k = pis_rd((int) a0, sb, n, a1 ? *(s64*) a1 : -1); if (k <= 0) RET(k);
+                long w = a3 ? vfs_write((int) a2, sb, (size_t) k, *(s64*) a3) : pis_wr((int) a2, sb, (size_t) k);
+                if (w < 0) RET(w);
+                if (a1) *(s64*) a1 += w;
+                if (a3) *(s64*) a3 += w;
+                RET(w); }
     case 326: { /* copy_file_range(in, off_in*, out, off_out*, len, flags) */
                 struct vfs_rec r2; int io = vfs_rec((int) a0, &rc), oo = vfs_rec((int) a2, &r2);
                 if (!io && !oo) return 0;
