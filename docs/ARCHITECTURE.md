@@ -1,7 +1,7 @@
 # Architecture
 
 pemu is **one translation unit**: `src/pemu.c` includes the parts (`*.inc.h`) in dependency order through one manifest (`all.inc.h`) per part.
-There is no libc: `host/` holds the runtime and kernel ABI headers (README "Without libc", `build.sh`).
+There is no libc: `host/` holds the runtime and kernel ABI headers (`build.sh`).
 Today: one guest (`x86_64`), one JIT pair (`x86_64-aarch64`), two hosts (`x86_64`: interpreter; `aarch64`: interpreter + JIT).
 
 ## Map
@@ -19,7 +19,6 @@ host/hop.h            GENERATED (tools/gen_hop.py): HOP_<name> operations and th
 host/rt/  host/abi/include/  libc-free runtime / kernel ABI with libc names (x86_64, aarch64)
 tools/                     genproto, gen_sysnames, gen_hop, check_host_seam
 tests/  packaging/  .github/  tests (tests/README.md), .deb packaging, CI
-docs/REVIEW.md             review history
 ```
 
 ### Dependency rules (enforced by the build)
@@ -80,11 +79,7 @@ Include order: a part may use what the parts above it define. `static` functions
 - Arch-neutral behaviour (paths, rootfs, ids, sockets): `src/proot/`. Refusals: `src/proot/deny.inc.h`.
 - Guest numbers and argument conventions: `src/guest/x86_64/linux/syscall.inc.h`; regenerate `sysnames.inc.h` with `python3 tools/gen_sysnames.py`.
 - Image rootfs (`NAME.img`, ext2): arch-neutral code is `extfs`, `image_vfs`, `tar`, `image_rootfs`; guest syscalls on image paths/fds and `mmap` are `src/guest/x86_64/linux/image_syscalls.inc.h` (called first by `core_sys`). The sub-commands are in `subcmd.inc.h`.
-- `pemu resize` = `img_resize` in `extfs.inc.h`, under the session lock (byte 1), journaled:
-  - `extfs_grow` appends groups after the last one. Past 128 groups (16 GiB at 4 KiB blocks) the classic descriptor table is full, so the image switches to `meta_bg` (`extfs_gdblk`/`extfs_gbase` give the layout), up to `IMG_MAXG` groups = 2 TiB.
-  - `extfs_shrink`: a read-only pass counts what must move and the room available; then inodes of removed groups are renumbered (new number left in the old record), directory entries rewritten, blocks past the new end copied to free blocks (`imgfs.nblocks`/`ngrp` already set to the new size so allocators see only what stays); no-longer-needed table blocks are freed; a `meta_bg` image that fits the classic table goes back to it.
-  - Journal (`img_jr_*`, file `IMG.journal`) is an undo log: `extfs_pwrite` logs and syncs a block's old content before its first overwrite (free→new blocks are `fresh`, no record; the cache flush logs all dirty blocks first and syncs once). `img_resize` commits after the image is on disk and cuts a shrunk file only after the commit. `img_jr_recover` undoes an uncommitted journal (newest first, then old size) or finishes a committed cut; `img_jr_check` (`image_rootfs.inc.h`) runs it before `img_attach`/`img_peek`/`pemu resize`.
-  - `tests/unit/test_extfs_resize.c` kills the "process" at every n-th write (`img_jr.crash_at`) and checks e2fsck and data after recovery.
+- `pemu resize` = `img_resize` in `extfs.inc.h`, under the session lock and journaled (`img_jr_*`); design notes are in the header comments of `extfs.inc.h`. Tests: `tests/unit/test_extfs_resize.c`.
 - Tests: unit in `tests/unit/`, end to end in `tests/integration/` with a guest in `tests/guests/`.
 
 ### Add a guest architecture (e.g. riscv64)
@@ -106,11 +101,6 @@ Include order: a part may use what the parts above it define. `static` functions
 ### Toolchain, CI, version
 Compiler flags and modes: `build.sh` (every flag probed). Packaging: `packaging/build-deb.sh`. CI: `.github/workflows/build-deb.yml`. Version: `VERSION` (compiled in as `PEMU_RELEASE`, used for package names).
 
-## FUSE (src/proot/fuse.inc.h)
+## FUSE
 
-The header comment of `fuse.inc.h` is the design: pemu is the kernel side, the guest is the server; the mount is a bind of a lazily filled cache directory;
-mounts are shared between processes by an mmap'd table (`fuse_sync` in `path_r`); the server's `read`/`write` are served by `fuse_sys` from `core_sys`.
-`statfs`/`getxattr` on a mount are routed by `core_fuse_sys` (`mount.inc.h`, called from `core_sys`); `/proc/mounts` lines of a mount come from the same table
-(`fuse_minfo_get` in `fake_proc.inc.h`). The cache budget (`fuse_evict`), READDIRPLUS and INTERRUPT/DESTROY are described in the header comment. The settings
-`PEMU_FUSE_*` are read once by the first pemu and handed on as `--fuse-conf`, because `pemu login` clears the environment. Tests: `tests/unit/test_fuse.c`
-(in-process server thread) and `tests/integration/fuse.sh` (guest server).
+The design is the header comment of `src/proot/fuse.inc.h`. Tests: `tests/unit/test_fuse.c` (in-process server) and `tests/integration/fuse.sh` (guest server).
