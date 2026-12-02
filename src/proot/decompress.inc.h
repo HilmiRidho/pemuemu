@@ -14,7 +14,8 @@
  * about 150 KiB (zstd: 400 KiB); bzip2 4 bytes per byte of block size.
  * Concatenated members / streams / frames are read to the end, as gzip -dc, xz -dc, bzip2 -dc and zstd -dc do.  xz: LZMA2 with the BCJ filters (x86, PowerPC,
  * IA-64, ARM, ARM-Thumb, SPARC, ARM64) and delta in front of it, in any chain.  zstd: skippable frames are skipped.
- * Not done: bzip2's long-obsolete randomised blocks, the xz RISC-V filter, LZMA-alone (.lzma) and zstd dictionaries. */
+ * bzip2: randomised blocks (written by bzip2 0.9.0 and older) are decoded too.
+ * Not done: the xz RISC-V filter, LZMA-alone (.lzma) and zstd dictionaries. */
 #define PDEC_CHUNK 65536u                                   /* bytes decoded ahead of the reader */
 #define PDEC_MARGIN 1024u                                   /* room for the longest match / run on top of PDEC_CHUNK */
 #define PDEC_MAXDICT (1ull << 30)
@@ -69,7 +70,7 @@ struct dec_zs {
     size_t litn; unsigned char blk[131072 + 64], lit[131072 + 64];
 };
 enum { ZS_FRAME, ZS_BLOCK, ZS_TRAIL };
-struct dec_bz { int st, rl, prev; unsigned level, nleft, ttsz; uint32_t *tt, tpos, bcrc, ccrc; unsigned nstreams; };
+struct dec_bz { int st, rl, prev, rnd; unsigned rngo, rnpos, level, nleft, ttsz; uint32_t *tt, tpos, bcrc, ccrc; unsigned nstreams; };
 
 struct decomp {
     int fd, kind, err, ieof, done, ck, nofold; const char *why;       /* nofold: the check is fed by the output stage (xz filters), not from the ring */
@@ -583,13 +584,48 @@ static unsigned dec_zbits(struct decomp *d, unsigned n) {         /* n <= 24, MS
     dec_bz_fill(d, n); if (d->err) return 0;
     unsigned v = (unsigned) ((d->bb >> (d->bc - n)) & ((1ull << n) - 1)); d->bc -= n; return v;
 }
+/* the table of bzip2's randomised blocks (bzip2 0.9.0 and older wrote them): after the inverse BWT, the byte at every rNums-th position is XORed with 1 */
+static const uint16_t dec_bz_rnums[512] = {
+    619,720,127,481,931,816,813,233,566,247,985,724,205,454,863,491,
+    741,242,949,214,733,859,335,708,621,574,73,654,730,472,419,436,
+    278,496,867,210,399,680,480,51,878,465,811,169,869,675,611,697,
+    867,561,862,687,507,283,482,129,807,591,733,623,150,238,59,379,
+    684,877,625,169,643,105,170,607,520,932,727,476,693,425,174,647,
+    73,122,335,530,442,853,695,249,445,515,909,545,703,919,874,474,
+    882,500,594,612,641,801,220,162,819,984,589,513,495,799,161,604,
+    958,533,221,400,386,867,600,782,382,596,414,171,516,375,682,485,
+    911,276,98,553,163,354,666,933,424,341,533,870,227,730,475,186,
+    263,647,537,686,600,224,469,68,770,919,190,373,294,822,808,206,
+    184,943,795,384,383,461,404,758,839,887,715,67,618,276,204,918,
+    873,777,604,560,951,160,578,722,79,804,96,409,713,940,652,934,
+    970,447,318,353,859,672,112,785,645,863,803,350,139,93,354,99,
+    820,908,609,772,154,274,580,184,79,626,630,742,653,282,762,623,
+    680,81,927,626,789,125,411,521,938,300,821,78,343,175,128,250,
+    170,774,972,275,999,639,495,78,352,126,857,956,358,619,580,124,
+    737,594,701,612,669,112,134,694,363,992,809,743,168,974,944,375,
+    748,52,600,747,642,182,862,81,344,805,988,739,511,655,814,334,
+    249,515,897,955,664,981,649,113,974,459,893,228,433,837,553,268,
+    926,240,102,654,459,51,686,754,806,760,493,403,415,394,687,700,
+    946,670,656,610,738,392,760,799,887,653,978,321,576,617,626,502,
+    894,679,243,440,680,879,194,572,640,724,926,56,204,700,707,151,
+    457,449,797,195,791,558,945,679,297,59,87,824,713,663,412,693,
+    342,606,134,108,571,364,631,212,174,643,304,329,343,97,430,751,
+    497,314,983,374,822,928,140,206,73,263,980,736,876,478,430,305,
+    170,514,364,692,829,82,855,953,676,246,369,970,294,750,807,827,
+    150,790,288,923,804,378,215,828,592,281,565,555,710,82,896,831,
+    547,261,524,462,293,465,502,56,661,821,976,991,658,869,905,758,
+    745,193,768,550,608,933,378,286,215,979,792,961,61,688,793,644,
+    986,403,106,366,905,644,372,567,466,434,645,210,389,550,919,135,
+    780,773,635,389,707,100,626,958,165,504,920,176,193,713,857,265,
+    203,50,668,108,645,990,626,197,510,357,358,850,858,364,936,638
+};
 static void dec_bz_block(struct decomp *d) {
     struct dec_bz *z = &d->u.bz;
     static unsigned char sel[18002], lens[6][258]; static int32_t limit[6][23], base[6][23], perm[6][258];      /* static: a decoder is used by one thread at a time, and the stack stays small */
     unsigned char seq2un[256], mtf[256]; unsigned nin = 0, minl[6];
     uint32_t unz[256], cf[257];
     z->bcrc = (uint32_t) dec_zbits(d, 16) << 16; z->bcrc |= dec_zbits(d, 16);
-    if (dec_zbits(d, 1)) { dec_fail(d, -ENOTSUP, "randomised bzip2 block"); return; }
+    z->rnd = (int) dec_zbits(d, 1); z->rngo = 0; z->rnpos = 0;
     unsigned orig = dec_zbits(d, 24), used16 = dec_zbits(d, 16);
     for (unsigned i = 0; i < 16; i++) if (used16 & (0x8000u >> i)) { unsigned m = dec_zbits(d, 16); for (unsigned j = 0; j < 16; j++) if (m & (0x8000u >> j)) seq2un[nin++] = (unsigned char) (i * 16 + j); }
     unsigned ng = dec_zbits(d, 3), nsel = dec_zbits(d, 15);
@@ -680,6 +716,10 @@ static void dec_bz_step(struct decomp *d) {
         case BZ_OUT:
             while (z->nleft && d->pend < PDEC_CHUNK) {
                 uint32_t e = z->tt[z->tpos]; z->tpos = e >> 8; unsigned ch = e & 0xff; z->nleft--;
+                if (z->rnd) {                                   /* randomised block: undo the XOR before the run-length step */
+                    if (z->rngo == 0) { z->rngo = dec_bz_rnums[z->rnpos]; if (++z->rnpos == 512) z->rnpos = 0; }
+                    if (--z->rngo == 1) ch ^= 1u;
+                }
                 if (z->rl == 4) { while (ch--) dec_put(d, (unsigned char) z->prev); z->rl = 0; z->prev = -1; }
                 else { dec_put(d, (unsigned char) ch); if ((int) ch == z->prev) z->rl++; else { z->rl = 1; z->prev = (int) ch; } }
             }
