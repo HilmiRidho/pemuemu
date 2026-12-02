@@ -76,6 +76,7 @@ A mistake on the command line prints one line saying what is wrong plus a pointe
 | `--host-ipc` | System V IPC (`shm*`, `sem*`, `msg*`) goes to the host kernel (default: answered by pemu, one key space per session) |
 | `--kill-on-exit` | kill leftover processes when the main one exits |
 | `-k, --kernel-release R` | fake `uname -r` |
+| `--max-file-size SIZE` | no file of the image rootfs may reach SIZE (`20M`, `1G`, bytes; `EFBIG`, no signal; the guest cannot lift it) |
 | `-v, --verbose N` | log level |
 | `-strace`, `-nojit` | trace syscalls / disable the JIT |
 
@@ -121,8 +122,9 @@ Each rootfs is one sparse ext2 file `NAME.img`, read and written by pemu itself:
 - `/dev`, `/proc`, `/sys` and `-b` binds come from the host.
 - **Also supported:** extended attributes (`user.`, `trusted.`, `security.`, stored in the ext2 EA block, readable by Linux and e2fsprogs; `system.*` / POSIX ACLs are not kept),
   `O_TMPFILE` (named later with `linkat`), `fallocate` `PUNCH_HOLE` / `ZERO_RANGE`, `SEEK_DATA` / `SEEK_HOLE` from the block map, `chattr` / `lsattr` (immutable and append-only are enforced; changing them needs fake root).
+- **File size limits:** `RLIMIT_FSIZE` (`ulimit -f`, `setrlimit`, `prlimit`) is kept by pemu for files of the image and applied as the kernel does: a write that crosses the soft limit is cut, one at or past it gives `SIGXFSZ` + `EFBIG`, `truncate` / `fallocate` cannot grow a file past it; it follows `fork` and `execve`, and only a root guest can raise its hard limit. (The host's own limit cannot be used: the guest's writes are writes into the `.img` file.) Files that are bind-mounted from the host are not limited.
 - **Limits** (errors as a file system without the feature): plain ext2 only (no extents/journal/64bit); `mmap` gives a copy (writable `MAP_SHARED` = `ENODEV`); no `inotify`, `chroot`; `flock` and POSIX record locks answer "got it" without locking;
-  plain `fallocate` does not reserve blocks; no supplementary groups, no exec permission check; `--link2symlink` is unnecessary (real hard links).
+  plain `fallocate` does not reserve blocks; no supplementary groups; `execve` and `access(X_OK)` need the `x` bit of the owner / group / other class that applies to the (fake) user, and a file without any `x` bit is refused for everybody; `--link2symlink` is unnecessary (real hard links).
 
 ## Where things are
 
