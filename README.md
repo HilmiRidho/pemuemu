@@ -97,6 +97,8 @@ A mistake on the command line prints one line saying what is wrong plus a pointe
 - No `ptrace`, namespaces (`unshare`, `setns`), `io_uring`; only bind mounts. Chromium/Electron need `--no-sandbox`.
 - Slower than native, most of all on hosts without a JIT.
 
+**Added in this revision:** interpreter `enter`, `xlat`, `loop/loope/loopne`, `jecxz`; `int n` / `ins` / `outs` raise SIGSEGV like the kernel; `pkey_alloc/free/mprotect` (no keys, `mprotect` with key -1) and `restart_syscall`; `FIOCLEX/FIONCLEX/FIONBIO` on image files.
+
 ## Downloading a rootfs
 
 `pemu install` lists <https://images.linuxcontainers.org>; `pemu install NAME` fetches that distribution's `rootfs.tar.xz` into `~/.pemu/rootfs/NAME.img`.
