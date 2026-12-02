@@ -530,7 +530,47 @@ static int rootfs_dest(const char *name, char *dest, size_t sz) {
     if (core_isreg(dest)) { core_err("pemu: %s already exists (remove it first: pemu remove %s)\n", dest, name); return 1; }
     return 0;
 }
-/* pemu install NAME [--release R]: download rootfs.tar.xz of NAME from the image server and unpack it */
+/* ---- download check.  Every build directory of the image server has a SHA256SUMS file ("<64 hex>  rootfs.tar.xz", the sha256sum format).  After the download the
+ * tarball is hashed (SHA-256 of decompress_ext.inc.h) and compared with its line there.  This finds a damaged or swapped file; it does not prove who made it: the
+ * list comes from the same server (over HTTPS), and the GPG signature (SHA256SUMS.asc) is not checked.  1 = match, 0 = differs, -1 = could not be checked
+ * (no list, no line for the file, unreadable file) */
+static int hex_nib(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+static int sha256_file(const char *path, unsigned char out[32]) {
+    int fd = host_open(path, O_RDONLY); if (fd < 0) return -1;
+    static unsigned char fb[1 << 16]; struct dec_sha h; sha_init(&h);
+    for (;;) {
+        ssize_t r = host_read(fd, fb, sizeof fb);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) { host_close(fd); if (r < 0) return -1; break; }
+        sha_update(&h, fb, (size_t) r);
+    }
+    sha_final(&h, out);
+    return 0;
+}
+/* the digest of `file` in the text of a SHA256SUMS list (an optional '*' before the name and a leading "./" are accepted).  0 = found, -1 = not there.  Changes list. */
+static int sums_find(char *list, const char *file, unsigned char want[32]) {
+    char *sp = NULL;
+    for (char *l = strtok_r(list, "\n", &sp); l; l = strtok_r(NULL, "\n", &sp)) {
+        unsigned char d[32]; int i = 0;
+        for (; i < 32; i++) { int a = hex_nib(l[2 * i]), b = a < 0 ? -1 : hex_nib(l[2 * i + 1]); if (b < 0) break; d[i] = (unsigned char) (a << 4 | b); }
+        if (i < 32) continue;
+        char *n = l + 64; if (*n != ' ' && *n != '\t') continue;
+        while (*n == ' ' || *n == '\t') n++;
+        if (*n == '*') n++;
+        while (!strncmp(n, "./", 2)) n += 2;
+        size_t nl = strlen(n); while (nl && (n[nl - 1] == '\r' || n[nl - 1] == ' ')) n[--nl] = 0;
+        if (!strcmp(n, file)) { memcpy(want, d, 32); return 0; }
+    }
+    return -1;
+}
+static int verify_download(const char *sums_url, const char *file, const char *path) {
+    char *buf = NULL; size_t len = 0; unsigned char want[32], got[32];
+    if (core_fetch(sums_url, NULL, &buf, &len) != 0 || !buf) { free(buf); return -1; }
+    int f = sums_find(buf, file, want); free(buf);
+    if (f < 0 || sha256_file(path, got) < 0) return -1;
+    return memcmp(want, got, 32) == 0;
+}
+/* pemu install NAME [--release R]: download rootfs.tar.xz of NAME from the image server, check it against SHA256SUMS and unpack it */
 static int core_install_remote(const char *name, const char *release, uint64_t sizeb) {
     char dest[PATH_MAX];
     if (rootfs_dest(name, dest, sizeof dest)) return 1;       /* before any network traffic */
@@ -560,14 +600,19 @@ static int core_install_remote(const char *name, const char *release, uint64_t s
         else for (int i = first; *ans && i < first + cnt; i++) if (!strcasecmp(ix.v[i].release, ans)) { pick = i; break; }
         if (pick < 0) { fputs("pemu: cancelled\n", stderr); index_free(&ix); return 1; }
     }
-    char url[1024], tmp[PATH_MAX + 32]; const char *pa = ix.v[pick].path;
+    char url[1024], sums[1024], tmp[PATH_MAX + 32]; const char *pa = ix.v[pick].path;
     snprintf(url, sizeof url, "%s%s%s%srootfs.tar.xz", PEMU_IMG_SITE, pa[0] == '/' ? "" : "/", pa, pa[strlen(pa) - 1] == '/' ? "" : "/");
+    snprintf(sums, sizeof sums, "%s%s%s%sSHA256SUMS", PEMU_IMG_SITE, pa[0] == '/' ? "" : "/", pa, pa[strlen(pa) - 1] == '/' ? "" : "/");
     char *sl = strrchr(dest, '/'); size_t dl = (size_t) (sl - dest);
     snprintf(tmp, sizeof tmp, "%.*s/.%s.download", (int) dl, dest, name);        /* dot name: pemu list skips it */
     { char dd[PATH_MAX]; snprintf(dd, sizeof dd, "%.*s", (int) dl, dest); if (mkpath(dd) < 0) { index_free(&ix); return 1; } }
     fprintf(stderr, "pemu: downloading %s %s (build %s)\n  %s\n", ix.v[pick].distro, ix.v[pick].release, ix.v[pick].date, url);
     index_free(&ix);
     if (core_fetch(url, tmp, NULL, NULL) != 0) { host_unlink(tmp); core_err("pemu: download failed\n"); return 1; }
+    int ck = verify_download(sums, "rootfs.tar.xz", tmp);
+    if (ck == 0) { host_unlink(tmp); core_err("pemu: the SHA-256 of the download is not the one in %s: damaged or replaced file, nothing installed\n", sums); return 1; }
+    if (ck < 0) core_err("pemu: warning: no SHA-256 for rootfs.tar.xz in %s, the download was not checked\n", sums);
+    else fputs("pemu: SHA-256 ok\n", stderr);
     int rc = install_img(dest, name, tmp, 0, sizeb);                      /* the images have no top-level directory; a failed unpack leaves no image behind */
     host_unlink(tmp);
     return rc;
