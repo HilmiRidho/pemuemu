@@ -82,6 +82,7 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 
 - Rootfs path handling (symlinks and `..` cannot escape), `execve`, `#!` scripts, Unix sockets, `mount -o bind`.
 - Fake root: `ls -l`, `tar` and `dpkg` see consistent owners.
+  `setgroups`/`getgroups` are recorded (fork and `execve` keep them) and count as the group class for permissions on an image.
 - Android: hidden `/proc` files (`stat`, `loadavg`, `uptime`, ...) are faked; `/proc/mounts` and `/proc/<pid>/mountinfo` show the guest's mount table.
 - Guest `seccomp` (strict mode and classic BPF), so a program's own sandbox works. `TRACE` and `USER_NOTIF` return `ENOSYS`.
 - PID fence: inside a rootfs, signals, `sched_*`, `setpriority` and similar calls only reach processes of the same `pemu login` session (others give `ESRCH`).
@@ -117,7 +118,7 @@ Each rootfs is one sparse ext2 file `NAME.img`, read and written by pemu itself:
 - **Binds:** `/dev`, `/proc`, `/sys` and `-b` paths come from the host.
 - **Supported:** extended attributes (`user.`, `trusted.`, `security.`; `system.*` and POSIX ACLs are not kept), `O_TMPFILE`, `fallocate` `PUNCH_HOLE`/`ZERO_RANGE`, `SEEK_DATA`/`SEEK_HOLE`, `chattr`/`lsattr` (immutable and append-only are enforced; changing them needs fake root).
 - **File size limits:** `RLIMIT_FSIZE` (`ulimit -f`, `setrlimit`, `prlimit`) is enforced by pemu for image files, as the kernel does (`SIGXFSZ` and `EFBIG`). It follows `fork` and `execve`; only a root guest can raise its hard limit. Host-bind files are not limited.
-- **Not supported on images:** extents, journal and 64bit ext features; writable `MAP_SHARED` `mmap` (`ENODEV`); `inotify`; `chroot`; supplementary groups. `flock` and POSIX record locks always succeed without locking; plain `fallocate` does not reserve blocks.
+- **Not supported on images:** extents, journal and 64bit ext features; writable `MAP_SHARED` `mmap` (`ENODEV`); `inotify`; `chroot`. `flock` and POSIX record locks always succeed without locking; plain `fallocate` does not reserve blocks.
   `execve` and `access(X_OK)` require the `x` bit for the (fake) user's class; a file with no `x` bit is refused for everybody. `--link2symlink` is unnecessary (real hard links).
 
 ## Files
