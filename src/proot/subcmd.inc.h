@@ -59,6 +59,7 @@ static void core_usage(FILE *f) {
           "  -e, --env VAR=val          set an environment variable\n"
           "  -i, --change-id UID[:GID]  fake this user id\n"
           "  -k, --kernel-release R     fake `uname -r`\n"
+          "      --max-file-size SIZE   no file of the image may reach SIZE\n"
           "  -l, --link2symlink         emulate hard links\n"
           "      --no-root-id           do not fake root\n"
           "      --no-default-binds     do not share /dev, /proc, /sys\n"
@@ -189,7 +190,7 @@ static int core_login(int *pargc, char ***pargv) {
         if (LOPT("-b", "--bind")) { NEEDV(); if (nb >= PEMU_MAXB) { fputs("pemu login: too many binds\n", stderr); return 2; } bind[nb++] = v; }
         else if (LOPT("-w", "--cwd")) { NEEDV(); cwd = v; }
         else if (LOPT("-e", "--env")) { NEEDV(); if (ne >= 64) { fputs("pemu login: too many -e options\n", stderr); return 2; } env[ne++] = v; }
-        else if (LOPT("-i", "--change-id") || LOPT("-k", "--kernel-release") || LOPT("-v", "--verbose")
+        else if (LOPT("-i", "--change-id") || LOPT("-k", "--kernel-release") || LOPT("-v", "--verbose") || LOPT(NULL, "--max-file-size")
                  ){
             NEEDV();
             if (nx + 2 > 96) { fputs("pemu login: too many options\n", stderr); return 2; }

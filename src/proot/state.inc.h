@@ -114,6 +114,45 @@ static long core_rlimit(long pid, long res, const void *newp, void *oldp) {
     if (oldp) memcpy(oldp, cur, sizeof cur);
     return 0;
 }
+/* ---- RLIMIT_FSIZE and the file-size quota of an image rootfs.  The guest's writes to a file of the image are pwrite()s into the .img FILE of the host,
+ * at the image's offsets, so a host RLIMIT_FSIZE lowered by the guest would hit the image file (SIGXFSZ for pemu itself) instead of the guest's file.
+ * With an image the limit is therefore kept here: getrlimit / setrlimit / prlimit64 of RLIMIT_FSIZE are answered by fsz_sys(), and the write, truncate
+ * and fallocate paths of the image (image_vfs.inc.h, PV_FSLIM / PV_FSQUOTA / PV_FSSIG) apply it as the kernel does: a write that starts at or beyond the
+ * soft limit gives SIGXFSZ and EFBIG, one that crosses it is shortened, a file may not grow past it by truncate or fallocate.  The limit follows fork
+ * (memory) and execve (--fsize, core_reexec_opts).  fsz_quota (--max-file-size) is the same cap set by whoever starts pemu: a size no file of the image
+ * may reach, EFBIG without a signal, like the maximum file size of a file system; the guest cannot change it.  Files that are not in the image
+ * (binds, host files) are not limited by either. */
+#define FSZ_INF (~0ULL)
+static uint64_t fsz_cur = FSZ_INF, fsz_max = FSZ_INF, fsz_quota = FSZ_INF;
+#define PV_FSLIM() fsz_cur
+#define PV_FSQUOTA() fsz_quota
+#define PV_FSSIG() ((void) host_raise(SIGXFSZ))
+/* 1 = answered (*res set); 0 = not RLIMIT_FSIZE of this process: the caller goes on.  n: getrlimit 97, setrlimit 160, prlimit64 302 (guest numbers) */
+static int fsz_sys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, long *res) {
+    long pid = 0, rn; const void *newp = NULL; void *oldp = NULL;
+    if (n == 97) { rn = (long) a0; oldp = (void *) a1; }
+    else if (n == 160) { rn = (long) a0; newp = (const void *) a1; }
+    else { pid = (long) a0; rn = (long) a1; newp = (const void *) a2; oldp = (void *) a3; }
+    if (rn != 1 /* RLIMIT_FSIZE */ || (pid != 0 && pid != (long) host_getpid())) return 0;
+    uint64_t nw[2] = { fsz_cur, fsz_max };
+    if (newp) {
+        memcpy(nw, newp, sizeof nw);
+        if (nw[0] > nw[1]) { *res = -EINVAL; return 1; }
+        if (nw[1] > fsz_max && !(fakeroot ? core_uid[PEMU_E] == 0 : geteuid() == 0)) { *res = -EPERM; return 1; }   /* raising the hard limit needs privilege */
+    }
+    if (oldp) { uint64_t o[2] = { fsz_cur, fsz_max }; memcpy(oldp, o, sizeof o); }
+    if (newp) { fsz_cur = nw[0]; fsz_max = nw[1]; }
+    *res = 0; return 1;
+}
+static int parse_size(const char *s, uint64_t *out);                  /* subcmd.inc.h */
+static int opt_maxfile(const char *v) {                              /* --max-file-size SIZE */
+    uint64_t q; if (parse_size(v, &q) != 0 || !q) { core_note(PEMU_ERROR, "--max-file-size: '%s' is not a size", v); return -1; }
+    fsz_quota = q; return 0;
+}
+static int opt_fsize(const char *v) {                                /* hidden --fsize CUR,MAX,QUOTA: what a re-exec'd pemu receives */
+    unsigned long long c, m, q; if (sscanf(v, "%llu,%llu,%llu", &c, &m, &q) != 3) return -1;
+    fsz_cur = c; fsz_max = m; fsz_quota = q; return 0;
+}
 /* chown: a real root is never refused for access reasons, but Android answers EACCES for e.g. chown(/dev/pts/N) from grantpt() */
 static long force_acc(long r) { return ((r == -EPERM || r == -EACCES) && PEMU_PRIV()) ? 0 : r; }
 /* chown(2): the fake real id is swapped for the true one, so the host has a chance to accept it */

@@ -32,7 +32,9 @@ struct vfs_rec { uint64_t magic; uint32_t ino, flags; uint64_t cookie; };
  * r / w for open(), sticky directories, owner-only chmod, root-only chown.  Fake root (fsuid 0) and a session without fake ids are not checked, as before.
  * utimes (explicit times: owner; "now": owner or w) and the calls that work on an fd (fchmod / fchown / futimens / ftruncate) are checked too.
  * chattr flags (immutable, append-only) are enforced by extfs.inc.h; changing them needs fake root.
- * Not done: supplementary groups (setgroups is not recorded), exec permission at execve. */
+ * RLIMIT_FSIZE and --max-file-size apply to writes, truncate and fallocate (vfs_fs_cap / vfs_fs_grow).
+ * execve and access(X_OK) need x in the class that applies (exec.inc.h, image_syscalls.inc.h); a file without any x bit is refused for everybody.
+ * Not done: supplementary groups (setgroups is not recorded). */
 #ifndef PV_CRED
 #define PV_CRED(u, g) 0                        /* the includer's hook: 1 and the fake fsuid / fsgid when a non-root user is to be checked, 0 for none (proot.h sets it) */
 #endif
@@ -58,6 +60,32 @@ static long vfs_dir_change(uint32_t dir, const char *nm, size_t nl) {   /* creat
     if (img_stat(dir, &ds) < 0 || !(ds.mode & S_ISVTX)) return 0;
     if (img_lookup(dir, nm, nl, &e) < 0 || img_stat(e, &es) < 0) return 0;
     return (ds.uid == fu || es.uid == fu) ? 0 : -EPERM;
+}
+
+/* ---- RLIMIT_FSIZE and the file-size quota (the includer's hooks; see state.inc.h).  PV_FSLIM(): the soft RLIMIT_FSIZE of the guest process, PV_FSQUOTA(): the
+ * size no file may reach, both UINT64_MAX for none; PV_FSSIG(): send SIGXFSZ to the caller.  The limit is applied the way the kernel does it: a write that
+ * starts at or beyond it gives SIGXFSZ + EFBIG, one that crosses it is cut to the limit; the quota only cuts, EFBIG, no signal. */
+#ifndef PV_FSLIM
+#define PV_FSLIM() UINT64_MAX
+#define PV_FSQUOTA() UINT64_MAX
+#define PV_FSSIG() ((void) 0)
+#endif
+static long vfs_fs_cap(uint32_t ino, int64_t pos, size_t *n) {      /* pos: where the write starts, -2 = at the end (O_APPEND); *n is cut when it crosses a limit */
+    uint64_t lim = PV_FSLIM(), q = PV_FSQUOTA();
+    if ((lim == UINT64_MAX && q == UINT64_MAX) || !*n) return 0;
+    uint64_t at = (uint64_t) pos;
+    if (pos == -2) { struct img_st st; if (img_stat(ino, &st) < 0) return 0; at = st.size; }
+    if (lim != UINT64_MAX) { if (at >= lim) { PV_FSSIG(); return -EFBIG; } if (*n > lim - at) *n = (size_t) (lim - at); }
+    if (q != UINT64_MAX) { if (at >= q) return -EFBIG; if (*n > q - at) *n = (size_t) (q - at); }
+    return 0;
+}
+static long vfs_fs_grow(uint32_t ino, uint64_t size) {              /* truncate / fallocate to size: a file may not grow past a limit (shrinking is always fine) */
+    uint64_t lim = PV_FSLIM(), q = PV_FSQUOTA();
+    if (lim == UINT64_MAX && q == UINT64_MAX) return 0;
+    struct img_st st; if (img_stat(ino, &st) < 0 || size <= st.size) return 0;
+    if (lim != UINT64_MAX && size > lim) { PV_FSSIG(); return -EFBIG; }
+    if (q != UINT64_MAX && size > q) return -EFBIG;
+    return 0;
 }
 
 static uint32_t vfs_cwd = IMG_ROOT;                    /* the guest's working directory (an inode: it survives a rename of the directory) */
@@ -211,6 +239,7 @@ static long vfs_write(long fd, const void *buf, size_t n, int64_t off) {
     struct vfs_rec rc; if (!vfs_rec(fd, &rc)) return -EBADF;
     if ((rc.flags & PV_OACC) == 0 /* O_RDONLY */ || (rc.flags & PV_OPATH)) return -EBADF;
     long pos = (rc.flags & PV_OAPPEND) ? -2 : off >= 0 ? off : vfs_pos(fd); if (pos < 0 && pos != -2) return pos;
+    { long cr = vfs_fs_cap(rc.ino, pos, &n); if (cr < 0) return cr; }                  /* RLIMIT_FSIZE / quota */
     long r = img_write(rc.ino, pos == -2 ? UINT64_MAX : (uint64_t) pos, buf, n);
     if (r > 0 && off < 0) {                                              /* an O_APPEND write leaves the position at the new end */
         if (pos == -2) { struct img_st st; if (img_stat(rc.ino, &st) == 0) hs(HOP_lseek, fd, (long) st.size, 0, 0, 0, 0); }
@@ -238,6 +267,7 @@ static long vfs_lseek(long fd, int64_t off, int wh) {
 static long vfs_ftruncate(long fd, uint64_t size) {
     struct vfs_rec rc; if (!vfs_rec(fd, &rc)) return -EBADF;
     if ((rc.flags & PV_OACC) == 0) return -EINVAL;
+    { long cr = vfs_fs_grow(rc.ino, size); if (cr < 0) return cr; }
     return img_truncate(rc.ino, size);
 }
 
@@ -370,6 +400,7 @@ static long vfs_truncate_path(uint32_t base, const char *path, uint64_t size) {
     if (S_ISDIR(st.mode)) return -EISDIR;
     if (!S_ISREG(st.mode)) return -EINVAL;
     if ((r = vfs_perm(ino, 2)) < 0) return r;
+    if ((r = vfs_fs_grow(ino, size)) < 0) return r;
     return img_truncate(ino, size);
 }
 static __attribute__((unused)) long vfs_utimes(uint32_t base, const char *path, int follow, int set_a, uint32_t a, int set_m, uint32_t m) {

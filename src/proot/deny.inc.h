@@ -145,9 +145,13 @@ static long core_name_to_handle_at(uint64_t dirfd, const char *path, uint64_t ha
 #endif
 }
 
+static int set_uts_name(int domain, const char *name, size_t len, long *res);   /* kernel_release.inc.h */
+
 /* The syscall hook's single entry point.  Returns 1 and sets *res when the policy answered the call, 0 to let the normal translation run. */
 static int core_policy(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, long *res) {
-    if (kset && (n == 170 || n == 171)) return 0;          /* -k: sethostname / setdomainname only change the faked uname values (set_uts_name), they never reach the host */
+    if (n == 170 || n == 171) {                            /* sethostname / setdomainname: with -k or a session directory they only change the names the guest sees (set_uts_name), they never reach the host */
+        if (set_uts_name(n == 171, (const char*) a0, (size_t) a1, res)) return 1;
+    }
     const struct core_deny *d = deny_find(n);
     if (!d) return 0;
     if (deny_row_refuses(d, a0)) { log_refuse(d->how == PEMU_DN_NEWNS ? "new namespace refused (EPERM)" : "refused on purpose (EPERM): pemu cannot provide it and it would act on the host or on the emulator itself"); *res = -EPERM; return 1; }

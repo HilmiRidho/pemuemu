@@ -40,6 +40,7 @@ static long exec_resolve(const char *gpath, char **argv, char ***argvp, char *ho
             if ((e = img_stat(ino, &st)) < 0) return e;
             if (S_ISDIR(st.mode)) return -EACCES;
             if (!S_ISREG(st.mode) || !(st.mode & 0111)) return -EACCES;
+            if ((e = vfs_perm(ino, 1)) < 0) return e;          /* a fake non-root user needs x in the class (owner / group / other) that applies to it; fake root and a session without fake ids need any x bit, as above */
             k = (ssize_t) img_read(ino, 0, h, sizeof h - 1);
             if (k < 0) return (long) k;
         } else {
@@ -123,6 +124,7 @@ static int core_reexec_opts(char **nv, int k) {
         nv[k++] = "--ids"; nv[k++] = s;
     }
     if (kset) { char *s = malloc(512); RXOK(s); uts_string(s, 512); nv[k++] = "--uts"; nv[k++] = s; }
+    if (fsz_cur != FSZ_INF || fsz_max != FSZ_INF || fsz_quota != FSZ_INF) { char *s = malloc(72); RXOK(s); snprintf(s, 72, "%llu,%llu,%llu", (unsigned long long) fsz_cur, (unsigned long long) fsz_max, (unsigned long long) fsz_quota); nv[k++] = "--fsize"; nv[k++] = s; }   /* RLIMIT_FSIZE / quota (state.inc.h) */
     if (core_l2s) nv[k++] = "--link2symlink";
     if (core_verbose) { char *s = malloc(16); RXOK(s); snprintf(s, 16, "%d", core_verbose); nv[k++] = "-v"; nv[k++] = s; }
     if (core_wait && host_getpid() == core_top) { nv[k++] = "--top"; if (killall) nv[k++] = "--kill-on-exit"; }
@@ -130,4 +132,4 @@ static int core_reexec_opts(char **nv, int k) {
     return k;
 #undef RXOK
 }
-static int reexec_count(void) { return 40 + 2 * core_nb + 2 * nph; }
+static int reexec_count(void) { return 42 + 2 * core_nb + 2 * nph; }

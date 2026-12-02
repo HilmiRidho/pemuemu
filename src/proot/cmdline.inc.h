@@ -49,6 +49,8 @@ static int core_opt(int argc, char **argv, int *a) {
     VOPT("-i", "--change-id", opt_id(v));
     VOPT("-k", "--kernel-release", opt_kernel(v, 0));
     VOPT("-v", "--verbose", opt_verbose(v));
+    VOPT(NULL, "--max-file-size", opt_maxfile(v));           /* no file of an image rootfs may reach this size (state.inc.h) */
+    VOPT(NULL, "--fsize", opt_fsize(v));                     /* hidden: RLIMIT_FSIZE and quota handed to a re-exec'd pemu */
     VOPT(NULL, "--uts", opt_kernel(v, 1));                   /* hidden: state handed to a re-exec'd pemu */
     VOPT(NULL, "--ipc-session", (sysv_set_dir(v), 0));            /* hidden: the System V shm session directory of the first pemu (shm.inc.h); what a re-exec'd pemu receives */
     VOPT(NULL, "--fuse-dir", (fuse_set_base(v), 0));             /* hidden: where the FUSE mount caches live (fuse.inc.h); what a re-exec'd pemu receives */
