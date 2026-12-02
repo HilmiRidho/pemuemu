@@ -2,15 +2,17 @@
 # pemu install (list) / pemu install NAME [--release R] (download into NAME.img) / pemu remove, against a fake curl that serves a local image list and rootfs.tar.xz:
 # no network needed.  Checks: only amd64 + the default variant are listed, no cloud / desktop / BSD, a distro with several releases needs --release when
 # stdin is not a terminal, the URL is built from the index path, the rootfs unpacks into the image NAME.img (dev/ left out, no rootfs directory is made), a failed download leaves nothing behind, 'uninstall' is gone.
+# The download is checked against the SHA256SUMS of its build directory: a match installs, a wrong hash is refused (nothing left behind), a missing list only warns.
 # usage: tests/integration/install_remote.sh [BUILD_DIR]
 cd "$(dirname "$0")/../.."
 B=${1:-build}
-for t in tar xz; do command -v $t >/dev/null 2>&1 || { echo "install_remote: $t missing, skipping"; exit 0; }; done
+for t in tar xz sha256sum; do command -v $t >/dev/null 2>&1 || { echo "install_remote: $t missing, skipping"; exit 0; }; done
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 P="$(pwd)/$B/pemu"; [ -x "$P" ] || P="$B/pemu"
 mkdir -p "$T/bin" "$T/home" "$T/rf/usr/bin" "$T/rf/bin" "$T/rf/etc" "$T/rf/dev" "$T/srv/images/debian/trixie/amd64/default/20261118_05:24"
 echo ok > "$T/rf/etc/os-release"; echo x > "$T/rf/dev/node"
 tar -C "$T/rf" -cf - . | xz > "$T/srv/images/debian/trixie/amd64/default/20261118_05:24/rootfs.tar.xz"
+D="$T/srv/images/debian/trixie/amd64/default/20261118_05:24"; ( cd "$D" && sha256sum rootfs.tar.xz > SHA256SUMS )
 cat > "$T/srv/index" <<'IDX'
 debian;bookworm;amd64;cloud;20261118_05:24;/images/debian/bookworm/amd64/cloud/20261118_05:24/
 debian;bookworm;amd64;default;20261118_05:24;/images/debian/bookworm/amd64/default/20261118_05:24/
@@ -44,7 +46,9 @@ echo "$out" | grep -qE 'freebsd|ubuntu|cloud' && bad "list: freebsd / desktop-on
 [ -e "$HOME/.pemu/rootfs/debian.img" ] && bad "nothing may be created before a release is chosen"
 "$P" install debian --release nope </dev/null >/dev/null 2>&1; [ $? = 1 ] || bad "unknown release: want exit 1"
 : > "$T/urls"
-"$P" install debian --release trixie </dev/null >/dev/null 2>&1 || bad "install debian --release trixie failed"
+out=$("$P" install debian --release trixie </dev/null 2>&1) || bad "install debian --release trixie failed"
+echo "$out" | grep -q 'SHA-256 ok' || bad "a matching SHA256SUMS must be reported: $out"
+grep -qx 'https://images.linuxcontainers.org/images/debian/trixie/amd64/default/20261118_05:24/SHA256SUMS' "$T/urls" || bad "SHA256SUMS was not fetched: $(cat "$T/urls")"
 [ -f "$HOME/.pemu/rootfs/debian.img" ] || bad "no debian.img after the install"
 [ -e "$HOME/.pemu/rootfs/debian" ] && bad "a rootfs directory was made: the install must only write the image"
 "$P" list 2>/dev/null | grep -q '^debian  *.*debian\.img$' || bad "list does not show debian: $("$P" list 2>&1)"
@@ -56,6 +60,16 @@ grep -qx 'https://images.linuxcontainers.org/images/debian/trixie/amd64/default/
 "$P" uninstall debian >/dev/null 2>&1; [ $? = 2 ] || bad "'uninstall' must be refused (renamed to remove)"
 "$P" remove debian -y >/dev/null 2>&1 || bad "remove failed"
 [ -e "$HOME/.pemu/rootfs/debian.img" ] && bad "remove left the image"
+Z=0000000000000000000000000000000000000000000000000000000000000000
+cp "$D/SHA256SUMS" "$T/sums.good"; echo "$Z  rootfs.tar.xz" > "$D/SHA256SUMS"
+out=$("$P" install debian --release trixie </dev/null 2>&1); [ $? = 1 ] || bad "wrong SHA-256: want exit 1"
+echo "$out" | grep -q 'SHA-256' || bad "wrong SHA-256: no message: $out"
+[ -e "$HOME/.pemu/rootfs/debian.img" ] || [ -e "$HOME/.pemu/rootfs/.debian.download" ] && bad "wrong SHA-256 left files behind"
+rm -f "$D/SHA256SUMS"
+out=$("$P" install debian --release trixie </dev/null 2>&1) || bad "no SHA256SUMS on the server: the install must still work"
+echo "$out" | grep -q 'warning.*not checked' || bad "no SHA256SUMS: a warning is expected: $out"
+"$P" remove debian -y >/dev/null 2>&1 || bad "remove after the unchecked install failed"
+cp "$T/sums.good" "$D/SHA256SUMS"
 "$P" install alpine --release 3.9 </dev/null >/dev/null 2>&1; [ $? = 1 ] || bad "missing file on the server: want exit 1"
 [ -e "$HOME/.pemu/rootfs/alpine.img" ] || [ -e "$HOME/.pemu/rootfs/.alpine.download" ] && bad "failed download left files behind"
 [ $rc = 0 ] && echo "install_remote: ok"
