@@ -273,7 +273,19 @@ static void step(CPU*c) {
     case 0xE8: { s32 rel = imm32(&in); push(c, (u64) in.ip); c->rip = (u64) in.ip + (u64)(s64) rel; return; }
     case 0xE9: { s32 rel = imm32(&in); c->rip = (u64) in.ip + (u64)(s64) rel; return; }
     case 0xEB: { s8 rel = (s8) *in.ip++; c->rip = (u64) in.ip + (u64)(s64) rel; return; }
-    case 0xE3: { s8 rel = (s8) *in.ip++; c->rip = (u64) in.ip + (u64)(s64)(c->r[RCX] == 0 ? rel : 0); return; }
+    case 0xE3: { s8 rel = (s8) *in.ip++; u64 cx = in.addr32 ? (u64)(u32) c->r[RCX] : c->r[RCX]; c->rip = (u64) in.ip + (u64)(s64)(cx == 0 ? rel : 0); return; }   /* jrcxz / jecxz (0x67) */
+    case 0xE0: case 0xE1: case 0xE2: {                         /* loopne / loope / loop: rcx (ecx with 0x67) - 1, flags untouched */
+        s8 rel = (s8) *in.ip++; u64 cx = (in.addr32 ? (u64)(u32)(c->r[RCX] - 1) : c->r[RCX] - 1); c->r[RCX] = cx;
+        int take = cx != 0 && (op == 0xE2 || (op == 0xE1 ? !!(RF(c) & ZF_) : !(RF(c) & ZF_)));
+        c->rip = (u64) in.ip + (u64)(s64)(take ? rel : 0); return; }
+    case 0xC8: {                                               /* enter imm16, imm8 (64-bit operand size only) */
+        if (in.p66) goto bad;
+        u64 sz = *(u16u*) in.ip; in.ip += 2; unsigned lv = *in.ip++ & 31;
+        push(c, c->r[RBP]); u64 fp = c->r[RSP];
+        if (lv) { u64 bp = c->r[RBP]; for (unsigned i = 1; i < lv; i++) { bp -= 8; push(c, mrd(bp, 8)); } push(c, fp); }
+        c->r[RBP] = fp; c->r[RSP] -= sz; break; }
+    case 0xD7: setr(c, RAX, 1, 0, mrd((in.addr32 ? (u64)(u32) c->r[RBX] : c->r[RBX]) + (c->r[RAX] & 0xff) + in.seg, 1)); break;      /* xlat */
+    case 0xCD: case 0x6C: case 0x6D: case 0x6E: case 0x6F: gp_fault(c); return;     /* int n (no 32-bit syscall ABI), ins / outs: #GP -> SIGSEGV like the kernel */
     case 0xE4: case 0xE5: case 0xE6: case 0xE7: case 0xEC: case 0xED: case 0xEE: case 0xEF:
     case 0xFA: case 0xFB: case 0xF4: gp_fault(c); return;
     case 0xF5: RF(c) ^= CF_; break;
