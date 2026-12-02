@@ -175,6 +175,7 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
     case 285: FD(a0);                                                                                /* fallocate: holes and growing (img_falloc) */
               if ((s64) a2 < 0 || (s64) a3 <= 0) RET(-EINVAL);
               if ((rc.flags & O_ACCMODE) == O_RDONLY || (rc.flags & O_PATH)) RET(-EBADF);
+              if (!(a1 & 1) && a2 + a3 >= a2 && (r = vfs_fs_grow(rc.ino, a2 + a3)) < 0) RET(r);          /* the size grows: RLIMIT_FSIZE / quota */
               RET(img_falloc(rc.ino, (int) a1, a2, a3));
     case 74: case 75: case 277: FD(a0); (void) img_fsync(); RET(0);
     case 221: case 187: FD(a0); RET(0);                                                              /* fadvise64, readahead */
@@ -261,6 +262,7 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
         PATH(dfd, p, !(fl & 0x100), 0);
         if ((r = vfs_stat(IMG_ROOT, gc, 0, &st)) < 0 && (r != -ENOENT || sock_mirror_stat(gc, &st) < 0)) RET(r);
         if ((md & 1) && S_ISREG(st.mode) && !(st.mode & 0111)) RET(-EACCES);                       /* X_OK on a file nobody may execute */
+        if ((md & 1) && S_ISREG(st.mode) && (r = vfs_perm(st.ino, 1)) < 0) RET(r);                 /* ... and, for a fake non-root user, in its own class */
         RET(0); }
     case 137: { PATH(AT_FDCWD, a0, 1, 0); if ((r = vfs_stat(IMG_ROOT, gc, 0, &st)) < 0 && (r != -ENOENT || sock_mirror_stat(gc, &st) < 0)) RET(r); RET(pis_fill_statfs((u8*) a1)); }
 

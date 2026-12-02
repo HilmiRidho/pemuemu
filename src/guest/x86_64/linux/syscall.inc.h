@@ -8,6 +8,7 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     switch (n) {                                       /* hostname / domainname with -k */
     case 41: if ((int) a0 == 16 && (int) a2 == 9) RET(-EPROTONOSUPPORT);   /* NETLINK_AUDIT: shadow (useradd) and sudo treat this as "no audit" and go on */
              break;
+    case 97: case 160: case 302: { long fr; if (img_on && fsz_sys(n, a0, a1, a2, a3, &fr)) RET(fr); break; }      /* RLIMIT_FSIZE of an image rootfs is kept here (state.inc.h) */
     case 170: case 171: { long r; if (set_uts_name(n == 171, (const char*) a0, (size_t) a1, &r)) RET(r);
                           RET(core_force(hs(n == 170 ? HOP_sethostname : HOP_setdomainname, (long) a0, (long) a1, 0, 0, 0, 0))); }
     }
