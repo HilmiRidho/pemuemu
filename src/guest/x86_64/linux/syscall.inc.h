@@ -28,7 +28,17 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     case 160: if (!a1) break; RET(core_rlimit(0, (long) a0, (const void*) a1, NULL));      /* setrlimit: same layout as rlimit64 on x86_64 */
     case 302: if (!a2) break; RET(core_rlimit((long) a0, (long) a1, (const void*) a2, (void*) a3));
     case 126: RET(force_ns(hs(HOP_capset, (long) a0, (long) a1, 0, 0, 0, 0)));
-    case 116: RET(force_ns(hs(HOP_setgroups, (long) a0, (long) a1, 0, 0, 0, 0)));
+    case 116: {                                       /* setgroups: recorded (needs fake root); the host's groups are not touched */
+        if (!PEMU_PRIV()) RET(-EPERM);
+        if (a0 > PEMU_NGRP) RET(-EINVAL);
+        uint32_t g[PEMU_NGRP]; if (a0 && guest_copy(0, (void*) a1, g, (size_t) a0 * 4) < 0) RET(-EFAULT);
+        memcpy(core_grp, g, (size_t) a0 * 4); core_ngrp = (unsigned) a0; RET(0); }
+    case 115:                                         /* getgroups: size 0 asks for the count */
+        if ((int) a0 < 0) RET(-EINVAL);
+        if (a0 == 0) RET((long) core_ngrp);
+        if (a0 < core_ngrp) RET(-EINVAL);
+        if (core_ngrp && guest_copy(1, (void*) a1, core_grp, (size_t) core_ngrp * 4) < 0) RET(-EFAULT);
+        RET((long) core_ngrp);
     }
     if (!core_on) {                                    /* no rootfs: only what a fake root needs forced */
         if (!fakeroot) return 0;
