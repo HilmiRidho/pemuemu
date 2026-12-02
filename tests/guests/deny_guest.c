@@ -68,8 +68,6 @@ void _start(void) {
     res("keyctl", sc(S_keyctl, 0x7fffffff, 0, 0, 0, 0, 0));
     res("add_key", sc(S_add_key, 0, 0, 0, 0, 0, 0));
     res("request_key", sc(S_request_key, 0, 0, 0, 0, 0, 0));
-    res("sethostname", sc(S_sethostname, 0x1, 0x7fffffff, 0, 0, 0, 0));
-    res("setdomainname", sc(S_setdomainname, 0x1, 0x7fffffff, 0, 0, 0, 0));
     res("settimeofday", sc(S_settimeofday, 0x1, 0, 0, 0, 0, 0));
     res("clock_settime", sc(S_clock_settime, 0, 0x1, 0, 0, 0, 0));
     /* a struct timex asking for ADJ_SETOFFSET with an invalid tv_usec: the kernel would answer EINVAL / EPERM and never touch the clock */

@@ -1,6 +1,7 @@
 /* tests/guests/uts_guest.c - guest of tests/integration/uts.sh: the host name / NIS domain name are one per session, not per process.
  *   uts_guest             set names in a CHILD, read them in the parent (`hostname foo` is a child of the shell), set again, then exec ourselves to read
- *   uts_guest read        print "node=<nodename> domain=<domainname>" */
+ *   uts_guest read        print "node=<nodename> domain=<domainname>"
+ *   uts_guest try         sethostname("x", 1) and print what it gave: "try: <r> <strerror>" */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <string.h>
@@ -13,6 +14,7 @@ static void show(const char *what) { struct utsname u; uname(&u); printf("%s nod
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "read")) { show("exec"); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "try")) { errno = 0; int r = sethostname("x", 1); printf("try: %d %s\n", r, r ? strerror(errno) : "ok"); return 0; }
     show("start");
     pid_t c = fork();
     if (c == 0) {
