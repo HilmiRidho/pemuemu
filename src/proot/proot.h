@@ -67,6 +67,7 @@
 #include "seccomp.inc.h"
 #include "fake_proc.inc.h"
 #include "open.inc.h"
+#include "audio.inc.h"         /* --audio IP[:PORT]: OSS /dev/dsp played on a remote sound server */
 #include "idtab.inc.h"           /* fake ids of every session process, for SO_PEERCRED / SCM_CREDENTIALS */
 #include "socket.inc.h"
 #include "shm.inc.h"            /* a private /dev/shm and System V shared memory (shmget / shmat / shmdt / shmctl) that do not depend on the host */

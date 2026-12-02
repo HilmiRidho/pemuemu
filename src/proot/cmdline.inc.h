@@ -43,6 +43,7 @@ static int core_opt(int argc, char **argv, int *a) {
     const char *o = argv[*a], *v = NULL; int m;
 #define VOPT(s, l, call) if ((m = opt_value(o, s, l, argc, argv, a, &v)) != 0) return m < 0 ? -1 : ((call) < 0 ? -1 : 1)
     VOPT("-r", "--rootfs", opt_root(v));
+    VOPT(NULL, "--audio", audio_opt(v));                      /* the guest's /dev/dsp is played on IP[:PORT] (audio.inc.h); also what a re-exec'd pemu receives */
     VOPT(NULL, "--img", img_opt(v));                             /* the rootfs is the ext2 image FILE (image_rootfs.inc.h); also what a re-exec'd pemu receives */
     VOPT("-b", "--bind", opt_bind(v));
     VOPT("-w", "--cwd", (snprintf(core_wd, sizeof core_wd, "%s", v), wd_set = 1, 0));

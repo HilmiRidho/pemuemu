@@ -137,4 +137,4 @@ static int core_reexec_opts(char **nv, int k) {
     return k;
 #undef RXOK
 }
-static int reexec_count(void) { return 44 + 2 * core_nb + 2 * nph; }
+static int reexec_count(void) { return 46 + 2 * core_nb + 2 * nph; }
