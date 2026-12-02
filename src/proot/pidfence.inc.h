@@ -108,7 +108,7 @@ static int core_stat_ids(pid_t p, int *ppid, int *pgrp) {
  *  - the process itself (and its own threads, for tgkill) is in the tree by definition: no /proc at all;
  *  - an id that was found in the tree is remembered for PEMU_OWN_TTL_MS. Only positives are kept. Pids are handed out round-robin, so one cannot come
  *    back for a different process within a quarter of a second (that takes a whole pid space of forks); the old check had the same kind of race between
- *    the check and the syscall (see docs/REVIEW.md). Entry = pid | expiry << 32 in one word, so a racing reader never pairs a pid with another's expiry. */
+ *    the check and the syscall. Entry = pid | expiry << 32 in one word, so a racing reader never pairs a pid with another's expiry. */
 #define PEMU_OWN_TTL_MS 250u
 #define PEMU_OWN_N 64
 static uint64_t own_cache[PEMU_OWN_N];

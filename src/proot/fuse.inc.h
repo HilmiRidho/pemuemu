@@ -391,7 +391,7 @@ static long fuse_walk(struct fuse_mnt *m, const char *rel, uint64_t *nodes, stru
         size_t l = (size_t) (e - p);
         if (n + 1 >= FUSE_DEPTH || l > 255) { for (int i = 1; i <= n; i++) fuse_forget(m, nodes[i]); return -ENAMETOOLONG; }
         char nm[260]; memcpy(nm, p, l); nm[l] = 0;
-        struct fuse_entry_w en; size_t ol = 0;
+        struct fuse_entry_w en = {0}; size_t ol = 0;
         long r = fuse_xchg(m, FUSE_LOOKUP, nodes[n], nm, l + 1, &en, sizeof en, &ol);
         if (r == 0 && ol < sizeof en) r = -EIO;
         if (r < 0) { for (int i = 1; i <= n; i++) fuse_forget(m, nodes[i]); return r; }
@@ -596,8 +596,10 @@ static uint64_t fuse_evict(struct fuse_mnt *m, const char *keep, uint64_t max) {
     size_t cap = 64, n = 0; struct fuse_ev *ev = malloc(cap * sizeof *ev); uint64_t total = 0; struct dirent *e;
     if (!ev) { closedir(dp); return fuse_used_get(m); }
     while ((e = readdir(dp))) {
-        if (e->d_name[0] != 'F' || strlen(e->d_name) >= sizeof ev->name) continue;
-        char mp[PATH_MAX + 40], c[PATH_MAX + 64]; struct stat st; snprintf(mp, sizeof mp, "%s/%s", mk, e->d_name);
+        size_t dl = strlen(e->d_name);
+        if (e->d_name[0] != 'F' || dl >= sizeof ev->name) continue;
+        char nm[sizeof ev->name]; memcpy(nm, e->d_name, dl + 1);
+        char mp[PATH_MAX + 48], c[PATH_MAX + 64]; struct stat st; snprintf(mp, sizeof mp, "%s/%s", mk, nm);
         if (host_stat(mp, &st) != 0) continue;
         int fd = host_open(mp, O_RDONLY | O_CLOEXEC); if (fd < 0) continue;
         ssize_t k = host_read(fd, c, sizeof c - 1); host_close(fd); if (k <= 0) continue;
@@ -605,7 +607,7 @@ static uint64_t fuse_evict(struct fuse_mnt *m, const char *keep, uint64_t max) {
         *nl = 0; uint64_t sz = strtoull(c, NULL, 10); total += sz;
         if (n == cap) { struct fuse_ev *g = realloc(ev, cap * 2 * sizeof *ev); if (!g) break; ev = g; cap *= 2; }
         ev[n].sec = (int64_t) st.st_mtim.tv_sec; ev[n].nsec = st.st_mtim.tv_nsec; ev[n].size = sz; ev[n].rel = strdup(sp + 1);
-        snprintf(ev[n].name, sizeof ev[n].name, "%s", e->d_name);
+        memcpy(ev[n].name, nm, dl + 1);
         if (ev[n].rel) n++;
     }
     closedir(dp);

@@ -36,7 +36,7 @@ struct vfs_rec { uint64_t magic; uint32_t ino, flags; uint64_t cookie; };
  * execve and access(X_OK) need x in the class that applies (exec.inc.h, image_syscalls.inc.h); a file without any x bit is refused for everybody.
  * Not done: supplementary groups (setgroups is not recorded). */
 #ifndef PV_CRED
-#define PV_CRED(u, g) 0                        /* the includer's hook: 1 and the fake fsuid / fsgid when a non-root user is to be checked, 0 for none (proot.h sets it) */
+#define PV_CRED(u, g) ((void) (u), (void) (g), 0)                        /* the includer's hook: 1 and the fake fsuid / fsgid when a non-root user is to be checked, 0 for none (proot.h sets it) */
 #endif
 static long vfs_perm(uint32_t ino, unsigned want) {                  /* want: 4 read, 2 write, 1 search / execute */
     uint32_t fu = 0, fg = 0; if (!PV_CRED(&fu, &fg)) return 0;

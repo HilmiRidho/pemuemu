@@ -24,7 +24,8 @@ static int find_rootfs(const char *name, char *out, size_t sz) {
     char b[PATH_MAX]; int isimg = has_img_suffix(name);
     for (int i = 0; i < 4; i++) {
         const char *d = core_dirs(i, b, sizeof b); if (!d) continue;
-        if (isimg) snprintf(out, sz, "%s/%s", d, name); else snprintf(out, sz, "%s/%s.img", d, name);
+        int w = isimg ? snprintf(out, sz, "%s/%s", d, name) : snprintf(out, sz, "%s/%s.img", d, name);
+        if (w < 0 || (size_t) w >= sz) continue;
         if (core_isreg(out)) return 0;
     }
     if (isimg && core_isreg(name)) { snprintf(out, sz, "%s", name); return 0; }
@@ -68,12 +69,6 @@ static void core_usage(FILE *f) {
           "      --host-ipc             System V IPC goes to the host\n"
           "  -v, --verbose N            log level\n"
           "  -strace, -nojit            trace syscalls / disable the JIT\n\n"
-          "Examples:\n"
-          "  pemu install debian        download and unpack a rootfs\n"
-          "  pemu login debian          enter it as fake root\n"
-          "  pemu login debian -b $HOME:/mnt/home apt update\n"
-          "  pemu resize debian +4G     grow the image\n"
-          "  pemu ./prog arg            run one x86_64 program\n\n"
           "Environment:\n"
           "  PEMU_ROOTFS_DIR       folder for root filesystems\n"
           "  PEMU_TMPDIR=DIR       temp dir (default ~/.pemu/tmp)\n"
@@ -396,7 +391,7 @@ static int install_list(void) {
         }
         printf("\n");
     }
-    fputs("\ninstall one with: pemu install NAME [--release RELEASE]   (example: pemu install debian)\n", stderr);
+    fputs("\ninstall one with: pemu install NAME [--release RELEASE]\n", stderr);
     index_free(&ix);
     return 0;
 }
