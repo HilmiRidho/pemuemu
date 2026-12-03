@@ -1,9 +1,9 @@
-/* src/proot/decompress.inc.h - gzip, xz, bzip2 and zstd decompression in plain C. Fragment of proot.h (not self-contained). SPDX-License-Identifier: Apache-2.0 */
+/* src/proot/decompress.inc.h - gzip, xz, LZMA-alone, bzip2 and zstd decompression in plain C. Fragment of proot.h (not self-contained). SPDX-License-Identifier: Apache-2.0 */
 /* ---- decomp: a pull decompressor, so that `pemu install` needs no gzip / xz / bzip2 / zstd on the host.
  *
- *   dec_open(fd, &d, &why) sniff the first bytes of fd: gzip (1f 8b), xz (fd 37 7a 58 5a 00), bzip2 (BZh), zstd (28 b5 2f fd, or a skippable frame);
- *                           anything else is passed through unchanged.
- *                           -ENOTSUP: a format this file does not do (xz RISC-V filter, a zstd frame that needs a dictionary); why says which.
+ *   dec_open(fd, &d, &why) sniff the first bytes of fd: gzip (1f 8b), xz (fd 37 7a 58 5a 00), bzip2 (BZh), zstd (28 b5 2f fd, or a skippable frame),
+ *                           LZMA-alone (.lzma, no magic: a header that makes sense, see dec_is_alone); anything else is passed through unchanged.
+ *                           -ENOTSUP: a format this file does not do (a zstd frame that needs a dictionary, an unknown xz filter); why says which.
  *   dec_read(d, buf, n)    up to n bytes of the decompressed stream; 0 = end; -EILSEQ = corrupt or truncated data (d->why says what), -EIO, -ENOMEM.
  *   dec_finish(d)          read to the end, so that the trailers (CRC, size, index, combined CRC, zstd content checksum) are checked as well.
  *   dec_close(d)
@@ -13,14 +13,14 @@
  * every distance is range-checked.  Memory: the dictionary / window the stream asks for (xz, zstd: up to 1 GiB, taken lazily from the system) plus
  * about 150 KiB (zstd: 400 KiB); bzip2 4 bytes per byte of block size.
  * Concatenated members / streams / frames are read to the end, as gzip -dc, xz -dc, bzip2 -dc and zstd -dc do.  xz: LZMA2 with the BCJ filters (x86, PowerPC,
- * IA-64, ARM, ARM-Thumb, SPARC, ARM64) and delta in front of it, in any chain.  zstd: skippable frames are skipped.
+ * IA-64, ARM, ARM-Thumb, SPARC, ARM64, RISC-V) and delta in front of it, in any chain.  .lzma has no check: only its size (if given) or end marker.  zstd: skippable frames are skipped.
  * bzip2: randomised blocks (written by bzip2 0.9.0 and older) are decoded too.
- * Not done: the xz RISC-V filter, LZMA-alone (.lzma) and zstd dictionaries. */
+ * Not done: zstd dictionaries. */
 #define PDEC_CHUNK 65536u                                   /* bytes decoded ahead of the reader */
 #define PDEC_MARGIN 1024u                                   /* room for the longest match / run on top of PDEC_CHUNK */
 #define PDEC_MAXDICT (1ull << 30)
 
-enum { PD_RAW, PD_GZ, PD_XZ, PD_BZ, PD_ZS };
+enum { PD_RAW, PD_GZ, PD_XZ, PD_BZ, PD_ZS, PD_LZMA };
 enum { GZ_MEMBER, GZ_BLOCK, GZ_STORED, GZ_HUFF, GZ_END };
 enum { XS_SHDR, XS_BHDR, XS_CTRL, XS_RAW, XS_LZ, XS_INDEX, XS_NEXT };
 enum { BZ_STREAM, BZ_BLOCK, BZ_OUT };
@@ -52,12 +52,13 @@ struct dec_lz {                                              /* the probabilitie
 };
 struct dec_xxh { uint64_t v[4], total; unsigned char mem[32]; unsigned memn; };                  /* XXH64 (zstd's content checksum) */
 struct dec_sha { uint32_t h[8]; uint64_t total; unsigned char buf[64]; unsigned n; };            /* SHA-256 (xz check type 10) */
-struct dec_flt { int id; uint32_t pos, prev, mask; unsigned dist; unsigned char dpos, hist[256]; };   /* one xz filter in front of LZMA2: BCJ (4..10) or delta (3) */
+struct dec_flt { int id; uint32_t pos, prev, mask; unsigned dist; unsigned char dpos, hist[256]; };   /* one xz filter in front of LZMA2: BCJ (4..11) or delta (3) */
 #define PD_OBCAP (PDEC_CHUNK + 4096u)
 struct dec_xz {
     int st, pre, peek; unsigned chk, hflags, nstreams; unsigned long nblocks; uint64_t dict, csize, usize, cin; unsigned hs;
     int has_csize, has_usize, need_dict, need_props; uint32_t raw, ixcrc; uint64_t ixlen; unsigned zeros;
     struct dec_lz *lz;
+    int alone; uint64_t left;                                /* .lzma (PD_LZMA): one LZMA stream; left = bytes still to come, ~0: until the end marker */
     uint64_t got; unsigned char gotsha[32], shad[32]; struct dec_sha sha;       /* the check of the block as read / as computed */
     int nf, bend, bfl; struct dec_flt f[3]; size_t done[3], oblen, obpos; unsigned char *ob;     /* filters, in the order the decoder runs them; ob: the staging buffer behind them */
 };
@@ -364,10 +365,50 @@ static void lz_reset(struct dec_lz *L) {
     uint16_t *p = (uint16_t *) L; for (size_t i = 0; i < n; i++) p[i] = 1024;
     L->state = 0; L->rep[0] = L->rep[1] = L->rep[2] = L->rep[3] = 0;
 }
+static uint32_t lz_dist(struct dec_lz *L, unsigned len) {      /* the distance - 1 of a new match; 0xFFFFFFFF = the end marker */
+    unsigned slot = rc_tree(L, L->slot[len - 2 < 3 ? len - 2 : 3], 6); uint32_t dist;
+    if (slot < 4) return slot;
+    int nb = (int) (slot >> 1) - 1; dist = (uint32_t) (2 | (slot & 1)) << nb;
+    if (slot < 14) dist += rc_rtree(L, L->spec + dist - slot, nb);
+    else { dist += rc_direct(L, nb - 4) << 4; dist += rc_rtree(L, L->align, 4); }
+    return dist;
+}
+/* .lzma: the range coder reads one long stream, so cb[] is a window over the input (LZMA2 has the whole chunk in it) */
+#define PD_LZ_NEED 64u                                          /* more than one symbol can take */
+static void lz_fill(struct decomp *d) {
+    struct dec_lz *L = d->u.xz.lz;
+    if (L->cp) { memmove(L->cb, L->cb + L->cp, L->cl - L->cp); L->cl -= L->cp; L->cp = 0; }
+    while (L->cl < 65536) {
+        if (d->ip == d->il) { int b = dec_next(d); if (b < 0) return; L->cb[L->cl++] = (unsigned char) b; continue; }
+        size_t c = d->il - d->ip; if (c > 65536 - L->cl) c = 65536 - L->cl;
+        memcpy(L->cb + L->cl, d->ib + d->ip, c); d->ip += c; L->cl += c;
+    }
+}
+/* the end of a .lzma stream: all bytes came out (a given size may still be followed by an end marker), or the end marker was just read (marker != 0) */
+static void lz_alone_end(struct decomp *d, int marker) {
+    struct dec_lz *L = d->u.xz.lz; unsigned pbm = (1u << L->pb) - 1;
+    if (L->cl - L->cp < PD_LZ_NEED) lz_fill(d);
+    if (L->cp <= L->cl) rc_norm(L);
+    if (!marker && (L->code != 0 || L->cp < L->cl)) {            /* not over yet: only the end marker may follow */
+        unsigned st = L->state, ps = (unsigned) d->hist & pbm;
+        if (!rc_bit(L, &L->is_match[st][ps]) || rc_bit(L, &L->is_rep[st])) { dec_bad(d, "data after the end of the LZMA stream"); return; }
+        unsigned len = lz_len(L, &L->len, ps);
+        if (lz_dist(L, len) != 0xFFFFFFFFu) { dec_bad(d, "data after the end of the LZMA stream"); return; }
+        rc_norm(L);
+    }
+    if (L->cp > L->cl) { dec_bad(d, "truncated input"); return; }
+    if (L->code != 0) { dec_bad(d, "bad LZMA stream end"); return; }
+    if (L->cp != L->cl || dec_next(d) >= 0) { dec_bad(d, "garbage after the LZMA data"); return; }
+    if (!d->err) d->done = 1;
+}
 static void dec_lz_run(struct decomp *d) {                      /* symbols until the chunk is done or PDEC_CHUNK bytes are waiting */
     struct dec_xz *x = &d->u.xz; struct dec_lz *L = x->lz;
     unsigned pbm = (1u << L->pb) - 1, lpm = (1u << L->lp) - 1;
     while (L->unp && d->pend < PDEC_CHUNK) {
+        if (x->alone) {
+            if (L->cp > L->cl) { dec_bad(d, "truncated input"); return; }
+            if (L->cl - L->cp < PD_LZ_NEED) { lz_fill(d); if (d->err) return; }
+        }
         uint64_t avail = d->hist < x->dict ? d->hist : x->dict;
         unsigned pos = (unsigned) d->hist, ps = pos & pbm, st = L->state;
         if (!rc_bit(L, &L->is_match[st][ps])) {                /* a literal */
@@ -402,24 +443,61 @@ static void dec_lz_run(struct decomp *d) {                      /* symbols until
         } else {
             L->rep[3] = L->rep[2]; L->rep[2] = L->rep[1]; L->rep[1] = L->rep[0];
             len = lz_len(L, &L->len, ps); L->state = st < 7 ? 7 : 10;
-            unsigned slot = rc_tree(L, L->slot[len - 2 < 3 ? len - 2 : 3], 6), dist;
-            if (slot < 4) dist = slot;
-            else {
-                int nb = (int) (slot >> 1) - 1; dist = (2 | (slot & 1)) << nb;
-                if (slot < 14) dist += rc_rtree(L, L->spec + dist - slot, nb);
-                else { dist += rc_direct(L, nb - 4) << 4; dist += rc_rtree(L, L->align, 4); }
+            uint32_t dist = lz_dist(L, len);
+            if (dist == 0xFFFFFFFFu) {
+                if (!x->alone) dec_bad(d, "LZMA end marker in an LZMA2 chunk");
+                else if (x->left != ~0ull) dec_bad(d, "the LZMA data ends before its size");
+                else lz_alone_end(d, 1);
+                return;
             }
-            if (dist == 0xFFFFFFFFu) { dec_bad(d, "LZMA end marker in an LZMA2 chunk"); return; }
             L->rep[0] = dist;
         }
         if ((uint64_t) L->rep[0] + 1 > avail) { dec_bad(d, "bad LZMA distance"); return; }
         if (len > L->unp) { dec_bad(d, "LZMA match crosses the end of its chunk"); return; }
         dec_copy(d, (size_t) L->rep[0] + 1, len); L->unp -= len;
     }
-    if (!L->unp) {                                              /* the chunk is complete: the range coder must have used exactly its bytes */
+    if (!x->alone && !L->unp) {                                 /* the chunk is complete: the range coder must have used exactly its bytes */
         rc_norm(L);
         if (L->code != 0 || L->cp != L->cl) { dec_bad(d, "bad LZMA chunk end"); return; }
         x->st = XS_CTRL;
+    }
+}
+/* ---- LZMA-alone: 1 byte lc/lp/pb, 4 bytes dictionary size, 8 bytes size (all ones: unknown), one LZMA stream.  No magic, so the header has to be plausible
+ * (as xz decides: a dictionary of 2^n or 2^n + 2^(n-1) bytes, a size below 256 GiB) and the stream has to start with the range coder's zero byte. */
+static int dec_is_alone(const unsigned char *m, size_t n) {
+    if (n < 14 || m[0] >= 225 || m[0] % 9 + (m[0] / 9) % 5 > 4 || m[13] != 0) return 0;
+    uint32_t dict = (uint32_t) m[1] | (uint32_t) m[2] << 8 | (uint32_t) m[3] << 16 | (uint32_t) m[4] << 24;
+    if (dict != 0xFFFFFFFFu) {
+        if (dict < 4096) return 0;
+        uint32_t t = dict & (dict - 1);                          /* without its lowest bit: nothing, or one bit right above that one */
+        if (t && t != (dict & (0u - dict)) << 1) return 0;
+    }
+    uint64_t size = 0; for (int i = 0; i < 8; i++) size |= (uint64_t) m[5 + i] << (8 * i);
+    return size == ~0ull || size < (1ull << 38);
+}
+static void dec_alone_open(struct decomp *d) {
+    struct dec_xz *x = &d->u.xz; x->alone = 1;
+    unsigned p = dec_u8(d); uint64_t dict = dec_le(d, 4); x->left = dec_le(d, 8);
+    if (x->left != ~0ull && x->left < dict) dict = x->left;      /* never needed beyond the size of the data */
+    if (dict < 4096) dict = 4096;
+    if (dict > PDEC_MAXDICT) { dec_fail(d, -ENOMEM, "the LZMA dictionary is too large"); return; }
+    x->dict = dict;
+    if (dec_ring(d, (size_t) dict + PDEC_CHUNK + PDEC_MARGIN)) return;
+    struct dec_lz *L = x->lz = malloc(sizeof *x->lz);
+    if (!L) { dec_fail(d, -ENOMEM, "out of memory"); return; }
+    L->lc = p % 9; p /= 9; L->lp = p % 5; L->pb = p / 5; lz_reset(L);
+    L->cp = L->cl = 0; lz_fill(d);
+    if (d->err) return;
+    if (L->cl < 5) { dec_bad(d, "truncated input"); return; }
+    L->code = (uint32_t) L->cb[1] << 24 | (uint32_t) L->cb[2] << 16 | (uint32_t) L->cb[3] << 8 | L->cb[4]; L->range = 0xFFFFFFFFu; L->cp = 5;
+}
+static void dec_alone_step(struct decomp *d) {
+    struct dec_xz *x = &d->u.xz; struct dec_lz *L = x->lz;
+    while (!d->err && !d->done && d->pend == 0) {
+        if (!x->left) { lz_alone_end(d, 0); return; }
+        uint32_t n = x->left < (1u << 30) ? (uint32_t) x->left : 1u << 30;     /* far more than one run puts out */
+        L->unp = n; dec_lz_run(d);
+        if (x->left != ~0ull) x->left -= n - L->unp;
     }
 }
 static int dec_vlib(const unsigned char *b, size_t *p, size_t end, uint64_t *v) {   /* an xz multibyte integer from a buffer */
@@ -485,11 +563,10 @@ static void dec_xz_step(struct decomp *d) {
                     dp = hb[p]; p += (size_t) ps; continue;
                 }
                 if (f == nf - 1) { dec_bad(d, "the last xz filter is not LZMA2"); return; }
-                if (id == 0x0B) { dec_fail(d, -ENOTSUP, "xz RISC-V filter"); return; }
                 if (id == 3) {                                          /* delta: the distance - 1 */
                     if (ps != 1) { dec_bad(d, "bad xz delta filter"); return; }
                     fl_[nfl].dist = (unsigned) hb[p] + 1u;
-                } else if (id >= 4 && id <= 0x0A) {                     /* BCJ: no property, or the start offset */
+                } else if (id >= 4 && id <= 0x0B) {                     /* BCJ: no property, or the start offset */
                     if (ps != 0 && ps != 4) { dec_bad(d, "bad xz BCJ filter"); return; }
                     if (ps == 4) fl_[nfl].pos = (uint32_t) (hb[p] | hb[p + 1] << 8 | hb[p + 2] << 16 | (uint32_t) hb[p + 3] << 24);
                     fl_[nfl].prev = (uint32_t) -5; fl_[nfl].mask = 0;
@@ -738,7 +815,7 @@ static void dec_bz_step(struct decomp *d) {
 /* ======================================================================== the interface */
 static void dec_close(struct decomp *d) {
     if (!d) return;
-    if (d->kind == PD_XZ) { free(d->u.xz.lz); free(d->u.xz.ob); }
+    if (d->kind == PD_XZ || d->kind == PD_LZMA) { free(d->u.xz.lz); free(d->u.xz.ob); }
     if (d->kind == PD_BZ) free(d->u.bz.tt);
     if (d->kind == PD_ZS) free(d->u.zs);
     free(d->win); free(d);
@@ -748,7 +825,7 @@ static long dec_open(int fd, struct decomp **out, const char **why) {      /* wh
     if (!d) return -ENOMEM;
     memset(d, 0, sizeof *d);
     d->fd = fd; dec_tables();
-    size_t n = dec_peek(d, 6); long r = 0;
+    size_t n = dec_peek(d, 14); long r = 0;
     if (d->err) { r = d->err; if (why) *why = d->why; dec_close(d); return r; }
     const unsigned char *m = d->ib + d->ip;
     if (n >= 2 && m[0] == 0x1f && m[1] == 0x8b) { d->kind = PD_GZ; d->u.gz.st = GZ_MEMBER; if (dec_ring(d, 32768 + PDEC_CHUNK + PDEC_MARGIN)) r = d->err; }
@@ -764,6 +841,7 @@ static long dec_open(int fd, struct decomp **out, const char **why) {      /* wh
         else { memset(d->u.zs, 0, __builtin_offsetof(struct dec_zs, blk)); d->u.zs->st = ZS_FRAME; dec_zs_step(d); }      /* the first frame header: a window we cannot give shows here */
         r = d->err;
     }
+    else if (dec_is_alone(m, n)) { d->kind = PD_LZMA; dec_alone_open(d); r = d->err; }
     else d->kind = PD_RAW;
     if (r) { if (why) *why = d->why; dec_close(d); return r; }
     *out = d; return 0;
@@ -785,7 +863,7 @@ static long dec_read(struct decomp *d, void *dst, size_t n) {
             continue;
         }
         while (d->pend == 0 && !d->done && !d->err) {
-            switch (d->kind) { case PD_GZ: dec_gz_step(d); break; case PD_XZ: dec_xz_step(d); break; case PD_ZS: dec_zs_step(d); break; default: dec_bz_step(d); break; }
+            switch (d->kind) { case PD_GZ: dec_gz_step(d); break; case PD_XZ: dec_xz_step(d); break; case PD_ZS: dec_zs_step(d); break; case PD_LZMA: dec_alone_step(d); break; default: dec_bz_step(d); break; }
             dec_ck(d);                                       /* before the ring can wrap over what the check has not seen */
             if (d->kind == PD_XZ && d->u.xz.nf) break;      /* a block with filters began: its bytes go through the output stage */
         }

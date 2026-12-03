@@ -50,7 +50,7 @@
  *     that is delayed longer than that, exactly while its file is evicted, would read zeros;
  *   - FIFOs, sockets and device nodes of the served tree are left out, hard links become copies, owners are the host user's (fake root shows them as root);
  *   - the server must read /dev/fuse with read / readv and answer with write / writev (libfuse does); poll / epoll / splice on that fd are not served;
- *     dup / dup2 / dup3 of the fd are followed (up to 4 fds per /dev/fuse), fcntl(F_DUPFD) and close_range are not; closing the last fd of a /dev/fuse
+ *     dup / dup2 / dup3 and fcntl(F_DUPFD / F_DUPFD_CLOEXEC) of the fd are followed (up to 4 fds per /dev/fuse), close_range is not; closing the last fd of a /dev/fuse
  *     frees its slot and drops the listener (the clients then get ENOTCONN, as when the connection is aborted);
  *   - a server that does not answer within PEMU_FUSE_TIMEOUT seconds (default 60) makes that request fail with ETIMEDOUT (a real kernel waits for ever) and is
  *     sent an INTERRUPT; no BATCH_FORGET, ACCESS, FLUSH, LSEEK or notification is ever sent / handled;
@@ -920,7 +920,8 @@ static long fuse_srv_write(struct fuse_srv *s, const void *buf, size_t n) {
 }
 /* core_sys: read / readv / write / writev on the fd of /dev/fuse.  1 = handled. */
 static int fuse_sys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, long *res) {
-    if (n != 0 && n != 1 && n != 19 && n != 20 && n != 3 && n != 32 && n != 33 && n != 292) return 0;
+    if (n != 0 && n != 1 && n != 19 && n != 20 && n != 3 && n != 32 && n != 33 && n != 292 && n != 72) return 0;
+    if (n == 72 && (uint32_t) a1 != 0 /* F_DUPFD */ && (uint32_t) a1 != 1030 /* F_DUPFD_CLOEXEC */) return 0;
     struct fuse_srv *s = fuse_srv_of((int) a0); if (!s) return 0;
     struct stat st; if (host_fstat((int) a0, &st) != 0 || (uint64_t) st.st_dev != s->dev || (uint64_t) st.st_ino != s->ino) return 0;   /* the number is another file now */
     if (n == 3) { fuse_srv_delfd(s, (int) a0); return 0; }                 /* close: the guest's own close runs after this (0 = not handled) */
@@ -928,6 +929,12 @@ static int fuse_sys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, long *res
         if (n == 33 && a0 == a1) { *res = (long) a1; return 1; }
         if (s->nfd >= 4) { *res = -EMFILE; return 1; }
         long r = n == 32 ? hs(HOP_dup, (long) a0, 0, 0, 0, 0, 0) : hs(HOP_dup3, (long) a0, (long) a1, n == 292 && (a2 & 02000000) ? O_CLOEXEC : 0, 0, 0, 0);
+        if (r >= 0) fuse_srv_addfd(s, (int) r);
+        *res = r; return 1;
+    }
+    if (n == 72) {                                                         /* fcntl(F_DUPFD / F_DUPFD_CLOEXEC): the same */
+        if (s->nfd >= 4) { *res = -EMFILE; return 1; }
+        long r = hs(HOP_fcntl, (long) a0, (long) (uint32_t) a1, (long) a2, 0, 0, 0);
         if (r >= 0) fuse_srv_addfd(s, (int) r);
         *res = r; return 1;
     }

@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  *   XXH64 / SHA-256       the content checksum of zstd / check type 10 of xz
- *   dec_flt_*, dec_xzf_*    the filters in front of LZMA2: x86, PowerPC, IA-64, ARM, ARM-Thumb, SPARC, ARM64 (BCJ) and delta, applied to a copy of the
+ *   dec_flt_*, dec_xzf_*    the filters in front of LZMA2: x86, PowerPC, IA-64, ARM, ARM-Thumb, SPARC, ARM64, RISC-V (BCJ) and delta, applied to a copy of the
  *                         LZMA2 output (the dictionary needs the unfiltered bytes), in any chain; the check is taken over what comes out of the last one
  *   dec_zs_*               zstd (RFC 8878): frames, skippable frames, raw / RLE / compressed blocks, Huffman and FSE, the content checksum.  No dictionaries. */
 
@@ -182,6 +182,38 @@ static size_t dec_flt_apply(struct dec_flt *f, unsigned char *b, size_t size) {
                 ins |= (dest & 3) << 29; ins |= (dest & 0x0003FFFCu) << 3; ins |= (0u - (dest & 0x00020000u)) & 0x00E00000u;
             } else continue;
             b[i] = (unsigned char) ins; b[i + 1] = (unsigned char) (ins >> 8); b[i + 2] = (unsigned char) (ins >> 16); b[i + 3] = (unsigned char) (ins >> 24);
+        }
+        break;
+    case 11:                                                    /* RISC-V: JAL, and AUIPC + the instruction that uses it (2-byte aligned) */
+        for (; i + 8 <= size; i += 2) {
+            uint32_t pc = now + (uint32_t) i, ins = b[i], ins2;
+            if (ins == 0xEF) {                                  /* JAL with rd = x1 or x5 */
+                uint32_t b1 = b[i + 1];
+                if (b1 & 0x0D) continue;
+                uint32_t addr = ((b1 & 0xF0) << 13) | ((uint32_t) b[i + 2] << 9) | ((uint32_t) b[i + 3] << 1);
+                addr -= pc;
+                b[i + 1] = (unsigned char) ((b1 & 0x0F) | ((addr >> 8) & 0xF0));
+                b[i + 2] = (unsigned char) (((addr >> 16) & 0x0F) | ((addr >> 7) & 0x10) | ((addr << 4) & 0xE0));
+                b[i + 3] = (unsigned char) (((addr >> 4) & 0x7F) | ((addr >> 13) & 0x80));
+                i += 2; continue;
+            }
+            if ((ins & 0x7F) != 0x17) continue;                 /* AUIPC */
+            ins |= (uint32_t) b[i + 1] << 8 | (uint32_t) b[i + 2] << 16 | (uint32_t) b[i + 3] << 24;
+            if (ins & 0xE80) {                                  /* rd is neither x0 nor x2 */
+                ins2 = (uint32_t) b[i + 4] | (uint32_t) b[i + 5] << 8 | (uint32_t) b[i + 6] << 16 | (uint32_t) b[i + 7] << 24;
+                if (((ins << 8) ^ (ins2 - 3)) & 0xF8003) { i += 4; continue; }          /* not a pair */
+                uint32_t addr = (ins & 0xFFFFF000u) + (ins2 >> 20);
+                ins = 0x17u | (2u << 7) | (ins2 << 12); ins2 = addr;
+            } else {                                            /* the form the encoder made of a pair */
+                uint32_t rs1 = ins >> 27;
+                if ((uint32_t) ((ins - 0x3117) << 18) >= (rs1 & 0x1D)) { i += 2; continue; }
+                uint32_t addr = (uint32_t) b[i + 4] << 24 | (uint32_t) b[i + 5] << 16 | (uint32_t) b[i + 6] << 8 | (uint32_t) b[i + 7];
+                addr -= pc;
+                ins2 = (ins >> 12) | (addr << 20);
+                ins = 0x17u | (rs1 << 7) | ((addr + 0x800) & 0xFFFFF000u);
+            }
+            for (int k = 0; k < 4; k++) { b[i + k] = (unsigned char) (ins >> (8 * k)); b[i + 4 + k] = (unsigned char) (ins2 >> (8 * k)); }
+            i += 6;
         }
         break;
     }
