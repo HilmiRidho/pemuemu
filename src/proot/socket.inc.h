@@ -39,6 +39,12 @@ static long sock_mirror_unlink(const char *gc) {
     if (r < 0) return r;
     return host_unlink(h) < 0 ? -errno : 0;
 }
+/* chmod of a socket (dbus-daemon does chmod(socket, 0777) right after bind): the image answers ENOENT, the mode goes to the host file. */
+static long sock_mirror_chmod(const char *gc, uint32_t mode) {
+    char h[PEMU_HP]; struct stat s; long r = sock_mirror(gc, &s, h, sizeof h);
+    if (r < 0) return r;
+    return chmod(h, (mode_t) (mode & 07777)) < 0 ? -errno : 0;
+}
 static long sock_mirror_stat(const char *gc, struct img_st *o) {
     char h[PEMU_HP]; struct stat s; long r = sock_mirror(gc, &s, h, sizeof h);
     if (r < 0) return r;
