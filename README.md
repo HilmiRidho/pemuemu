@@ -92,15 +92,6 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
   Temporary files go to `$PEMU_TMPDIR`, else `~/.pemu/tmp`; on flash storage prefer a tmpfs.
 - FUSE servers inside the guest, including AppImage (see *FUSE and AppImage*).
 
-## Limitations
-
-- **Not a security boundary.** Do not run untrusted programs: `/dev`, `/proc` and `/sys` are the host's, and System V IPC is per session only unless `--host-ipc` is given.
-- **Fake root is not a privilege boundary.** `chown` is only recorded and never enforced; `setuid` always succeeds.
-  An open that the file mode forbids is retried with a temporary host `chmod` (not on images); other processes may briefly see it, and a `SIGKILL` in that window leaves it set.
-- No `ptrace`, namespaces (`unshare`, `setns`) or `io_uring`; only bind mounts. Chromium/Electron need `--no-sandbox`.
-- Slower than native, most of all on hosts without a JIT.
-- Downloads are checked against the server's `SHA256SUMS`, which finds a damaged or replaced file but not a compromised server: the list comes from the same server and its GPG signature is not verified.
-
 ## Root filesystem images
 
 `pemu install` lists <https://images.linuxcontainers.org>; `pemu install NAME` downloads that distribution's `rootfs.tar.xz` into `~/.pemu/rootfs/NAME.img`, after checking its SHA-256 against the `SHA256SUMS` of that build (a mismatch installs nothing; a missing list only prints a warning).
@@ -119,7 +110,7 @@ Each rootfs is one sparse ext2 file `NAME.img`, read and written by pemu itself:
 - **Binds:** `/dev`, `/proc`, `/sys` and `-b` paths come from the host.
 - **Supported:** extended attributes (`user.`, `trusted.`, `security.`; `system.*` and POSIX ACLs are not kept), `O_TMPFILE`, `fallocate` `PUNCH_HOLE`/`ZERO_RANGE`, `SEEK_DATA`/`SEEK_HOLE`, `chattr`/`lsattr` (immutable and append-only are enforced; changing them needs fake root).
 - **File size limits:** `RLIMIT_FSIZE` (`ulimit -f`, `setrlimit`, `prlimit`) is enforced by pemu for image files, as the kernel does (`SIGXFSZ` and `EFBIG`). It follows `fork` and `execve`; only a root guest can raise its hard limit. Host-bind files are not limited.
-- **inotify:** works on image paths, so a desktop (GIO/GLib: XFCE, GNOME, LXQt, Thunar; Qt/KDE) sees a new `.desktop` file in `/usr/share/applications` and a file moved to the trash at once, without restarting the desktop. pemu performs every change of the image, so it reports it: `IN_CREATE`, `IN_DELETE`, `IN_MOVED_FROM/TO`, `IN_MODIFY`, `IN_ATTRIB`, `IN_CLOSE_WRITE`, `IN_DELETE_SELF`, `IN_MOVE_SELF`, `IN_ONESHOT`, `IN_ONLYDIR`. It works between processes and between sessions of one image (`apt` in one terminal, the desktop in another). Differences from the kernel: `IN_ACCESS`, `IN_OPEN` and `IN_CLOSE_NOWRITE` are never sent; an inotify instance cannot watch `/proc`, `/dev`, `/sys` or `-b` paths; a reader that stays behind loses events and gets `IN_Q_OVERFLOW` (an emitter waits up to a second for a full queue first); at most 256 instances and 4096 watches per image. Details: `src/proot/image_notify.inc.h`. A session without an image keeps the host's inotify.
+- **inotify:** works on image paths, so a desktop (GIO/GLib: XFCE, GNOME, LXQt, Thunar; Qt/KDE) sees a new `.desktop` file in `/usr/share/applications` and a file moved to the trash at once, without restarting the desktop. pemu performs every change of the image, so it reports it: `IN_CREATE`, `IN_DELETE`, `IN_MOVED_FROM/TO`, `IN_MODIFY`, `IN_ATTRIB`, `IN_ACCESS`, `IN_OPEN`, `IN_CLOSE_WRITE`, `IN_CLOSE_NOWRITE`, `IN_DELETE_SELF`, `IN_MOVE_SELF`, `IN_ONESHOT`, `IN_ONLYDIR`. It works between processes and between sessions of one image (`apt` in one terminal, the desktop in another). Differences from the kernel: `IN_OPEN_EXEC` is never sent, and reads through `mmap` send no `IN_ACCESS`; an inotify instance cannot watch `/proc`, `/dev`, `/sys` or `-b` paths; a reader that stays behind loses events and gets `IN_Q_OVERFLOW` (an emitter waits up to a second for a full queue first); at most 256 instances and 4096 watches per image. Details: `src/proot/image_notify.inc.h`. A session without an image keeps the host's inotify.
 - **Not supported on images:** extents, journal and 64bit ext features; writable `MAP_SHARED` `mmap` (`ENODEV`); `chroot`. `flock` and POSIX record locks always succeed without locking; plain `fallocate` does not reserve blocks.
   `execve` and `access(X_OK)` require the `x` bit for the (fake) user's class; a file with no `x` bit is refused for everybody. `--link2symlink` is unnecessary (real hard links).
 
