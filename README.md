@@ -70,7 +70,7 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 | `--no-root-id` | do not fake root |
 | `-l, --link2symlink` | emulate hard links with symlinks |
 | `--no-default-binds` | do not share `/dev`, `/proc`, `/sys` (and no private `/dev/shm`) |
-| `--audio IP[:PORT[:PA]]` | the ALSA card `/dev/snd/*` of the guest (`controlC0`, `pcmC0D0p`; playback only) plays on a TCP sound server, default port 4712; `PA` (default 4713, `0` = off) is the server's native protocol port, and the guest gets `PULSE_SERVER=tcp:IP:PA` so `pavucontrol`, `pactl` and other PulseAudio clients reach it (server: `pactl load-module module-native-protocol-tcp port=4713 auth-ip-acl=127.0.0.1`). PulseAudio: `pactl load-module module-simple-protocol-tcp rate=44100 format=s16le channels=2 playback=true port=4712 listen=0.0.0.0`) |
+| `--audio` | a dummy ALSA card `/dev/snd/*` for the guest (`controlC0`, `pcmC0D0p` playback, `pcmC0D0c` capture), like `snd-dummy`: `aplay`, `arecord`, SDL, ffmpeg and other ALSA clients open it without error; playback is discarded and capture is silence, both at the real-time pace of the sample rate |
 | `--host-shm` | use the host's `/dev/shm` (default: a per-session directory) |
 | `--host-ipc` | send System V IPC to the host kernel (default: handled by pemu, one key space per session) |
 | `--kill-on-exit` | kill leftover processes when the main one exits |
