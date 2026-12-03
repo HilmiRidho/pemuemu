@@ -1,11 +1,15 @@
 /* tests/guests/audio_guest.c - the dummy ALSA card of pemu --audio, driven with the raw kernel ioctls (no alsa-lib). Run by tests/integration/audio.sh. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -29,6 +33,18 @@ static int setup(int fd, uint32_t rate) {
     if (ioctl(fd, 0xc2604111, p) < 0) return -1;                                                                    /* HW_PARAMS */
     return ioctl(fd, 0x4140, 0);                                                                                    /* PREPARE */
 }
+
+/* struct snd_ctl_elem_info (272 bytes) and snd_ctl_elem_value (1224) by element name; id: numid @0, iface @4, name @16 */
+static void elem_id(uint8_t *b, const char *name) { memset(b, 0, 64); *(int*) (b + 4) = 2; snprintf((char*) b + 16, 44, "%s", name); }
+static int elem_write(int c, const char *name, int64_t l, int64_t r) {
+    static uint8_t v[1224]; memset(v, 0, sizeof v); elem_id(v, name); ((int64_t*) (v + 72))[0] = l; ((int64_t*) (v + 72))[1] = r;
+    return ioctl(c, 0xc4c85513, v);
+}
+static int elem_read(int c, const char *name, int64_t *l, int64_t *r) {
+    static uint8_t v[1224]; memset(v, 0, sizeof v); elem_id(v, name);
+    int e = ioctl(c, 0xc4c85512, v); *l = ((int64_t*) (v + 72))[0]; *r = ((int64_t*) (v + 72))[1]; return e;
+}
+static void sw_availmin(int fd, uint64_t am) { uint8_t sw[136]; memset(sw, 0, sizeof sw); *(uint64_t*) (sw + 16) = am; CHECK(ioctl(fd, 0xc0884113, sw) == 0, "SW_PARAMS"); }
 
 int main(void) {
     int c = open("/dev/snd/controlC0", O_RDWR);
@@ -75,6 +91,120 @@ int main(void) {
     int zero = 1; for (size_t i = 0; i < sizeof cap / sizeof *cap; i++) if (cap[i]) zero = 0;
     CHECK(zero, "capture is silence");
     close(r);
+
+    /* the mixer: Master / Capture volume and switch, values kept and read back */
+    {
+        uint32_t cnt = 0; static uint8_t ids[64 * 8]; uint8_t el[80]; memset(el, 0, sizeof el);
+        *(uint32_t*) (el + 4) = 8; *(uint8_t**) (el + 16) = ids;                                        /* offset 0, space 8 */
+        CHECK(ioctl(c, 0xc0505510, el) == 0, "ELEM_LIST");
+        cnt = *(uint32_t*) (el + 12); CHECK(cnt == 4 && *(uint32_t*) (el + 8) == 4, "four mixer elements");
+        CHECK(*(uint32_t*) ids == 1 && !strcmp((char*) ids + 16, "Master Playback Volume"), "the first element is the Master Playback Volume");
+        memset(el, 0, sizeof el); *(uint32_t*) el = 2; *(uint32_t*) (el + 4) = 8; *(uint8_t**) (el + 16) = ids;      /* offset 2: the last two only */
+        CHECK(ioctl(c, 0xc0505510, el) == 0 && *(uint32_t*) (el + 8) == 2 && !strcmp((char*) ids + 16, "Capture Volume"), "ELEM_LIST with an offset");
+        uint8_t in[272]; memset(in, 0, sizeof in); elem_id(in, "Master Playback Volume");
+        CHECK(ioctl(c, 0xc1105511, in) == 0, "ELEM_INFO by name");
+        CHECK(*(uint32_t*) in == 1 && *(int*) (in + 64) == 2 && *(uint32_t*) (in + 68) == 3 && *(uint32_t*) (in + 72) == 2 && *(int64_t*) (in + 88) == 100, "volume: integer, read+write, 2 channels, 0..100");
+        memset(in, 0, sizeof in); *(uint32_t*) in = 4; CHECK(ioctl(c, 0xc1105511, in) == 0 && *(int*) (in + 64) == 1 && *(int64_t*) (in + 88) == 1, "ELEM_INFO by numid: the Capture Switch is a boolean");
+        memset(in, 0, sizeof in); elem_id(in, "Nope"); errno = 0; CHECK(ioctl(c, 0xc1105511, in) < 0 && errno == ENOENT, "an unknown element is ENOENT");
+        int64_t l = 0, rr = 0;
+        CHECK(elem_read(c, "Master Playback Volume", &l, &rr) == 0 && l == 100 && rr == 100, "the volume starts at 100");
+        CHECK(elem_write(c, "Master Playback Volume", 40, 60) == 1, "a changed value returns 1");
+        CHECK(elem_read(c, "Master Playback Volume", &l, &rr) == 0 && l == 40 && rr == 60, "the new value is read back");
+        CHECK(elem_write(c, "Master Playback Volume", 40, 60) == 0, "the same value returns 0");
+        errno = 0; CHECK(elem_write(c, "Master Playback Volume", 101, 0) < 0 && errno == EINVAL, "above the maximum is EINVAL");
+        CHECK(elem_read(c, "Master Playback Volume", &l, &rr) == 0 && l == 40 && rr == 60, "a refused write changes nothing");
+        CHECK(elem_write(c, "Capture Switch", 0, 1) == 1 && elem_read(c, "Capture Switch", &l, &rr) == 0 && l == 0 && rr == 1, "a switch");
+        int hw = 0; CHECK(ioctl(c, 0xc0045520 /* HWDEP_NEXT_DEVICE */, &hw) == 0 && hw == -1, "HWDEP_NEXT_DEVICE: no device");
+        hw = -1; CHECK(ioctl(c, 0x80045530 /* PCM_NEXT_DEVICE */, &hw) == 0 && hw == 0, "PCM_NEXT_DEVICE: device 0");
+    }
+
+    /* dup: the new descriptor is the same card state; the original can go */
+    {
+        int p1 = open("/dev/snd/pcmC0D0p", O_WRONLY); CHECK(p1 >= 0 && setup(p1, 8000) == 0, "playback for dup");
+        int p2 = dup(p1); CHECK(p2 >= 0, "dup"); int ver2 = 0;
+        CHECK(ioctl(p2, 0x80044100, &ver2) == 0 && ver2 != 0, "the dup'ed descriptor answers the PCM ioctls");
+        static int16_t one[160 * 2]; CHECK(write(p2, one, sizeof one) == (ssize_t) sizeof one, "a write through the dup (prepared by the original)");
+        close(p1);
+        CHECK(ioctl(p2, 0x80044100, &ver2) == 0, "the dup lives on after the original is closed");
+        int p3 = fcntl(p2, F_DUPFD_CLOEXEC, 20); CHECK(p3 >= 20 && (fcntl(p3, F_GETFD) & FD_CLOEXEC), "fcntl F_DUPFD_CLOEXEC");
+        CHECK(ioctl(p3, 0x80044100, &ver2) == 0, "... and it is the card too");
+        int p4 = dup2(p3, 30); CHECK(p4 == 30 && ioctl(p4, 0x80044100, &ver2) == 0, "dup2");
+        int p5 = dup3(p3, 31, O_CLOEXEC); CHECK(p5 == 31 && ioctl(p5, 0x80044100, &ver2) == 0 && (fcntl(p5, F_GETFD) & FD_CLOEXEC), "dup3 with O_CLOEXEC");
+        int nul = open("/dev/null", O_RDWR); CHECK(dup2(nul, 30) == 30, "dup2 of /dev/null over an audio descriptor");
+        errno = 0; CHECK(ioctl(30, 0x80044100, &ver2) < 0 && errno == ENOTTY, "that descriptor is not the card any more");
+        CHECK(ioctl(p5, 0x80044100, &ver2) == 0, "the others still are");
+        close(nul); close(30); close(31); close(p3); close(p2);
+        int p6 = open("/dev/snd/pcmC0D0p", O_WRONLY); CHECK(p6 >= 0, "all descriptors closed, the card can be opened again"); close(p6);
+    }
+
+    /* poll: a full playback buffer is not writable until avail_min frames of room are free, capture is readable once avail_min frames have arrived, the control
+     * node has no events */
+    {
+        int pp = open("/dev/snd/pcmC0D0p", O_WRONLY | O_NONBLOCK); CHECK(pp >= 0 && setup(pp, 8000) == 0, "playback for poll"); sw_availmin(pp, 160);
+        struct pollfd pf = { pp, POLLOUT, 0 };
+        CHECK(poll(&pf, 1, 0) == 1 && (pf.revents & POLLOUT), "an empty playback buffer is writable");
+        static int16_t full[640 * 2]; CHECK(write(pp, full, sizeof full) == (ssize_t) sizeof full, "fill the buffer (80 ms)");
+        pf.revents = 0; CHECK(poll(&pf, 1, 0) == 0, "a full buffer is not writable");
+        double t0 = now(); pf.revents = 0; int pr = poll(&pf, 1, 2000); double tp = now() - t0;
+        CHECK(pr == 1 && (pf.revents & POLLOUT), "poll returns when there is room");
+        CHECK(tp > 0.005 && tp < 0.5, "... after about one period (20 ms), not at once and not at the timeout");
+        struct pollfd pi = { pp, POLLIN, 0 }; t0 = now(); CHECK(poll(&pi, 1, 100) == 0 && now() - t0 > 0.08, "a playback descriptor is never readable");
+        close(pp);
+
+        int cp = open("/dev/snd/pcmC0D0c", O_RDONLY | O_NONBLOCK); CHECK(cp >= 0 && setup(cp, 8000) == 0, "capture for poll"); sw_availmin(cp, 400);
+        struct pollfd cf = { cp, POLLIN, 0 }; t0 = now(); int cr = poll(&cf, 1, 2000); tp = now() - t0;
+        CHECK(cr == 1 && (cf.revents & POLLIN), "capture becomes readable"); CHECK(tp > 0.03 && tp < 0.5, "... after avail_min frames (50 ms)");
+        static int16_t cb[400 * 2]; errno = 0; ssize_t g2 = read(cp, cb, sizeof cb); CHECK(g2 == (ssize_t) sizeof cb, "and the read gets them at once");
+        struct timespec ts = { 0, 5 * 1000 * 1000 }; cf.revents = 0; CHECK(ppoll(&cf, 1, &ts, NULL) == 0, "ppoll: nothing new within 5 ms");
+        close(cp);
+
+        struct pollfd cc = { c, POLLIN, 0 }; t0 = now(); CHECK(poll(&cc, 1, 120) == 0 && now() - t0 > 0.10, "the control node: no events, poll waits out its timeout");
+        int fl2 = fcntl(c, F_GETFL); fcntl(c, F_SETFL, fl2 | O_NONBLOCK); char ev[64]; errno = 0;
+        CHECK(read(c, ev, sizeof ev) < 0 && errno == EAGAIN, "reading events on a non-blocking control node: EAGAIN"); fcntl(c, F_SETFL, fl2);
+        struct pollfd mixed[2] = { { c, POLLIN, 0 }, { 1, POLLOUT, 0 } };
+        CHECK(poll(mixed, 2, 0) >= 1 && (mixed[1].revents & POLLOUT), "a set with other descriptors still goes to the host");
+    }
+
+    /* the directories and /proc/asound */
+    {
+        struct stat st; CHECK(stat("/dev/snd", &st) == 0 && S_ISDIR(st.st_mode), "stat /dev/snd: a directory");
+        CHECK(stat("/dev/snd/controlC0", &st) == 0 && S_ISCHR(st.st_mode), "stat controlC0: a character device");
+        CHECK(stat("/proc/asound", &st) == 0 && S_ISDIR(st.st_mode) && stat("/proc/asound/cards", &st) == 0 && S_ISREG(st.st_mode), "stat /proc/asound and cards");
+        int seen = 0; DIR *dd = opendir("/dev/snd"); CHECK(dd != NULL, "opendir /dev/snd");
+        if (dd) {
+            struct dirent *de; int dfd = dirfd(dd);
+            while ((de = readdir(dd))) {
+                if (!strcmp(de->d_name, "controlC0") || !strcmp(de->d_name, "pcmC0D0p") || !strcmp(de->d_name, "pcmC0D0c")) { seen++; CHECK(de->d_type == DT_CHR, "d_type of a node is DT_CHR"); }
+                else CHECK(!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."), "no other names in /dev/snd");
+            }
+            CHECK(seen == 3, "readdir lists the three nodes");
+            CHECK(fstatat(dfd, "pcmC0D0p", &st, 0) == 0 && S_ISCHR(st.st_mode), "fstatat relative to the directory descriptor");
+            CHECK(faccessat(dfd, "nope", F_OK, 0) < 0, "an unknown name below the directory does not exist");
+            int nfd = openat(dfd, "controlC0", O_RDWR); int v = 0; CHECK(nfd >= 0 && ioctl(nfd, 0x80045500, &v) == 0, "openat relative to the directory descriptor"); if (nfd >= 0) close(nfd);
+            rewinddir(dd); seen = 0; while ((de = readdir(dd))) seen++; CHECK(seen == 5, "rewinddir and a second pass");
+            closedir(dd);
+        }
+        char buf[512]; int fd = open("/proc/asound/cards", O_RDONLY); ssize_t k = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
+        CHECK(k > 0 && (buf[k] = 0, strstr(buf, "Pemu") != NULL), "/proc/asound/cards names the card"); if (fd >= 0) close(fd);
+        fd = open("/proc/asound/devices", O_RDONLY); k = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
+        CHECK(k > 0 && (buf[k] = 0, strstr(buf, "digital audio playback") && strstr(buf, "digital audio capture") && strstr(buf, "control")), "/proc/asound/devices lists control, playback, capture"); if (fd >= 0) close(fd);
+        fd = open("/proc/asound/version", O_RDONLY); k = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1; CHECK(k > 0, "/proc/asound/version"); if (fd >= 0) close(fd);
+        fd = open("/proc/asound/pcm", O_RDONLY); k = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1; CHECK(k > 0 && (buf[k] = 0, strstr(buf, "playback 1")), "/proc/asound/pcm"); if (fd >= 0) close(fd);
+        errno = 0; CHECK(open("/proc/asound/cards", O_WRONLY) < 0 && errno == EACCES, "/proc/asound/cards is read-only");
+        errno = 0; CHECK(open("/proc/asound/card0", O_RDONLY) < 0 && errno == ENOENT, "no card0 directory");
+        errno = 0; CHECK(open("/dev/snd", O_WRONLY) < 0 && errno == EISDIR, "a directory cannot be opened for writing");
+    }
+
+    /* readv on capture */
+    {
+        int rc = open("/dev/snd/pcmC0D0c", O_RDONLY); CHECK(rc >= 0 && setup(rc, 8000) == 0, "capture for readv");
+        static int16_t a[200 * 2], b[200 * 2]; memset(a, 0x55, sizeof a); memset(b, 0x55, sizeof b);
+        struct iovec iv[2] = { { a, sizeof a }, { b, sizeof b } };
+        CHECK(readv(rc, iv, 2) == (ssize_t) (sizeof a + sizeof b), "readv returns both buffers");
+        int z = 1; for (size_t i = 0; i < 400; i++) if (a[i] || b[i]) z = 0; CHECK(z, "readv delivers silence");
+        close(rc);
+    }
+    close(c);
     puts(bad ? "audio guest: FAILED" : "audio guest: ok");
     return bad;
 }
