@@ -10,7 +10,8 @@
  * Known limits (each answers with the errno a file system without the feature would give):
  *   - mmap: the guest gets a copy of the file (pis_snap): MAP_PRIVATE and read-only MAP_SHARED work; a writable MAP_SHARED is ENODEV;
  *   - extended attributes: user.*, trusted.*, security.* are kept in the ext2 EA block (extfs.inc.h); system.* (POSIX ACLs) is ENODATA / EOPNOTSUPP;
- *     inotify: ENOSYS; mknod of a device by a non-fake root: EPERM; flock and POSIX record locks answer "got it" without locking;
+ *     inotify works on the image (image_notify.inc.h: an instance is a socket, pemu says what it changes); mknod of a device by a non-fake root: EPERM;
+ *     flock and POSIX record locks answer "got it" without locking;
  *   - O_TMPFILE works (an unnamed file; linkat with AT_EMPTY_PATH or /proc/self/fd/N names it); fallocate PUNCH_HOLE / ZERO_RANGE free blocks, plain
  *     fallocate and KEEP_SIZE only move the size; SEEK_DATA / SEEK_HOLE read the block map; FS_IOC_GETFLAGS / SETFLAGS (chattr +i / +a are enforced);
  *   - no permission checks beyond what the guest's own ids give: the image is the guest's file system and the host user owns the file. */
@@ -104,7 +105,7 @@ static long pis_snap(const struct vfs_rec *rc, u64 off, u64 len) {
 }
 
 /* ---- timestamps.  kind 0: now, 1: struct timespec[2] (UTIME_NOW / UTIME_OMIT), 2: struct timeval[2], 3: struct utimbuf */
-static long pis_utime(uint32_t ino, int kind, const void *t) {
+static long pis_utime(uint32_t ino, int kind, const void *t, long fd, const char *gp) {     /* fd >= 0: the call worked on that open file, else on the canonical path gp (for the inotify event) */
     uint32_t now = (uint32_t) time(NULL), a = now, m = now; int sa = 1, sm = 1, ex = 0;   /* ex: a time given explicitly (owner only), not "now" */
     const s64 *q = (const s64*) t;
     if (kind && !q) kind = 0;
@@ -122,7 +123,9 @@ static long pis_utime(uint32_t ino, int kind, const void *t) {
     unsigned mask = (sa ? 8u : 0) | (sm ? 16u : 0);
     if (!mask) return 0;
     long pr = vfs_utime_perm(ino, ex); if (pr < 0) return pr;
-    return img_setattr(ino, mask, 0, 0, 0, a, m);
+    pr = img_setattr(ino, mask, 0, 0, 0, a, m);
+    if (pr == 0) { if (fd >= 0) PV_NOTIFY_FD(PVN_ATTRIB, fd, ino); else if (gp) vfs_note_path(PVN_ATTRIB, IMG_ROOT, gp, 0, ino); }
+    return pr;
 }
 
 /* x86_64 struct statfs (120 bytes) of the image: ext2 */
@@ -176,12 +179,14 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
               if ((s64) a2 < 0 || (s64) a3 <= 0) RET(-EINVAL);
               if ((rc.flags & O_ACCMODE) == O_RDONLY || (rc.flags & O_PATH)) RET(-EBADF);
               if (!(a1 & 1) && a2 + a3 >= a2 && (r = vfs_fs_grow(rc.ino, a2 + a3)) < 0) RET(r);          /* the size grows: RLIMIT_FSIZE / quota */
-              RET(img_falloc(rc.ino, (int) a1, a2, a3));
+              r = img_falloc(rc.ino, (int) a1, a2, a3);
+              if (r == 0) PV_NOTIFY_FD(PVN_MODIFY, (int) a0, rc.ino);
+              RET(r);
     case 74: case 75: case 277: FD(a0); (void) img_fsync(); RET(0);
     case 221: case 187: FD(a0); RET(0);                                                              /* fadvise64, readahead */
     case 73: FD(a0); RET(0);                                                                         /* flock */
-    case 91: FD(a0); RET(vfs_chmod_ino(rc.ino, (uint32_t) a1 & 07777));
-    case 93: FD(a0); RET(vfs_chown_ino(rc.ino, (uint32_t) a1, (uint32_t) a2));
+    case 91: FD(a0); r = vfs_chmod_ino(rc.ino, (uint32_t) a1 & 07777); if (r == 0) PV_NOTIFY_FD(PVN_ATTRIB, (int) a0, rc.ino); RET(r);
+    case 93: FD(a0); r = vfs_chown_ino(rc.ino, (uint32_t) a1, (uint32_t) a2); if (r == 0) PV_NOTIFY_FD(PVN_ATTRIB, (int) a0, rc.ino); RET(r);
     case 5:  { FD(a0); u8 *o = (u8*) a1; if ((r = img_stat(rc.ino, &st)) < 0) RET(r); vfs_fill_stat(o, &st); RET(0); }
     case 138: FD(a0); RET(pis_fill_statfs((u8*) a1));
     case 72: { FD(a0); int h; r = pis_fcntl((int) a0, a1, a2, &rc, &h); if (h) RET(r); return 0; }
@@ -230,10 +235,10 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
                vfs_cwd = rc.ino; core_lock(); strcpy(core_cwd, g); core_unlock(); RET(0); }
     /* extended attributes of an open file: fsetxattr / fgetxattr / flistxattr / fremovexattr (an O_PATH fd is EBADF) */
     case 190: FD(a0); if (rc.flags & O_PATH) RET(-EBADF); if (a3 > 65536) RET(-E2BIG); if (a3 && !a2) RET(-EFAULT);
-              RET(vfs_xset(rc.ino, (const char*) a1, (const void*) a2, (size_t) a3, (int) a4));
+              r = vfs_xset(rc.ino, (const char*) a1, (const void*) a2, (size_t) a3, (int) a4); if (r == 0) PV_NOTIFY_FD(PVN_ATTRIB, (int) a0, rc.ino); RET(r);
     case 193: FD(a0); if (rc.flags & O_PATH) RET(-EBADF); RET(vfs_xget(rc.ino, (const char*) a1, (void*) a2, (size_t) a3));
     case 196: FD(a0); if (rc.flags & O_PATH) RET(-EBADF); RET(vfs_xlist(rc.ino, (char*) a1, (size_t) a2));
-    case 199: FD(a0); if (rc.flags & O_PATH) RET(-EBADF); RET(vfs_xremove(rc.ino, (const char*) a1));
+    case 199: FD(a0); if (rc.flags & O_PATH) RET(-EBADF); r = vfs_xremove(rc.ino, (const char*) a1); if (r == 0) PV_NOTIFY_FD(PVN_ATTRIB, (int) a0, rc.ino); RET(r);
 
     /* ---- mmap */
     case 9: {
@@ -328,17 +333,17 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
     case 80:  { PATH(AT_FDCWD, a0, 1, 0); r = vfs_chdir(IMG_ROOT, gc); if (r == 0) { core_lock(); strcpy(core_cwd, gc); core_unlock(); } RET(r); }
 
     /* ---- timestamps */
-    case 280: { if (!a1) { FD(a0); RET(pis_utime(rc.ino, a2 ? 1 : 0, (const void*) a2)); }
+    case 280: { if (!a1) { FD(a0); RET(pis_utime(rc.ino, a2 ? 1 : 0, (const void*) a2, (long) (int) a0, NULL)); }
                 PATH(a0, a1, !(a3 & 0x100), 0); if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
-                RET(pis_utime(ino, a2 ? 1 : 0, (const void*) a2)); }
-    case 235: PATH(AT_FDCWD, a0, 1, 0); if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r); RET(pis_utime(ino, a1 ? 2 : 0, (const void*) a1));
-    case 132: PATH(AT_FDCWD, a0, 1, 0); if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r); RET(pis_utime(ino, a1 ? 3 : 0, (const void*) a1));
-    case 261: PATH(a0, a1, 1, 0);       if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r); RET(pis_utime(ino, a2 ? 2 : 0, (const void*) a2));
+                RET(pis_utime(ino, a2 ? 1 : 0, (const void*) a2, -1, gc)); }
+    case 235: PATH(AT_FDCWD, a0, 1, 0); if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r); RET(pis_utime(ino, a1 ? 2 : 0, (const void*) a1, -1, gc));
+    case 132: PATH(AT_FDCWD, a0, 1, 0); if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r); RET(pis_utime(ino, a1 ? 3 : 0, (const void*) a1, -1, gc));
+    case 261: PATH(a0, a1, 1, 0);       if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r); RET(pis_utime(ino, a2 ? 2 : 0, (const void*) a2, -1, gc));
 
     /* ---- extended attributes of a path (the l-forms do not follow a final symlink; the canonical path has its last symlink resolved already when they do) */
     case 188: case 189: PATH(AT_FDCWD, a0, n == 188, 0); if (a3 > 65536) RET(-E2BIG); if (a3 && !a2) RET(-EFAULT);
               if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
-              RET(vfs_xset(ino, (const char*) a1, (const void*) a2, (size_t) a3, (int) a4));
+              r = vfs_xset(ino, (const char*) a1, (const void*) a2, (size_t) a3, (int) a4); if (r == 0) vfs_note_path(PVN_ATTRIB, IMG_ROOT, gc, 0, ino); RET(r);
     case 191: case 192: PATH(AT_FDCWD, a0, n == 191, 0);
               if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
               RET(vfs_xget(ino, (const char*) a1, (void*) a2, (size_t) a3));
@@ -347,8 +352,30 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
               RET(vfs_xlist(ino, (char*) a1, (size_t) a2));
     case 197: case 198: PATH(AT_FDCWD, a0, n == 197, 0);
               if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
-              RET(vfs_xremove(ino, (const char*) a1));
-    case 254: { PATH(AT_FDCWD, a1, !(a2 & 0x02000000), 0); RET(-ENOSYS); }                          /* inotify_add_watch: nothing in the image reports changes */
+              r = vfs_xremove(ino, (const char*) a1); if (r == 0) vfs_note_path(PVN_ATTRIB, IMG_ROOT, gc, 0, ino); RET(r);
+
+    /* ---- inotify (image_notify.inc.h).  An instance made on an image session is a socket that the watch table knows; a watch names an inode of the image.  -ENOSYS from
+     * pn_init (no table / no sockets on this host): the host's own inotify, as before (it cannot watch the image, but everything else it watches works). */
+    case 253: case 294: r = pn_init(n == 253 ? 0 : (long) a0); if (r == -ENOSYS) return 0; RET(r);
+    case 254: { uint32_t ip, is; uint32_t mk = (uint32_t) a2;
+                if (!pn_fd_inst((long) (int) a0, &ip, &is)) {                                       /* not one of our instances (a host inotify, or no inotify at all) */
+                    r = pis_res(AT_FDCWD, (const char*) a1, !(a2 & 0x02000000), gc, 0); if (r < 0) RET(r);
+                    if (r == 0) return 0;                                                           /* a host path: the host code answers */
+                    RET(-EINVAL); }                                                                 /* a path of the image on a host inotify: it cannot report it */
+                if (!(mk & PN_ALLEV) || ((mk & PN_MASK_ADD) && (mk & PN_MASK_CREATE))) RET(-EINVAL);
+                mk &= PN_ALLEV | PN_FLAGS;                                                          /* the kernel ignores bits it does not know (IN_ISDIR, IN_UNMOUNT ...) */
+                r = pis_res(AT_FDCWD, (const char*) a1, !(a2 & 0x02000000), gc, 0); if (r < 0) RET(r);
+                if (r == 0) RET(-EINVAL);                                                           /* /proc, /dev, /sys, a -b bind: the host kernel would have to watch it, and this instance is not the host's */
+                if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
+                if ((mk & PN_ONLYDIR) && (r = img_stat(ino, &st)) == 0 && !S_ISDIR(st.mode)) RET(-ENOTDIR);
+                if (r < 0) RET(r);
+                if ((r = vfs_perm(ino, 4)) < 0) RET(r);                                             /* a watch needs read permission, as in the kernel */
+                RET(pn_add((long) (int) a0, ino, mk)); }
+    case 255: { uint32_t ip, is; if (!pn_fd_inst((long) (int) a0, &ip, &is)) return 0; RET(pn_rm((long) (int) a0, (int32_t) a1)); }
+    /* close: the file of a descriptor that was open for writing is complete (IN_CLOSE_WRITE).  The kernel closes it afterwards (return 0); only asked when somebody watches */
+    case 3:   if (!pn_on()) return 0;
+              FD(a0); if ((rc.flags & PV_OACC) != O_RDONLY && !(rc.flags & PV_OPATH)) PV_NOTIFY_FD(PVN_CLOSE_WRITE, (int) a0, rc.ino);
+              return 0;
     }
     return 0;
 #undef PATH
