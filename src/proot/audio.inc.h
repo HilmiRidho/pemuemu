@@ -1,4 +1,4 @@
-/* src/proot/audio.inc.h - --audio IP[:PORT]: an ALSA card (/dev/snd/*) for the guest, played on a remote sound server. Fragment of proot.h (not self-contained). SPDX-License-Identifier: Apache-2.0 */
+/* src/proot/audio.inc.h - --audio IP[:PORT]: an ALSA card (/dev/snd) for the guest, played on a remote sound server. Fragment of proot.h (not self-contained). SPDX-License-Identifier: Apache-2.0 */
 /* The guest sees one playback-only card, and talks to it with the kernel's ALSA ioctls (alsa-lib, aplay, SDL, ffmpeg, ... work unchanged):
  *     /dev/snd/controlC0   card info, PCM enumeration (no mixer elements)
  *     /dev/snd/pcmC0D0p    playback PCM: interleaved read/write access (write(2) and SNDRV_PCM_IOCTL_WRITEI_FRAMES); mmap is refused (ENODEV),
@@ -77,37 +77,37 @@ struct aud_hwp {
 _Static_assert(sizeof(struct aud_hwp) == 608, "snd_pcm_hw_params layout");
 enum { M_ACC, M_FMT, M_SUB };                              /* masks */
 enum { I_SB, I_FB, I_CH, I_RATE, I_PT, I_PS, I_PB, I_PE, I_BT, I_BS, I_BB, I_TICK };   /* intervals: SNDRV_PCM_HW_PARAM_SAMPLE_BITS .. TICK_TIME */
-#define U32MAX 0xffffffffull
-static uint64_t aud_u32(uint64_t v) { return v > U32MAX ? U32MAX : v; }
-static void iv_norm(struct aud_iv *i) {                    /* only whole numbers are offered: open ends become closed ones */
-    if (i->fl & 1) { if (i->min < U32MAX) i->min++; }
+#define AUD_U32MAX 0xffffffffull
+static uint64_t aud_u32(uint64_t v) { return v > AUD_U32MAX ? AUD_U32MAX : v; }
+static void aud_iv_norm(struct aud_iv *i) {                    /* only whole numbers are offered: open ends become closed ones */
+    if (i->fl & 1) { if (i->min < AUD_U32MAX) i->min++; }
     if (i->fl & 2) { if (i->max) i->max--; else i->fl |= 8; }
     i->fl = (i->fl & 8) | 4;
     if (i->min > i->max) i->fl |= 8;
 }
-static void iv_cut(struct aud_iv *i, uint64_t lo, uint64_t hi) { if (lo > i->min) i->min = (uint32_t) aud_u32(lo); if (hi < i->max) i->max = (uint32_t) hi; if (i->min > i->max) i->fl |= 8; }
-static uint64_t cdiv(uint64_t a, uint64_t b) { return b ? (a + b - 1) / b : U32MAX; }
-static uint64_t fdiv(uint64_t a, uint64_t b) { return b ? a / b : U32MAX; }
+static void aud_iv_cut(struct aud_iv *i, uint64_t lo, uint64_t hi) { if (lo > i->min) i->min = (uint32_t) aud_u32(lo); if (hi < i->max) i->max = (uint32_t) hi; if (i->min > i->max) i->fl |= 8; }
+static uint64_t aud_cdiv(uint64_t a, uint64_t b) { return b ? (a + b - 1) / b : AUD_U32MAX; }
+static uint64_t aud_fdiv(uint64_t a, uint64_t b) { return b ? a / b : AUD_U32MAX; }
 /* c = a * b / k */
-static void rel_mul(struct aud_iv *a, struct aud_iv *b, struct aud_iv *c, uint64_t k) {
-    iv_cut(c, (uint64_t) a->min * b->min / k, cdiv((uint64_t) a->max * b->max, k));
-    iv_cut(a, cdiv((uint64_t) c->min * k, b->max), fdiv((uint64_t) c->max * k, b->min));
-    iv_cut(b, cdiv((uint64_t) c->min * k, a->max), fdiv((uint64_t) c->max * k, a->min));
+static void aud_rel_mul(struct aud_iv *a, struct aud_iv *b, struct aud_iv *c, uint64_t k) {
+    aud_iv_cut(c, (uint64_t) a->min * b->min / k, aud_cdiv((uint64_t) a->max * b->max, k));
+    aud_iv_cut(a, aud_cdiv((uint64_t) c->min * k, b->max), aud_fdiv((uint64_t) c->max * k, b->min));
+    aud_iv_cut(b, aud_cdiv((uint64_t) c->min * k, a->max), aud_fdiv((uint64_t) c->max * k, a->min));
 }
 /* c = a * k / b.  c is a whole number of microseconds for an exact quotient, so going back from c to a and b it may be off by one either way
  * (5461333 us at 48000 Hz is 262143.98 frames, and the kernel accepts it) */
-static void rel_div(struct aud_iv *a, uint64_t k, struct aud_iv *b, struct aud_iv *c) {
-    iv_cut(c, fdiv((uint64_t) a->min * k, b->max), cdiv((uint64_t) a->max * k, b->min));
+static void aud_rel_div(struct aud_iv *a, uint64_t k, struct aud_iv *b, struct aud_iv *c) {
+    aud_iv_cut(c, aud_fdiv((uint64_t) a->min * k, b->max), aud_cdiv((uint64_t) a->max * k, b->min));
     uint64_t cl = c->min ? (uint64_t) c->min - 1 : 0, ch = (uint64_t) c->max + 1;
-    iv_cut(a, cdiv(cl * b->min, k), ch * b->max / k);
-    iv_cut(b, cdiv((uint64_t) a->min * k, ch), cl ? fdiv((uint64_t) a->max * k, cl) : U32MAX);
+    aud_iv_cut(a, aud_cdiv(cl * b->min, k), ch * b->max / k);
+    aud_iv_cut(b, aud_cdiv((uint64_t) a->min * k, ch), cl ? aud_fdiv((uint64_t) a->max * k, cl) : AUD_U32MAX);
 }
-static int mask_empty(const struct aud_mask *m) { for (int i = 0; i < 8; i++) if (m->bits[i]) return 0; return 1; }
-static int mask_has(const struct aud_mask *m, int b) { return (m->bits[b >> 5] >> (b & 31)) & 1; }
-static int mask_first(const struct aud_mask *m) { for (int b = 0; b < 256; b++) if (mask_has(m, b)) return b; return -1; }
-static void mask_one(struct aud_mask *m, int b) { memset(m, 0, sizeof *m); m->bits[b >> 5] = 1u << (b & 31); }
+static int aud_mask_empty(const struct aud_mask *m) { for (int i = 0; i < 8; i++) if (m->bits[i]) return 0; return 1; }
+static int aud_mask_has(const struct aud_mask *m, int b) { return (m->bits[b >> 5] >> (b & 31)) & 1; }
+static int aud_mask_first(const struct aud_mask *m) { for (int b = 0; b < 256; b++) if (aud_mask_has(m, b)) return b; return -1; }
+static void aud_mask_one(struct aud_mask *m, int b) { memset(m, 0, sizeof *m); m->bits[b >> 5] = 1u << (b & 31); }
 static int aud_empty(struct aud_hwp *p) {
-    for (int i = 0; i < 3; i++) if (mask_empty(&p->masks[i])) return 1;
+    for (int i = 0; i < 3; i++) if (aud_mask_empty(&p->masks[i])) return 1;
     for (int i = 0; i < 12; i++) if (p->iv[i].fl & 8) return 1;
     return 0;
 }
@@ -115,29 +115,29 @@ static int aud_empty(struct aud_hwp *p) {
 static long aud_refine(struct aud_hwp *p) {
     struct aud_mask *acc = &p->masks[M_ACC], *fmt = &p->masks[M_FMT], *sub = &p->masks[M_SUB];
     struct aud_iv *v = p->iv;
-    for (int i = 0; i < 12; i++) if (i != I_TICK) iv_norm(&v[i]);
+    for (int i = 0; i < 12; i++) if (i != I_TICK) aud_iv_norm(&v[i]);
     acc->bits[0] &= 1u << 3; sub->bits[0] &= 1u;           /* RW_INTERLEAVED, STD */
     for (int i = 1; i < 8; i++) acc->bits[i] = sub->bits[i] = 0;
     uint32_t keep[8] = { 0 }; for (int i = 0; i < AUD_NFMT; i++) keep[aud_fmts[i].id >> 5] |= 1u << (aud_fmts[i].id & 31);
     for (int i = 0; i < 8; i++) fmt->bits[i] &= keep[i];
-    iv_cut(&v[I_CH], 1, 2); iv_cut(&v[I_RATE], 4000, 192000); iv_cut(&v[I_PS], 16, 1u << 18); iv_cut(&v[I_PE], 2, 1024); iv_cut(&v[I_BS], 32, 1u << 20);
+    aud_iv_cut(&v[I_CH], 1, 2); aud_iv_cut(&v[I_RATE], 4000, 192000); aud_iv_cut(&v[I_PS], 16, 1u << 18); aud_iv_cut(&v[I_PE], 2, 1024); aud_iv_cut(&v[I_BS], 32, 1u << 20);
     for (int pass = 0; pass < 8; pass++) {
         struct aud_iv old[12]; memcpy(old, v, sizeof old);
         uint32_t lo = 0xffffffffu, hi = 0;                                                  /* format <-> sample_bits (bits in memory) */
-        for (int i = 0; i < AUD_NFMT; i++) if (mask_has(fmt, aud_fmts[i].id)) { uint32_t b = (uint32_t) aud_fmts[i].bytes * 8; if (b < lo) lo = b; if (b > hi) hi = b; }
+        for (int i = 0; i < AUD_NFMT; i++) if (aud_mask_has(fmt, aud_fmts[i].id)) { uint32_t b = (uint32_t) aud_fmts[i].bytes * 8; if (b < lo) lo = b; if (b > hi) hi = b; }
         if (!hi) return -EINVAL;
-        iv_cut(&v[I_SB], lo, hi);
+        aud_iv_cut(&v[I_SB], lo, hi);
         for (int i = 0; i < AUD_NFMT; i++) { uint32_t b = (uint32_t) aud_fmts[i].bytes * 8; if (b < v[I_SB].min || b > v[I_SB].max) fmt->bits[aud_fmts[i].id >> 5] &= ~(1u << (aud_fmts[i].id & 31)); }
-        rel_mul(&v[I_SB], &v[I_CH], &v[I_FB], 1);
-        rel_mul(&v[I_PS], &v[I_FB], &v[I_PB], 8);
-        rel_mul(&v[I_BS], &v[I_FB], &v[I_BB], 8);
-        rel_div(&v[I_PS], 1000000, &v[I_RATE], &v[I_PT]);
-        rel_div(&v[I_BS], 1000000, &v[I_RATE], &v[I_BT]);
-        rel_mul(&v[I_PS], &v[I_PE], &v[I_BS], 1);
+        aud_rel_mul(&v[I_SB], &v[I_CH], &v[I_FB], 1);
+        aud_rel_mul(&v[I_PS], &v[I_FB], &v[I_PB], 8);
+        aud_rel_mul(&v[I_BS], &v[I_FB], &v[I_BB], 8);
+        aud_rel_div(&v[I_PS], 1000000, &v[I_RATE], &v[I_PT]);
+        aud_rel_div(&v[I_BS], 1000000, &v[I_RATE], &v[I_BT]);
+        aud_rel_mul(&v[I_PS], &v[I_PE], &v[I_BS], 1);
         if (aud_empty(p)) return -EINVAL;
         if (!memcmp(old, v, sizeof old)) break;
     }
-    int f = mask_first(fmt); int w = 0; for (int i = 0; i < AUD_NFMT; i++) if (aud_fmts[i].id == f) w = aud_fmts[i].width;
+    int f = aud_mask_first(fmt); int w = 0; for (int i = 0; i < AUD_NFMT; i++) if (aud_fmts[i].id == f) w = aud_fmts[i].width;
     p->info = 0x100 | 0x10000 | 0x80000;                                                     /* INTERLEAVED | BLOCK_TRANSFER | PAUSE */
     p->msbits = (v[I_SB].min == v[I_SB].max) ? (uint32_t) w : 0;
     if (v[I_RATE].min == v[I_RATE].max) { p->rate_num = v[I_RATE].min; p->rate_den = 1; } else p->rate_num = p->rate_den = 0;
@@ -148,15 +148,15 @@ static void aud_pick(struct aud_iv *i, uint64_t want) { if (want < i->min) want 
 /* HW_PARAMS: refine, then settle on one value each (the lowest, as the kernel does, except for the sizes: about 20 ms periods, 4 periods) */
 static long aud_hw_params(struct aud_dev *d, struct aud_hwp *p) {
     long e = aud_refine(p); if (e < 0) return e;
-    mask_one(&p->masks[M_ACC], mask_first(&p->masks[M_ACC])); if ((e = aud_refine(p)) < 0) return e;
-    mask_one(&p->masks[M_FMT], mask_first(&p->masks[M_FMT])); if ((e = aud_refine(p)) < 0) return e;
-    mask_one(&p->masks[M_SUB], mask_first(&p->masks[M_SUB])); if ((e = aud_refine(p)) < 0) return e;
+    aud_mask_one(&p->masks[M_ACC], aud_mask_first(&p->masks[M_ACC])); if ((e = aud_refine(p)) < 0) return e;
+    aud_mask_one(&p->masks[M_FMT], aud_mask_first(&p->masks[M_FMT])); if ((e = aud_refine(p)) < 0) return e;
+    aud_mask_one(&p->masks[M_SUB], aud_mask_first(&p->masks[M_SUB])); if ((e = aud_refine(p)) < 0) return e;
     p->iv[I_CH].max = p->iv[I_CH].min; if ((e = aud_refine(p)) < 0) return e;
     p->iv[I_RATE].max = p->iv[I_RATE].min; if ((e = aud_refine(p)) < 0) return e;
     aud_pick(&p->iv[I_PS], p->iv[I_RATE].min / 50); if ((e = aud_refine(p)) < 0) return e;
     aud_pick(&p->iv[I_BS], 4 * (uint64_t) p->iv[I_PS].min); if ((e = aud_refine(p)) < 0) return e;
     p->iv[I_PT].max = p->iv[I_PT].min; p->iv[I_BT].max = p->iv[I_BT].min; p->iv[I_TICK].min = p->iv[I_TICK].max = 0; p->iv[I_TICK].fl = 4;
-    d->fmt = mask_first(&p->masks[M_FMT]); d->ch = (int) p->iv[I_CH].min; d->rate = p->iv[I_RATE].min; d->ps = p->iv[I_PS].min; d->bs = p->iv[I_BS].min;
+    d->fmt = aud_mask_first(&p->masks[M_FMT]); d->ch = (int) p->iv[I_CH].min; d->rate = p->iv[I_RATE].min; d->ps = p->iv[I_PS].min; d->bs = p->iv[I_BS].min;
     d->appl = 0; d->acc = 0; d->availmin = 1;
     uint64_t b = d->bs; while (b * 2 <= 0x7fffffffffffffffull - d->bs) b *= 2; d->boundary = b;
     d->st = AS_SETUP;
