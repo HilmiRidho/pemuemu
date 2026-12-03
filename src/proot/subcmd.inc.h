@@ -81,6 +81,7 @@ static void core_usage(FILE *f) {
           "  PEMU_SECURE_OPEN=0|1  race-free opens\n"
           "  PEMU_FAKE_PROC=1      always fake /proc files\n"
           "  PEMU_FAKE_OWNER=0     disable fake owners\n"
+          "  PEMU_MMAP_CACHE=0     no shared mmap cache for images\n"
           "  PEMU_PID_FENCE=0      disable the PID fence\n"
           "  PEMU_FUSE_CACHE_MAX   FUSE cache limit (MiB, k/m/g)\n"
           "  PEMU_FUSE_TIMEOUT=S   seconds per FUSE request\n"
@@ -227,7 +228,7 @@ static int core_login(int *pargc, char ***pargv) {
     char termv[128], ctv[64], langv[64];
     snprintf(termv, sizeof termv, "%s", term && *term ? term : "xterm-256color"); snprintf(ctv, sizeof ctv, "%s", ct ? ct : ""); snprintf(langv, sizeof langv, "%s", lang && *lang ? lang : "C.UTF-8");
     char ps[1024] = ""; { const char *v = getenv("PEMU_SET_ENV"); if (v) snprintf(ps, sizeof ps, "%s", v); }
-    static const char *keep[] = { "PEMU_SECURE_OPEN", "PEMU_FAKE_PROC", "PEMU_JIT", "PEMU_JIT_STATS", "PEMU_HOST_STATS", "PEMU_JIT_OPT", "PEMU_JIT_CACHE", "PEMU_STRACE", "PEMU_STRACE_FILE", "PEMU_FAKE_OWNER", "PEMU_PID_FENCE", "PEMU_FUSE_TIMEOUT", "PEMU_FUSE_CACHE_MAX", "PEMU_FUSE_EVICT_GRACE" };   /* pemu's own settings survive clearenv */
+    static const char *keep[] = { "PEMU_SECURE_OPEN", "PEMU_FAKE_PROC", "PEMU_JIT", "PEMU_JIT_STATS", "PEMU_HOST_STATS", "PEMU_JIT_OPT", "PEMU_JIT_CACHE", "PEMU_STRACE", "PEMU_STRACE_FILE", "PEMU_FAKE_OWNER", "PEMU_PID_FENCE", "PEMU_FUSE_TIMEOUT", "PEMU_FUSE_CACHE_MAX", "PEMU_FUSE_EVICT_GRACE", "PEMU_MMAP_CACHE" };   /* pemu's own settings survive clearenv */
     char kv[sizeof keep / sizeof *keep][256]; int kh[sizeof keep / sizeof *keep];
     for (unsigned q = 0; q < sizeof keep / sizeof *keep; q++) { const char *v = getenv(keep[q]); kh[q] = v != NULL; if (v) snprintf(kv[q], sizeof kv[q], "%s", v); }
     (void) core_secure();                                 /* decide "openat2 on/off" while ANDROID_ROOT is still there; clearenv() drops it */

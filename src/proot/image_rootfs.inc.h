@@ -186,19 +186,28 @@ static int img_opt(const char *v) {
     return add_pb(strdup(img_run), "/", 1);
 }
 
+/* ---- the mmap cache: <run dir>/.pemu-mc holds one host copy of every image file that is mapped (filled by pis_cached, image_syscalls.inc.h), so that all
+ * processes share its pages.  It is only valid while sessions run: whoever has the image alone empties it. */
+#define IMG_MC "/.pemu-mc"
+static void rm_run_dir(const char *dir);                     /* defined in subcmd.inc.h, which comes later */
+static void img_mc_clear(void) {
+    char d[PATH_MAX + 16]; snprintf(d, sizeof d, "%s%s", img_run, IMG_MC);
+    rm_run_dir(d);
+}
+
 /* ---- sessions.  Every launching pemu holds a shared lock on byte 1 of the image while its guest tree runs.  An inode that no name refers to is
  * kept by img_unlink (a guest may still have it open): img_sweep gives it back, which is only safe when no other session runs. */
 static long img_lockb1(int type, int wait) { struct img_flock fl = { (short) type, 0, 1, 1, 0 }; return hs(HOP_fcntl, imgfs.fd, wait ? 7 : 6, (long) &fl, 0, 0, 0); }
 static void pn_reset(void);                                                  /* image_notify.inc.h, which comes later */
 static void img_session_begin(void) {
     img_sess = host_getpid();
-    if (img_lockb1(1 /* F_WRLCK */, 0) == 0) { (void) img_sweep(); pn_reset(); }   /* nobody else is running: what an earlier crashed session left is freed, and its inotify watches are dead */
+    if (img_lockb1(1 /* F_WRLCK */, 0) == 0) { (void) img_sweep(); pn_reset(); img_mc_clear(); }   /* nobody else is running: what an earlier crashed session left is freed, and its inotify watches are dead */
     img_lockb1(0 /* F_RDLCK */, 1);                                          /* waits for a sweep of another session, then stays a reader */
 }
 static void img_session_end(void) {
     if (!img_on || img_sess != host_getpid()) return;
     img_sess = 0;
-    if (img_lockb1(1, 0) == 0) (void) img_sweep();                          /* the last guest of the last session */
+    if (img_lockb1(1, 0) == 0) { (void) img_sweep(); img_mc_clear(); }      /* the last guest of the last session */
     img_lockb1(2 /* F_UNLCK */, 0);
 }
 #endif /* IMG_GLUE_H */
