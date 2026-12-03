@@ -8,7 +8,8 @@
  * Returns 1 and sets *res when it handled the call, 0 to let the normal translation run.
  *
  * Known limits (each answers with the errno a file system without the feature would give):
- *   - mmap: the guest gets a copy of the file (pis_snap): MAP_PRIVATE and read-only MAP_SHARED work; a writable MAP_SHARED is ENODEV;
+ *   - mmap: the guest maps a copy of the file: MAP_PRIVATE and read-only MAP_SHARED work; a writable MAP_SHARED is ENODEV.  The copy is one host file
+ *     shared by all processes (pis_cached); a file changed in the last seconds, or a host that refuses it, gets a private memfd (pis_snap);
  *   - extended attributes: user.*, trusted.*, security.* are kept in the ext2 EA block (extfs.inc.h); system.* (POSIX ACLs) is ENODATA / EOPNOTSUPP;
  *     inotify works on the image (image_notify.inc.h: an instance is a socket, pemu says what it changes); mknod of a device by a non-fake root: EPERM;
  *     flock and POSIX record locks answer "got it" without locking;
@@ -78,29 +79,74 @@ static long pis_copy(long in, int64_t *ioff, long out, int64_t *ooff, size_t len
     return tot;
 }
 
-/* ---- mmap: a memfd that holds the pages [off, off + len) of the file, at the same offsets (the rest is a hole); the caller maps it and closes it */
-static long pis_snap(const struct vfs_rec *rc, u64 off, u64 len, const char *gp, long gl) {      /* gp: the guest path of the file, which /proc/<pid>/maps shows (maps_file_create) */
-    struct img_st st; long r = img_stat(rc->ino, &st); if (r < 0) return r;
-    if (S_ISDIR(st.mode)) return -ENODEV;
-    if (!S_ISREG(st.mode)) return -ENODEV;
-    if ((rc->flags & O_ACCMODE) == O_WRONLY || (rc->flags & O_PATH)) return -EACCES;
-    long m = maps_file_create(gp, gl, 1 /* close-on-exec */); if (m < 0) return m;
-    if ((r = hs(HOP_ftruncate, m, (long) st.size, 0, 0, 0, 0)) < 0) { hs(HOP_close, m, 0, 0, 0, 0, 0); return r; }
-    u64 lo = off & ~4095ULL, hi = (off + len + 4095) & ~4095ULL;
-    if (hi > st.size) hi = st.size;
+/* ---- mmap.  Copy the bytes [lo, hi) of the image file `ino` into the host file `m` at the same offsets; a page of zeros stays a hole.  0 or -errno */
+static long pis_fill(uint32_t ino, long m, u64 lo, u64 hi) {
     static __thread unsigned char chunk[65536];
     for (u64 o = lo; o < hi; ) {
         size_t want = hi - o < sizeof chunk ? (size_t) (hi - o) : sizeof chunk;
-        long n = img_read(rc->ino, o, chunk, want);
-        if (n <= 0) { if (n < 0 || o < hi) { hs(HOP_close, m, 0, 0, 0, 0, 0); return n < 0 ? n : -EIO; } break; }
-        for (size_t i = 0; i < (size_t) n; ) {                                  /* a page of zeros stays a hole */
+        long n = img_read(ino, o, chunk, want);
+        if (n <= 0) return n < 0 ? n : -EIO;
+        for (size_t i = 0; i < (size_t) n; ) {
             size_t pc = (size_t) n - i < 4096 ? (size_t) n - i : 4096; int z = 1;
             for (size_t k = 0; k < pc; k++) if (chunk[i + k]) { z = 0; break; }
-            if (!z) { long w = hs(HOP_pwrite64, m, (long) (chunk + i), (long) pc, (long) (o + i), 0, 0); if (w != (long) pc) { hs(HOP_close, m, 0, 0, 0, 0, 0); return w < 0 ? w : -EIO; } }
+            if (!z) { long w = hs(HOP_pwrite64, m, (long) (chunk + i), (long) pc, (long) (o + i), 0, 0); if (w != (long) pc) return w < 0 ? w : -EIO; }
             i += pc;
         }
         o += (u64) n;
     }
+    return 0;
+}
+/* The shared copy: a read-only host file "<run dir>/.pemu-mc/<version of the inode><guest path>" with the whole content.  Every process that maps this version
+ * of the file maps the same host file, so its pages are in memory once (and the host may drop and re-read them), as with a file on a real file system.
+ * The name changes with the content: ino, generation, size, ctime and mtime.  The image's times count seconds, so a file changed less than 2 seconds ago is
+ * not cached (a second write in the same second would not change the name).  It is filled under a temporary name and renamed when complete.
+ * Returns the fd, or -1: the caller makes a private copy instead.  PEMU_MMAP_CACHE=0 switches the cache off. */
+static long pis_cached(const struct vfs_rec *rc, const struct img_st *st, const char *gp, long gl) {
+    const char *e = getenv("PEMU_MMAP_CACHE"); if (e && *e == '0') return -1;
+    if (!maps_gp_canon(gp, gl)) return -1;
+    uint32_t now = (uint32_t) time(NULL), gen = 0;
+    if (now < st->ctime + 2 || img_getgen(rc->ino, &gen) < 0) return -1;
+    char fin[PATH_MAX]; int n = snprintf(fin, sizeof fin, "%s%s/%u-%u-%lu-%u-%u%.*s", img_run, IMG_MC, rc->ino, gen,
+                                         (unsigned long) st->size, st->ctime, st->mtime, (int) gl, gp);
+    if (n < 0 || (size_t) n >= sizeof fin) return -1;
+    int fd = host_open(fin, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); if (fd >= 0) return fd;
+    static unsigned seq; char tmp[PATH_MAX + 64];
+    snprintf(tmp, sizeof tmp, "%s%s", img_run, IMG_MC);
+    if (host_mkdir(tmp, 0700) != 0 && errno != EEXIST) return -1;
+    snprintf(tmp, sizeof tmp, "%s%s/tmp-%d-%u", img_run, IMG_MC, (int) host_getpid(), __sync_add_and_fetch(&seq, 1));
+    int w = host_open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600); if (w < 0) return -1;
+    long r = hs(HOP_ftruncate, w, (long) st->size, 0, 0, 0, 0);
+    if (r >= 0) r = pis_fill(rc->ino, w, 0, st->size);
+    host_close(w);
+    struct img_st s2;                                                  /* changed while it was copied: do not publish it */
+    if (r >= 0 && (img_stat(rc->ino, &s2) < 0 || s2.size != st->size || s2.ctime != st->ctime || s2.mtime != st->mtime)) r = -EAGAIN;
+    if (r >= 0) {
+        for (size_t i = strlen(img_run) + sizeof IMG_MC; i < (size_t) n; i++) {      /* the directories of the guest path */
+            if (fin[i] != '/') continue;
+            fin[i] = 0; int bad = host_mkdir(fin, 0700) != 0 && errno != EEXIST; fin[i] = '/';
+            if (bad) { r = -EIO; break; }
+        }
+    }
+    if (r >= 0 && host_rename(tmp, fin) != 0) r = -EIO;
+    if (r < 0) { host_unlink(tmp); return -1; }
+    fd = host_open(fin, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    return fd >= 0 ? fd : -1;
+}
+/* what mmap checks before it maps: a regular file, open for reading */
+static long pis_mappable(const struct vfs_rec *rc, struct img_st *st) {
+    long r = img_stat(rc->ino, st); if (r < 0) return r;
+    if (!S_ISREG(st->mode)) return -ENODEV;
+    if ((rc->flags & O_ACCMODE) == O_WRONLY || (rc->flags & O_PATH)) return -EACCES;
+    return 0;
+}
+/* the private copy: a memfd that holds the pages [off, off + len) of the file, at the same offsets (the rest is a hole); the caller maps it and closes it */
+static long pis_snap(const struct vfs_rec *rc, const struct img_st *st, u64 off, u64 len, const char *gp, long gl) {   /* gp: the guest path of the file, which /proc/<pid>/maps shows (maps_file_create) */
+    long m = maps_file_create(gp, gl, 1 /* close-on-exec */); if (m < 0) return m;
+    long r = hs(HOP_ftruncate, m, (long) st->size, 0, 0, 0, 0);
+    u64 lo = off & ~4095ULL, hi = (off + len + 4095) & ~4095ULL;
+    if (hi > st->size) hi = st->size;
+    if (r >= 0) r = pis_fill(rc->ino, m, lo, hi);
+    if (r < 0) { hs(HOP_close, m, 0, 0, 0, 0, 0); return r; }
     return m;
 }
 
@@ -246,10 +292,16 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
         FD(a4);
         if ((a3 & 3) != 2 && (a2 & 2)) RET(-ENODEV);                                                 /* a writable shared map would never reach the image */
         char gp[IMG_PATHMAX + 16]; long gl = vfs_fdpath((long) a4, gp, sizeof gp);
-        long m = pis_snap(&rc, a5, a1, gp, gl); if (m < 0) RET(m);                                      /* the file carries the guest path: /proc/<pid>/maps of any process shows it */
-        long x = (a3 & 0x40 /* MAP_32BIT */ && !a0) ? mmap32(a1, a2, a3 & ~0x40UL & ~(u64) MAP_FIXED, (u64) m, a5)
-                                                    : hs(HOP_mmap, (long) a0, (long) a1, (long) a2, (long) (a3 & ~0x40UL), m, (long) a5);
-        hs(HOP_close, m, 0, 0, 0, 0, 0);
+        if ((r = pis_mappable(&rc, &st)) < 0) RET(r);
+        long x = 0, m = pis_cached(&rc, &st, gp, gl); int shared = m >= 0;
+        for (;;) {
+            if (!shared && (m = pis_snap(&rc, &st, a5, a1, gp, gl)) < 0) RET(m);                        /* the file carries the guest path: /proc/<pid>/maps of any process shows it */
+            x = (a3 & 0x40 /* MAP_32BIT */ && !a0) ? mmap32(a1, a2, a3 & ~0x40UL & ~(u64) MAP_FIXED, (u64) m, a5)
+                                                   : hs(HOP_mmap, (long) a0, (long) a1, (long) a2, (long) (a3 & ~0x40UL), m, (long) a5);
+            hs(HOP_close, m, 0, 0, 0, 0, 0);
+            if (!shared || (x != -EPERM && x != -EACCES)) break;                                       /* a noexec host directory: use the memfd */
+            shared = 0;
+        }
         RET(x); }
 
     /* ---- open */
