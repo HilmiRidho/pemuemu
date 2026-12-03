@@ -31,6 +31,9 @@ static int load_elf(const char*path, ElfInfo*ei) {
     }
     u64 phdr_addr = 0;
     u64 prev_s = 0, prev_e = 0; int have_prev = 0;      /* page range of the previous PT_LOAD */
+    /* The file pages of each segment are put in a named file (maps_file_create: the guest path of the program / interpreter, at the same offsets) and mapped from it
+     * privately, as the kernel maps an executable.  The host's /proc/<pid>/maps then names them for ANY process, not only for this one (maps_seg_note, the fallback). */
+    long mfd = -1; int mtry = 0; long gnl = g_load_name ? (long) strlen(g_load_name) : 0;
     for (int k = 0; k < eh.e_phnum; k++) {
         Elf64_Phdr*p = &ph[k];
         if (p->p_type == PT_INTERP && img_pread_any(fd, ei->interp, p->p_filesz < 4095 ? p->p_filesz : 4095, (off_t) p->p_offset) > 0) ei->has_interp = 1;
@@ -50,13 +53,26 @@ static int load_elf(const char*path, ElfInfo*ei) {
         int prot = ((p->p_flags & PF_R) ? PROT_READ : 0) | ((p->p_flags & PF_W) ? PROT_WRITE : 0) | ((p->p_flags & PF_X) ? PROT_EXEC : 0);
         if ((prot & PROT_WRITE) && (prot & PROT_EXEC)) PEMU_ELF_NOTE_RWX(s, e - s);
         host_mprotect((void*) s, e - s, prot | PROT_READ);
-        { u64 fe = (base + p->p_vaddr + p->p_filesz + 4095) & ~4095ULL; if (p->p_filesz && fe > s) maps_seg_note(s, fe, p->p_offset & ~4095ULL, g_load_name); }   /* /proc/self/maps names these pages by the file */
+        { u64 fe = (base + p->p_vaddr + p->p_filesz + 4095) & ~4095ULL; int named = 0;
+          if (p->p_filesz && fe > s && !shared && ((p->p_offset ^ p->p_vaddr) & 4095) == 0 && maps_gp_plain(g_load_name, gnl)) {
+              if (!mtry) { mtry = 1; mfd = maps_file_create(g_load_name, gnl, 1); }
+              if (mfd >= 0) {
+                  u64 fo = p->p_offset & ~4095ULL, got = 0; const char *src = (const char*) (base + p->p_vaddr);
+                  while (got < p->p_filesz) { ssize_t w = host_pwrite((int) mfd, src + got, (size_t) (p->p_filesz - got), (off_t) (p->p_offset + got)); if (w <= 0) break; got += (u64) w; }
+                  if (got == p->p_filesz && host_mmap((void*) s, fe - s, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, (int) mfd, (off_t) fo) != MAP_FAILED) {
+                      u64 zs = base + p->p_vaddr + p->p_filesz, ze = zs + (p->p_memsz - p->p_filesz);      /* the kernel zeroes the rest of the last file page (bss) */
+                      if (p->p_memsz > p->p_filesz) memset((void*) zs, 0, (size_t) ((ze < fe ? ze : fe) - zs));
+                      named = 1;
+                  } else { host_close((int) mfd); mfd = -1; }                    /* never half done: the pages stay as read (a mapping that failed left them in place) */
+              }
+          }
+          if (!named && p->p_filesz && fe > s) maps_seg_note(s, fe, p->p_offset & ~4095ULL, g_load_name); }   /* /proc/self/maps names these pages by the file */
         if (!shared || e > prev_e) prev_e = e;
         prev_s = s; have_prev = 1;
         if (!phdr_addr && p->p_offset <= eh.e_phoff && eh.e_phoff < p->p_offset + p->p_filesz) phdr_addr = base + p->p_vaddr + (eh.e_phoff - p->p_offset);
     }
     ei->entry = base + eh.e_entry; ei->phdr = phdr_addr; ei->phnum = eh.e_phnum; ei->base = base;
-    free(ph); host_close(fd);
+    free(ph); host_close(fd); if (mfd >= 0) host_close((int) mfd);
     return 0;
 }
 static u64 push_str(u64*sp, const char*s) { size_t n = strlen(s) + 1; *sp -= n; memcpy((void*)*sp, s, n); return *sp; }

@@ -79,12 +79,12 @@ static long pis_copy(long in, int64_t *ioff, long out, int64_t *ooff, size_t len
 }
 
 /* ---- mmap: a memfd that holds the pages [off, off + len) of the file, at the same offsets (the rest is a hole); the caller maps it and closes it */
-static long pis_snap(const struct vfs_rec *rc, u64 off, u64 len, const char *mname) {      /* mname: the memfd name, which /proc/<pid>/maps shows (maps_memfd_name) */
+static long pis_snap(const struct vfs_rec *rc, u64 off, u64 len, const char *gp, long gl) {      /* gp: the guest path of the file, which /proc/<pid>/maps shows (maps_file_create) */
     struct img_st st; long r = img_stat(rc->ino, &st); if (r < 0) return r;
     if (S_ISDIR(st.mode)) return -ENODEV;
     if (!S_ISREG(st.mode)) return -ENODEV;
     if ((rc->flags & O_ACCMODE) == O_WRONLY || (rc->flags & O_PATH)) return -EACCES;
-    long m = hs(HOP_memfd_create, (long) mname, 1 /* MFD_CLOEXEC */, 0, 0, 0, 0); if (m < 0) return m;
+    long m = maps_file_create(gp, gl, 1 /* close-on-exec */); if (m < 0) return m;
     if ((r = hs(HOP_ftruncate, m, (long) st.size, 0, 0, 0, 0)) < 0) { hs(HOP_close, m, 0, 0, 0, 0, 0); return r; }
     u64 lo = off & ~4095ULL, hi = (off + len + 4095) & ~4095ULL;
     if (hi > st.size) hi = st.size;
@@ -245,9 +245,8 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
         if (a3 & 0x20 /* MAP_ANONYMOUS */) return 0;
         FD(a4);
         if ((a3 & 3) != 2 && (a2 & 2)) RET(-ENODEV);                                                 /* a writable shared map would never reach the image */
-        char mn[MAPN_NAMEMAX + 16], gp[IMG_PATHMAX + 16]; long gl = vfs_fdpath((long) a4, gp, sizeof gp);
-        maps_memfd_name(mn, gp, gl);                                                                   /* the memfd carries the guest path: /proc/<pid>/maps of any process shows it */
-        long m = pis_snap(&rc, a5, a1, mn); if (m < 0) RET(m);
+        char gp[IMG_PATHMAX + 16]; long gl = vfs_fdpath((long) a4, gp, sizeof gp);
+        long m = pis_snap(&rc, a5, a1, gp, gl); if (m < 0) RET(m);                                      /* the file carries the guest path: /proc/<pid>/maps of any process shows it */
         long x = (a3 & 0x40 /* MAP_32BIT */ && !a0) ? mmap32(a1, a2, a3 & ~0x40UL & ~(u64) MAP_FIXED, (u64) m, a5)
                                                     : hs(HOP_mmap, (long) a0, (long) a1, (long) a2, (long) (a3 & ~0x40UL), m, (long) a5);
         hs(HOP_close, m, 0, 0, 0, 0, 0);

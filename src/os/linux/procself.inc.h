@@ -60,12 +60,69 @@ static void maps_seg_note(u64 s, u64 e, u64 off, const char *path) {
     memcpy(c, path, l + 1);
     g_segn[i].s = s; g_segn[i].e = e; g_segn[i].off = off; __sync_synchronize(); g_segn[i].path = c;
 }
-/* the memfd name for a mapped image file: "imgfs-map:<guest path>" (out: at least MAPN_NAMEMAX + 16 bytes), or plain "imgfs-map" when the path is unusable */
+/* the memfd name for a mapped image file: "imgfs-map:<guest path>" (out: at least MAPN_NAMEMAX + 16 bytes), or plain "imgfs-map" when the path is unusable or too long */
 static void maps_memfd_name(char *out, const char *gp, long gl) {
     int ok = gp && gl > 0 && gl <= MAPN_NAMEMAX && gp[0] == '/';
     for (long i = 0; ok && i < gl; i++) if (gp[i] == '\n' || gp[i] == 0) ok = 0;
     if (!ok) { memcpy(out, "imgfs-map", 10); return; }
     memcpy(out, "imgfs-map:", 10); memcpy(out + 10, gp, (size_t) gl); out[10 + gl] = 0;
+}
+/* A guest path that does not fit a memfd name (> MAPN_NAMEMAX bytes) is named by a real, empty file instead, made in pemu's own temp directory at
+ * "<host_tmp>/.pemu-imgfs-map/<guest path>" and unlinked at once: the open fd keeps it, and the kernel shows a mapping of it in every process as
+ * "<host_tmp>/.pemu-imgfs-map/<guest path> (deleted)" (a path may be PATH_MAX long, a memfd name 249 bytes).  maps_fd() recognises the directory name wherever it
+ * stands, so processes with another temp directory still read it.  The directories made on the way are removed again, which the shown name survives. */
+#define MAPN_TREE "/.pemu-imgfs-map"
+static int maps_gp_plain(const char *gp, long gl) {         /* absolute, no newline / NUL */
+    if (!gp || gl < 2 || gp[0] != '/') return 0;
+    for (long i = 0; i < gl; i++) if (gp[i] == '\n' || gp[i] == 0) return 0;
+    return 1;
+}
+static int maps_gp_canon(const char *gp, long gl) {        /* ... and every component is a real name: it can be made as a directory tree */
+    if (!maps_gp_plain(gp, gl) || gp[gl - 1] == '/') return 0;
+    for (long i = 1; i < gl; ) {
+        long j = i; while (j < gl && gp[j] != '/') j++;
+        long n = j - i;
+        if (n == 0 || n > 255 || (n == 1 && gp[i] == '.') || (n == 2 && gp[i] == '.' && gp[i + 1] == '.')) return 0;
+        i = j + 1;
+    }
+    return 1;
+}
+static long maps_tree_create(const char *gp, long gl, int cloexec) {
+    const char *t = host_tmp(); char pa[PATH_MAX]; if (!t || !maps_gp_canon(gp, gl)) return -ENAMETOOLONG;
+    int n = snprintf(pa, sizeof pa, "%s%s%.*s", t, MAPN_TREE, (int) gl, gp);
+    if (n < 0 || (size_t) n >= sizeof pa) return -ENAMETOOLONG;
+    size_t dl = strlen(t) + sizeof MAPN_TREE - 1;              /* pa[0 .. dl) is the tree's own directory */
+    long fd = -1; int err = ENOENT;
+    for (int tries = 0; tries < 4 && fd < 0; tries++) {
+        for (size_t i = strlen(t) + 1; i <= (size_t) n; i++) {      /* every missing directory, from <host_tmp>/.pemu-imgfs-map down to the file's own */
+            if (pa[i] != '/' && pa[i] != 0) continue;
+            if (i == (size_t) n) break;
+            pa[i] = 0; if (host_mkdir(pa, 0700) != 0 && errno != EEXIST) { err = errno; pa[i] = '/'; goto done; } pa[i] = '/';
+        }
+        fd = host_open(pa, O_RDWR | O_CREAT | O_EXCL | (cloexec ? O_CLOEXEC : 0), 0600);
+        if (fd < 0 && errno == EEXIST) { host_unlink(pa); fd = host_open(pa, O_RDWR | O_CREAT | O_EXCL | (cloexec ? O_CLOEXEC : 0), 0600); }   /* left by a crashed pemu */
+        if (fd < 0) err = errno;                                  /* ENOENT: another thread removed the directory between mkdir and open: again */
+    }
+    if (fd >= 0) {
+        host_unlink(pa);
+        for (size_t i = (size_t) n; i > dl; i--) if (pa[i] == '/') { pa[i] = 0; if (host_rmdir(pa) != 0) break; }   /* the empty directories (a non-empty one: someone else's file, stop) */
+    }
+done:
+    return fd >= 0 ? fd : -err;
+}
+/* an empty file for the pages of the image file `gp` that the caller is about to fill and map: named so that /proc/<pid>/maps shows `gp` (as above); plain "imgfs-map" when it cannot be.
+ * -errno when no file can be made at all. */
+static long maps_file_create(const char *gp, long gl, int cloexec) {
+    long fd = -1;
+    if (gl > MAPN_NAMEMAX && maps_gp_canon(gp, gl)) { fd = maps_tree_create(gp, gl, cloexec); if (fd >= 0) return fd; }
+#ifdef HOP_memfd_create
+    char mn[MAPN_NAMEMAX + 16]; maps_memfd_name(mn, gp, gl);
+    fd = host_syscall_e(HOP_memfd_create, mn, cloexec ? 1 /*MFD_CLOEXEC*/ : 0);
+    if (fd >= 0) return fd;
+    return -errno;
+#else
+    return -ENOSYS;
+#endif
 }
 static int maps_leaf(const char*l) { return !strcmp(l, "maps") ? 1 : !strcmp(l, "smaps") ? 2 : 0; }
 /* 1: maps, 2: smaps of this process (/proc/self/, /proc/<this pid>/, /proc/thread-self/, and task/<tid>/ of this process: the mappings are the same for every thread),
@@ -139,9 +196,16 @@ static long maps_fd(const char *p, long hostflags, int code) {
         if (ok) {
             const char *ino_end = q, *ps = q; while (ps < end && *ps == ' ') ps++;
             size_t pl = (size_t) (end - ps); if (pl && ps[pl - 1] == '\n') pl--;
-            if (pl > pl0 + sl0 && !memcmp(ps, MAPN_PFX, pl0) && !memcmp(ps + pl - sl0, MAPN_SFX, sl0)) {      /* an image file mapped by pis_snap: the name is its guest path */
+            const char *gs = NULL;                                                         /* the guest path inside the name, up to the kernel's " (deleted)" */
+            if (pl > sl0 && !memcmp(ps + pl - sl0, MAPN_SFX, sl0)) {
+                if (pl > pl0 + sl0 && !memcmp(ps, MAPN_PFX, pl0)) gs = ps + pl0;         /* a memfd made by maps_file_create: "/memfd:imgfs-map:<path>" */
+                else { const char *tm = NULL;                                              /* a file of its tree: "<temp dir>/.pemu-imgfs-map/<path>" */
+                       for (const char *c = ps; c + sizeof MAPN_TREE <= ps + pl - sl0; c++) if (!memcmp(c, MAPN_TREE "/", sizeof MAPN_TREE)) { tm = c; break; }
+                       if (tm) gs = tm + sizeof MAPN_TREE - 1; }
+            }
+            if (gs && ps + pl - sl0 > gs + 1) {                                            /* an image file mapped by pis_snap / load_elf: the name is its guest path */
                 if (mapo_put(&out, &olen, &ocap, ln, (size_t) (ino_end - ln)) || mapo_put(&out, &olen, &ocap, " ", 1) ||
-                    mapo_put(&out, &olen, &ocap, ps + pl0 - 1, pl - pl0 - sl0 + 1) || mapo_put(&out, &olen, &ocap, "\n", 1)) bad = 1;      /* from the '/' of the path to the kernel's own suffix */
+                    mapo_put(&out, &olen, &ocap, gs, (size_t) (ps + pl - sl0 - gs)) || mapo_put(&out, &olen, &ocap, "\n", 1)) bad = 1;      /* the path alone, without the kernel's " (deleted)" */
                 pos += ll; continue;
             } else if (!other && pl == 0 && ino == 0 && hi > lo) {                         /* anonymous: perhaps pages of the program / its interpreter */
                 int first = segn_at(lo);
