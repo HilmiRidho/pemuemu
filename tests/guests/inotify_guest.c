@@ -17,6 +17,7 @@
 #include <sys/ioctl.h>
 #include <sys/inotify.h>
 #include <sys/epoll.h>
+#include <sys/syscall.h>
 
 static int bad;
 #define CHECK(c) do { if (c) printf("ok   %s\n", #c); else { bad++; printf("FAIL %s (errno %d: %s)\n", #c, errno, strerror(errno)); } } while (0)
@@ -115,6 +116,20 @@ static void do_local(void) {
     /* the reading end is a plain descriptor: a blocking instance blocks, a non-blocking one answers EAGAIN */
     { char b[512]; drain(fd); CHECK(read(fd, b, sizeof b) < 0 && errno == EAGAIN); }
     close(fd);
+    /* IN_OPEN, IN_ACCESS, IN_CLOSE_NOWRITE: a file opened, read and closed; a directory opened, listed and closed; O_PATH sends nothing */
+    CHECK(mkdir("/acc", 0755) == 0);
+    { int wf = open("/acc/f", O_WRONLY | O_CREAT, 0644); CHECK(wf >= 0 && write(wf, "hello", 5) == 5); close(wf); }
+    { int a = inotify_init1(IN_NONBLOCK | IN_CLOEXEC); CHECK(a >= 0);
+      int aw = inotify_add_watch(a, "/acc", IN_OPEN | IN_ACCESS | IN_CLOSE_NOWRITE | IN_CLOSE_WRITE); CHECK(aw > 0);
+      int rf = open("/acc/f", O_RDONLY); char c[8]; CHECK(rf >= 0 && read(rf, c, 5) == 5); close(rf);
+      EXPECT(a, IN_OPEN, "f", aw); EXPECT(a, IN_ACCESS, "f", aw); EXPECT(a, IN_CLOSE_NOWRITE, "f", aw);
+      int wf = open("/acc/f", O_WRONLY); CHECK(wf >= 0); close(wf);
+      EXPECT(a, IN_OPEN, "f", aw); EXPECT(a, IN_CLOSE_WRITE, "f", aw);
+      int pf = open("/acc/f", O_PATH); CHECK(pf >= 0); close(pf);
+      { struct ev e; CHECK(!next_event(a, &e, 300)); }
+      int df = open("/acc", O_RDONLY | O_DIRECTORY); char db[1024]; CHECK(df >= 0 && syscall(SYS_getdents64, df, db, sizeof db) > 0); close(df);
+      EXPECT(a, IN_OPEN | IN_ISDIR, "", aw); EXPECT(a, IN_ACCESS | IN_ISDIR, "", aw); EXPECT(a, IN_CLOSE_NOWRITE | IN_ISDIR, "", aw);
+      close(a); }
 }
 
 static void do_fork(void) {
