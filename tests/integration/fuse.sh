@@ -1,7 +1,7 @@
 #!/bin/sh
 # FUSE (src/proot/fuse.inc.h): a guest that is a FUSE server (forked child: opens /dev/fuse, mounts, serves with the real protocol) and its own client
 # (parent, forked BEFORE the mount, like the AppImage runtime).  Checks mount, INIT, LOOKUP, READDIR, READLINK, OPEN/READ, mmap, execve from the mount,
-# laziness (what nobody touched is never asked of the server), a server that never answers (ETIMEDOUT), /dev/fuse slots freed by close / followed through dup, umount and that no cache is left in TMPDIR.  Needs gcc or clang.  usage: tests/integration/fuse.sh [BUILD_DIR]
+# laziness (what nobody touched is never asked of the server), a server that never answers (ETIMEDOUT), /dev/fuse slots freed by close / followed through dup and fcntl(F_DUPFD), umount and that no cache is left in TMPDIR.  Needs gcc or clang.  usage: tests/integration/fuse.sh [BUILD_DIR]
 set -e
 cd "$(dirname "$0")/../.."
 skip() { echo "fuse: $1, skipping"; [ -z "$PEMU_REQUIRE_TESTS" ] || { echo "fuse: FAILED (PEMU_REQUIRE_TESTS is set, a skip is not allowed)"; exit 1; }; exit 0; }
