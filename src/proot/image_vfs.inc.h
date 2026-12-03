@@ -223,7 +223,7 @@ static long vfs_fdpath(long fd, char *out, size_t sz) {
 
 /* ---- open.  flags: the host's O_* values.  Returns a new fd (the placeholder) or -errno. */
 static long vfs_open(uint32_t base, const char *path, long flags, uint32_t mode, uint32_t uid, uint32_t gid) {
-    uint32_t dir, ino; char nm[256]; size_t nl; long r;
+    uint32_t dir, ino, isd = 0; char nm[256]; size_t nl; long r;
     int follow = !(flags & PV_ONOFOLLOW);
     if ((r = vfs_walk(base, path, follow, &dir, nm, &nl, &ino)) < 0) return r;
     if ((flags & PV_OTMP) == PV_OTMP) {                                  /* O_TMPFILE: path is a directory, the file gets no name (vfs_link_fd can give it one) */
@@ -248,6 +248,7 @@ static long vfs_open(uint32_t base, const char *path, long flags, uint32_t mode,
     } else {
         if ((flags & PV_OCREAT) && (flags & PV_OEXCL)) return -EEXIST;
         struct img_st st; if ((r = img_stat(ino, &st)) < 0) return r;
+        isd = S_ISDIR(st.mode) ? PVN_ISDIR : 0;
         if (!(flags & PV_OPATH) && S_ISREG(st.mode) && (st.iflags & 0x30)) {                               /* chattr +i / +a */
             int wr = (flags & PV_OACC) != O_RDONLY || (flags & PV_OTRUNC);
             if (wr && ((st.iflags & 0x10) || !(flags & PV_OAPPEND) || (flags & PV_OTRUNC))) return -EPERM;
@@ -261,7 +262,9 @@ static long vfs_open(uint32_t base, const char *path, long flags, uint32_t mode,
         if (!S_ISDIR(st.mode) && !S_ISREG(st.mode) && !(flags & PV_OPATH)) return -ENXIO;                  /* device nodes, fifos, sockets: /dev comes from the host */
         if ((flags & PV_OTRUNC) && S_ISREG(st.mode) && (flags & PV_OACC) != 0 && !(flags & PV_OPATH)) { if ((r = img_truncate(ino, 0)) < 0) return r; PV_NOTIFY(PVN_MODIFY, dir, nm, nl, ino, 0); }
     }
-    return vfs_mkfd(ino, (uint32_t) flags, path);
+    long fd = vfs_mkfd(ino, (uint32_t) flags, path);
+    if (fd >= 0 && !(flags & PV_OPATH)) PV_NOTIFY(PVN_OPEN | isd, nl ? dir : 0, nm, nl, ino, 0);        /* IN_OPEN (after IN_CREATE, as the kernel); O_PATH opens send none */
+    return fd;
 }
 
 /* ---- read / write.  off < 0: at the file position (which then moves). */
@@ -271,6 +274,7 @@ static long vfs_read(long fd, void *buf, size_t n, int64_t off) {
     long pos = off >= 0 ? off : vfs_pos(fd); if (pos < 0) return pos;
     long r = img_read(rc.ino, (uint64_t) pos, buf, n);
     if (r > 0 && off < 0) hs(HOP_lseek, fd, pos + r, 0 /* SEEK_SET */, 0, 0, 0);
+    if (r > 0) PV_NOTIFY_FD(PVN_ACCESS, fd, rc.ino);
     return r;
 }
 static long vfs_write(long fd, const void *buf, size_t n, int64_t off) {
@@ -332,6 +336,7 @@ static long vfs_getdents64(long fd, void *buf, size_t n) {
         used += rl; cookie = c2;
     }
     if (cookie != rc.cookie) vfs_setcookie(fd, cookie);
+    if (used) PV_NOTIFY_FD(PVN_ACCESS | PVN_ISDIR, fd, rc.ino);
     return (long) used;
 }
 

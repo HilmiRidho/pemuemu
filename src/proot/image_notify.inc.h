@@ -28,9 +28,10 @@
  * Known limits (each is a documented difference from the kernel):
  *   - watches on host paths (/proc, /sys, /dev, -b binds) are not possible on such an instance: it is not a host inotify.  Directory rootfs of the host
  *     do not exist any more, and a session without an image keeps the host inotify as before;
- *   - IN_ACCESS, IN_OPEN and IN_CLOSE_NOWRITE are never sent;  IN_CLOSE_WRITE is sent when a descriptor open for writing is closed (not at the last
- *     close of a duplicated one);  IN_MODIFY for every write(2) (the kernel merges identical events that nobody has read yet: here each is delivered);
- *   - IN_CLOSE_WRITE comes from the close(2) of the descriptor, so a file that is only closed by the kernel (the process exits or execs, close_range) gets none;
+ *   - IN_OPEN is sent when a file or directory is opened (not for O_PATH), IN_ACCESS for every read(2) / pread / readv / getdents that returns data, and
+ *     IN_CLOSE_WRITE / IN_CLOSE_NOWRITE when a descriptor open for writing / not for writing is closed (not at the last close of a duplicated one);
+ *     IN_OPEN_EXEC and IN_ACCESS on mmap'ed reads are not sent;  IN_MODIFY for every write(2) (the kernel merges identical events that nobody has read yet: here each is delivered);
+ *   - IN_CLOSE_WRITE / IN_CLOSE_NOWRITE come from the close(2) of the descriptor, so a file that is only closed by the kernel (the process exits or execs, close_range) gets none;
  *     the shell's  `cmd > file`  closes its own descriptor before the command writes: the writes then follow a CLOSE_WRITE (IN_MODIFY is still sent for each);
  *   - IN_DELETE_SELF (and the IN_IGNORED after it) comes with the last name that goes, also while a descriptor still holds the file open (the kernel waits for the
  *     last close);  chattr / lsattr changes send nothing;
