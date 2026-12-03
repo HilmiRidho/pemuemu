@@ -251,6 +251,15 @@ int main(int argc, char **argv, char **envp) {
       r = d2 >= 0 ? sc(165, (long) "t", (long) "/mnt/g", (long) "fuse.t", 0, (long) data, 0) : -1; checkn(r, 0, "mount with the dup of /dev/fuse (the original already closed)");
       if (r == 0) sc(166, (long) "/mnt/g", 0, 0, 0, 0, 0);
       if (d2 >= 0) sc(3, d2, 0, 0, 0, 0, 0); }
+    { long d = sc(2, (long) "/dev/fuse", 02, 0, 0, 0, 0), d2 = d >= 0 ? sc(72, d, 0 /* F_DUPFD */, 100, 0, 0, 0) : -1;
+      long d3 = d2 >= 0 ? sc(72, d2, 1030 /* F_DUPFD_CLOEXEC */, 100, 0, 0, 0) : -1;
+      check(d2 >= 100 && d3 > d2, "fcntl(F_DUPFD / F_DUPFD_CLOEXEC) of /dev/fuse");
+      if (d >= 0) sc(3, d, 0, 0, 0, 0, 0);
+      if (d2 >= 0) sc(3, d2, 0, 0, 0, 0, 0);                                                       /* only the F_DUPFD_CLOEXEC copy is left */
+      char data[64] = "fd="; { char t[16]; int j = 15; t[j] = 0; long x = d3; do { t[--j] = '0' + x % 10; x /= 10; } while (x > 0); u64 l = slen(t + j); memcpy(data + 3, t + j, l); data[3 + l] = 0; }
+      r = d3 >= 0 ? sc(165, (long) "t", (long) "/mnt/g", (long) "fuse.t", 0, (long) data, 0) : -1; checkn(r, 0, "mount with an fcntl copy of /dev/fuse");
+      if (r == 0) sc(166, (long) "/mnt/g", 0, 0, 0, 0, 0);
+      if (d3 >= 0) sc(3, d3, 0, 0, 0, 0, 0); }
     char sb[512]; int k = rd_all("/tmp/fuse.stats", sb, sizeof sb - 1); sb[k > 0 ? k : 0] = 0;
     long v[16], vi = 0, cur = 0; for (int i = 0; i < k && vi < 16; i++) { if (sb[i] == '\n') { v[vi++] = cur; cur = 0; } else cur = cur * 10 + (sb[i] - '0'); }
     checkn(v[0], 1, "INIT was sent once");
