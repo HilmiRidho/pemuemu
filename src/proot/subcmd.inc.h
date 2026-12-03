@@ -61,7 +61,7 @@ static void core_usage(FILE *f) {
           "  -i, --change-id UID[:GID]  fake this user id\n"
           "  -k, --kernel-release R     fake `uname -r`\n"
           "      --max-file-size SIZE   no file of the image may reach SIZE\n"
-          "      --audio IP[:PORT]      /dev/dsp plays on a PulseAudio TCP server\n"
+          "      --audio IP[:PORT]      /dev/snd/* (ALSA) plays on a PulseAudio TCP server\n"
           "  -l, --link2symlink         emulate hard links\n"
           "      --no-root-id           do not fake root\n"
           "      --no-default-binds     do not share /dev, /proc, /sys\n"
