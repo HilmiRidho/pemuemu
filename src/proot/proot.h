@@ -52,12 +52,22 @@
 #include "tar.inc.h"
 #define PV_CRED(u, g) pv_cred(u, g)
 #define PV_INGRP(g) pv_ingrp(g)
+/* inotify on the image: the operations of image_vfs.inc.h report what they change (image_notify.inc.h, which needs the image glue and comes after it) */
+static void pn_event(uint32_t mask, uint32_t dir, const char *nm, size_t nl, uint32_t ino, uint32_t cookie);
+static void pn_fd_event(uint32_t mask, long fd, uint32_t ino);
+static int pn_on(void);
+static uint32_t pn_cookie(void);
+#define PV_NOTIFY(mask, dir, nm, nl, ino, cookie) pn_event(mask, dir, nm, nl, ino, cookie)
+#define PV_NOTIFY_FD(mask, fd, ino) pn_fd_event(mask, fd, ino)
+#define PV_NOTIFY_ON() pn_on()
+#define PV_COOKIE() pn_cookie()
 #include "image_vfs.inc.h"
 #include "log.inc.h"
 #include "fake_owner.inc.h"
 #include "bind.inc.h"
 #include "fuse.inc.h"          /* FUSE, kernel side: /dev/fuse, mount("fuse"), lazily filled cache directories (AppImage) */
 #include "image_rootfs.inc.h"       /* image rootfs: path walk through the image, session lock, mount points */
+#include "image_notify.inc.h"       /* inotify for the image rootfs: watch table, instances (sockets), events (needs image_vfs and image_rootfs) */
 #include "link2symlink.inc.h"
 #include "path.inc.h"
 #include "secure_walk.inc.h"

@@ -189,9 +189,10 @@ static int img_opt(const char *v) {
 /* ---- sessions.  Every launching pemu holds a shared lock on byte 1 of the image while its guest tree runs.  An inode that no name refers to is
  * kept by img_unlink (a guest may still have it open): img_sweep gives it back, which is only safe when no other session runs. */
 static long img_lockb1(int type, int wait) { struct img_flock fl = { (short) type, 0, 1, 1, 0 }; return hs(HOP_fcntl, imgfs.fd, wait ? 7 : 6, (long) &fl, 0, 0, 0); }
+static void pn_reset(void);                                                  /* image_notify.inc.h, which comes later */
 static void img_session_begin(void) {
     img_sess = host_getpid();
-    if (img_lockb1(1 /* F_WRLCK */, 0) == 0) (void) img_sweep();            /* nobody else is running: what an earlier crashed session left is freed */
+    if (img_lockb1(1 /* F_WRLCK */, 0) == 0) { (void) img_sweep(); pn_reset(); }   /* nobody else is running: what an earlier crashed session left is freed, and its inotify watches are dead */
     img_lockb1(0 /* F_RDLCK */, 1);                                          /* waits for a sweep of another session, then stays a reader */
 }
 static void img_session_end(void) {

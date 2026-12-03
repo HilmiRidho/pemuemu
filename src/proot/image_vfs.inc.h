@@ -26,6 +26,31 @@
 #define PV_OTMP   O_TMPFILE
 #define PV_OTMPBIT (O_TMPFILE & ~O_DIRECTORY)           /* the part of O_TMPFILE that is not O_DIRECTORY: kept in the record while the file may still be given a name */
 
+/* ---- change notification (image_notify.inc.h).  The host kernel never sees a file of the image change, so inotify (the desktop's way to learn that a package
+ * added a .desktop file, or that a file went to the trash) has to be driven from here: every operation below that changes a name, the content or the attributes
+ * of an object tells PV_NOTIFY (an event of an entry of directory `dir`, and / or of the object `ino` itself) or PV_NOTIFY_FD (an event of an open file; the
+ * entry is found from the name the placeholder remembers).  The values are Linux's IN_* values.  The includer (proot.h) supplies the real hooks; without them
+ * (the unit tests of this file) nothing is sent. */
+#define PVN_ACCESS 0x00000001u
+#define PVN_MODIFY 0x00000002u
+#define PVN_ATTRIB 0x00000004u
+#define PVN_CLOSE_WRITE 0x00000008u
+#define PVN_CLOSE_NOWRITE 0x00000010u
+#define PVN_OPEN 0x00000020u
+#define PVN_MOVED_FROM 0x00000040u
+#define PVN_MOVED_TO 0x00000080u
+#define PVN_CREATE 0x00000100u
+#define PVN_DELETE 0x00000200u
+#define PVN_DELETE_SELF 0x00000400u
+#define PVN_MOVE_SELF 0x00000800u
+#define PVN_ISDIR 0x40000000u
+#ifndef PV_NOTIFY
+#define PV_NOTIFY(mask, dir, nm, nl, ino, cookie) ((void) 0)       /* (uint32 mask, uint32 dir, const char *name, size_t namelen, uint32 ino, uint32 cookie) */
+#define PV_NOTIFY_FD(mask, fd, ino) ((void) 0)                     /* (uint32 mask, long fd, uint32 ino) */
+#define PV_NOTIFY_ON() 0                                           /* does anybody watch anything (a cheap test: the callers skip work that only an event needs) */
+#define PV_COOKIE() 1u                                             /* a new cookie for a MOVED_FROM / MOVED_TO pair */
+#endif
+
 struct vfs_rec { uint64_t magic; uint32_t ino, flags; uint64_t cookie; };
 /* ---- permissions.  A fake non-root user (pemu login -i UID, or setuid() inside the guest) is held to the mode bits of the image, as the kernel
  * would: owner / group / other class by the fake fsuid / fsgid, x on every directory of a walk, w+x on the directory of a create / remove / rename,
@@ -149,6 +174,15 @@ static long vfs_parent(uint32_t base, const char *path, uint32_t *dir, char *nam
     return 0;
 }
 
+/* an event about the object `ino` that the path names: the watch of its directory hears it with the name, a watch of the object itself without.
+ * Only looked up when somebody watches (PV_NOTIFY_ON).  A path that cannot be walked again (it was changed meanwhile) still tells the object's own watchers. */
+static void vfs_note_path(uint32_t mask, uint32_t base, const char *path, int follow, uint32_t ino) {
+    if (!PV_NOTIFY_ON()) return;
+    uint32_t d = 0, i = 0; char nm[256]; size_t nl = 0;
+    if (vfs_walk(base, path, follow, &d, nm, &nl, &i) < 0 || !i || !d || !nl) { PV_NOTIFY(mask, 0, NULL, 0, ino, 0); return; }
+    PV_NOTIFY(mask, d, nm, nl, ino, 0);
+}
+
 /* ---- the fd placeholder */
 /* gpath (absolute guest path the file was opened by, or NULL) follows the record in the placeholder: u16 length + bytes.  It is only used to show the
  * file as /proc/self/fd/N (vfs_fdpath); nothing else depends on it, so a rename of the file leaves it stale (shown as "(deleted)"). */
@@ -210,6 +244,7 @@ static long vfs_open(uint32_t base, const char *path, long flags, uint32_t mode,
         if ((r = vfs_dir_change(dir, NULL, 0)) < 0) return r;
         long um = hs(HOP_umask, 0, 0, 0, 0, 0, 0); hs(HOP_umask, um, 0, 0, 0, 0, 0);
         if ((r = img_create(dir, nm, nl, S_IFREG | (mode & 07777 & ~(uint32_t) um), uid, gid, 0, NULL, &ino)) < 0) return r;
+        PV_NOTIFY(PVN_CREATE, dir, nm, nl, 0, 0);
     } else {
         if ((flags & PV_OCREAT) && (flags & PV_OEXCL)) return -EEXIST;
         struct img_st st; if ((r = img_stat(ino, &st)) < 0) return r;
@@ -224,7 +259,7 @@ static long vfs_open(uint32_t base, const char *path, long flags, uint32_t mode,
                                    if (flags & PV_OTRUNC) acc |= 2u;
                                    if ((r = vfs_perm(ino, acc)) < 0) return r; }
         if (!S_ISDIR(st.mode) && !S_ISREG(st.mode) && !(flags & PV_OPATH)) return -ENXIO;                  /* device nodes, fifos, sockets: /dev comes from the host */
-        if ((flags & PV_OTRUNC) && S_ISREG(st.mode) && (flags & PV_OACC) != 0 && !(flags & PV_OPATH)) { if ((r = img_truncate(ino, 0)) < 0) return r; }
+        if ((flags & PV_OTRUNC) && S_ISREG(st.mode) && (flags & PV_OACC) != 0 && !(flags & PV_OPATH)) { if ((r = img_truncate(ino, 0)) < 0) return r; PV_NOTIFY(PVN_MODIFY, dir, nm, nl, ino, 0); }
     }
     return vfs_mkfd(ino, (uint32_t) flags, path);
 }
@@ -248,6 +283,7 @@ static long vfs_write(long fd, const void *buf, size_t n, int64_t off) {
         if (pos == -2) { struct img_st st; if (img_stat(rc.ino, &st) == 0) hs(HOP_lseek, fd, (long) st.size, 0, 0, 0, 0); }
         else hs(HOP_lseek, fd, pos + r, 0, 0, 0, 0);
     }
+    if (r > 0) PV_NOTIFY_FD(PVN_MODIFY, fd, rc.ino);
     return r;
 }
 static long vfs_lseek(long fd, int64_t off, int wh) {
@@ -271,7 +307,9 @@ static long vfs_ftruncate(long fd, uint64_t size) {
     struct vfs_rec rc; if (!vfs_rec(fd, &rc)) return -EBADF;
     if ((rc.flags & PV_OACC) == 0) return -EINVAL;
     { long cr = vfs_fs_grow(rc.ino, size); if (cr < 0) return cr; }
-    return img_truncate(rc.ino, size);
+    long tr = img_truncate(rc.ino, size);
+    if (tr == 0) PV_NOTIFY_FD(PVN_MODIFY, fd, rc.ino);
+    return tr;
 }
 
 /* ---- directory reading: linux_dirent64 { u64 ino; s64 off; u16 reclen; u8 type; char name[] }, rec_len a multiple of 8 */
@@ -328,7 +366,9 @@ static long vfs_mkdir(uint32_t base, const char *path, uint32_t mode, uint32_t u
     if (ino) return -EEXIST;
     if ((r = vfs_dir_change(dir, NULL, 0)) < 0) return r;
     long um = hs(HOP_umask, 0, 0, 0, 0, 0, 0); hs(HOP_umask, um, 0, 0, 0, 0, 0);
-    return img_create(dir, nm, nl, S_IFDIR | (mode & 07777 & ~(uint32_t) um), uid, gid, 0, NULL, NULL);
+    r = img_create(dir, nm, nl, S_IFDIR | (mode & 07777 & ~(uint32_t) um), uid, gid, 0, NULL, NULL);
+    if (r == 0) PV_NOTIFY(PVN_CREATE | PVN_ISDIR, dir, nm, nl, 0, 0);
+    return r;
 }
 static long vfs_mknod(uint32_t base, const char *path, uint32_t mode, uint64_t dev, uint32_t uid, uint32_t gid) {
     uint32_t dir, ino; char nm[256]; size_t nl; long r = vfs_parent(base, path, &dir, nm, &nl, &ino); if (r < 0) return r;
@@ -338,14 +378,18 @@ static long vfs_mknod(uint32_t base, const char *path, uint32_t mode, uint64_t d
     if ((r = vfs_dir_change(dir, NULL, 0)) < 0) return r;
     long um = hs(HOP_umask, 0, 0, 0, 0, 0, 0); hs(HOP_umask, um, 0, 0, 0, 0, 0);
     uint64_t rd = (((dev >> 8) & 0xfff) | ((dev >> 32) & ~0xfffULL)) << 32 | ((dev & 0xff) | ((dev >> 12) & ~0xffULL));       /* glibc dev_t -> major << 32 | minor */
-    return img_create(dir, nm, nl, t | (mode & 07777 & ~(uint32_t) um), uid, gid, rd, NULL, NULL);
+    r = img_create(dir, nm, nl, t | (mode & 07777 & ~(uint32_t) um), uid, gid, rd, NULL, NULL);
+    if (r == 0) PV_NOTIFY(PVN_CREATE, dir, nm, nl, 0, 0);
+    return r;
 }
 static long vfs_symlink(const char *target, uint32_t base, const char *path, uint32_t uid, uint32_t gid) {
     uint32_t dir, ino; char nm[256]; size_t nl; long r = vfs_parent(base, path, &dir, nm, &nl, &ino); if (r < 0) return r;
     if (ino) return -EEXIST;
     if (!*target) return -ENOENT;
     if ((r = vfs_dir_change(dir, NULL, 0)) < 0) return r;
-    return img_create(dir, nm, nl, S_IFLNK | 0777, uid, gid, 0, target, NULL);
+    r = img_create(dir, nm, nl, S_IFLNK | 0777, uid, gid, 0, target, NULL);
+    if (r == 0) PV_NOTIFY(PVN_CREATE, dir, nm, nl, 0, 0);
+    return r;
 }
 static long vfs_readlink(uint32_t base, const char *path, char *buf, size_t n) {
     uint32_t ino; long r = vfs_lookup(base, path, 0, &ino); if (r < 0) return r;
@@ -358,7 +402,14 @@ static long vfs_unlink(uint32_t base, const char *path, int flags) {
     if (!nl) return (flags & 0x200) ? -EBUSY : -EISDIR;
     if (!ino) return -ENOENT;
     if ((r = vfs_dir_change(dir, nm, nl)) < 0) return r;
-    return img_unlink(dir, nm, nl, flags, NULL, NULL);
+    uint32_t left = 1;
+    r = img_unlink(dir, nm, nl, flags, NULL, &left);
+    if (r == 0) {                                                        /* the object first (IN_DELETE_SELF ends its watches), then the entry, as the kernel does */
+        uint32_t dflag = (flags & 0x200) ? PVN_ISDIR : 0;
+        if (left == 0) PV_NOTIFY(PVN_DELETE_SELF | dflag, 0, NULL, 0, ino, 0); else PV_NOTIFY(PVN_ATTRIB, 0, NULL, 0, ino, 0);      /* a name less: the link count changed */
+        PV_NOTIFY(PVN_DELETE | dflag, dir, nm, nl, 0, 0);
+    }
+    return r;
 }
 static long vfs_rename(uint32_t obase, const char *op, uint32_t nbase, const char *np, unsigned flags) {
     uint32_t od, oi, nd, ni; char on[256], nn[256]; size_t ol, nl; long r;
@@ -368,7 +419,16 @@ static long vfs_rename(uint32_t obase, const char *op, uint32_t nbase, const cha
     if ((r = vfs_walk(nbase, np, 0, &nd, nn, &nl, &ni)) < 0) return r;
     if (!nl) return -EBUSY;
     if ((r = vfs_dir_change(od, on, ol)) < 0 || (r = vfs_dir_change(nd, ni ? nn : NULL, nl)) < 0) return r;
+    uint32_t isd = 0;
+    if (PV_NOTIFY_ON()) { struct img_st ost; if (img_stat(oi, &ost) == 0 && S_ISDIR(ost.mode)) isd = PVN_ISDIR; }
     uint32_t gone = 0; r = img_rename(od, on, ol, nd, nn, nl, flags, &gone);
+    if (r == 0 && PV_NOTIFY_ON() && !(ni && ni == oi)) {                 /* (two names of one file: nothing happened) */
+        uint32_t ck = PV_COOKIE();
+        PV_NOTIFY(PVN_MOVED_FROM | isd, od, on, ol, 0, ck);
+        PV_NOTIFY(PVN_MOVED_TO | isd, nd, nn, nl, 0, ck);
+        PV_NOTIFY(PVN_MOVE_SELF | isd, 0, NULL, 0, oi, 0);
+        if (gone) PV_NOTIFY(PVN_DELETE_SELF, 0, NULL, 0, gone, 0); else if (ni) PV_NOTIFY(PVN_ATTRIB, 0, NULL, 0, ni, 0);   /* the replaced file: gone, or a name less */
+    }
     return r;                                                            /* a replaced inode (gone) is swept later */
 }
 static long vfs_link(uint32_t obase, const char *op, int follow, uint32_t nbase, const char *np) {
@@ -376,7 +436,9 @@ static long vfs_link(uint32_t obase, const char *op, int follow, uint32_t nbase,
     uint32_t nd, ni; char nn[256]; size_t nl; if ((r = vfs_parent(nbase, np, &nd, nn, &nl, &ni)) < 0) return r;
     if (ni) return -EEXIST;
     if ((r = vfs_dir_change(nd, NULL, 0)) < 0) return r;
-    return img_link(oi, nd, nn, nl);
+    r = img_link(oi, nd, nn, nl);
+    if (r == 0) { PV_NOTIFY(PVN_ATTRIB, 0, NULL, 0, oi, 0); PV_NOTIFY(PVN_CREATE, nd, nn, nl, 0, 0); }       /* the link count of the file, and the new entry */
+    return r;
 }
 static long vfs_chmod_ino(uint32_t ino, uint32_t mode) {              /* also for fchmod */
     struct img_st st; long r = vfs_owner(ino, &st); if (r < 0) return r;
@@ -390,11 +452,15 @@ static long vfs_chown_ino(uint32_t ino, uint32_t uid, uint32_t gid) {      /* ui
 }
 static long vfs_chmod(uint32_t base, const char *path, int follow, uint32_t mode) {
     uint32_t ino; long r = vfs_lookup(base, path, follow, &ino); if (r < 0) return r;
-    return vfs_chmod_ino(ino, mode);
+    r = vfs_chmod_ino(ino, mode);
+    if (r == 0) vfs_note_path(PVN_ATTRIB, base, path, follow, ino);
+    return r;
 }
 static long vfs_chown(uint32_t base, const char *path, int follow, uint32_t uid, uint32_t gid) {
     uint32_t ino; long r = vfs_lookup(base, path, follow, &ino); if (r < 0) return r;
-    return vfs_chown_ino(ino, uid, gid);
+    r = vfs_chown_ino(ino, uid, gid);
+    if (r == 0) vfs_note_path(PVN_ATTRIB, base, path, follow, ino);
+    return r;
 }
 /* truncate(path): w permission and a regular file */
 static long vfs_truncate_path(uint32_t base, const char *path, uint64_t size) {
@@ -404,7 +470,9 @@ static long vfs_truncate_path(uint32_t base, const char *path, uint64_t size) {
     if (!S_ISREG(st.mode)) return -EINVAL;
     if ((r = vfs_perm(ino, 2)) < 0) return r;
     if ((r = vfs_fs_grow(ino, size)) < 0) return r;
-    return img_truncate(ino, size);
+    r = img_truncate(ino, size);
+    if (r == 0) vfs_note_path(PVN_MODIFY, base, path, 1, ino);
+    return r;
 }
 static __attribute__((unused)) long vfs_utimes(uint32_t base, const char *path, int follow, int set_a, uint32_t a, int set_m, uint32_t m) {
     uint32_t ino; long r = vfs_lookup(base, path, follow, &ino); if (r < 0) return r;
@@ -423,6 +491,7 @@ static long vfs_link_fd(long fd, uint32_t nbase, const char *np) {
     if (ni) return -EEXIST;
     if ((r = vfs_dir_change(nd, NULL, 0)) < 0) return r;
     r = img_link2(rc.ino, nd, nn, nl, tmp && st.links == 0);
+    if (r == 0) PV_NOTIFY(PVN_CREATE, nd, nn, nl, 0, 0);
     if (r == 0 && (rc.flags & PV_OTMPBIT)) { uint32_t nf = rc.flags & ~(uint32_t) PV_OTMPBIT; hs(HOP_pwrite64, fd, (long) &nf, 4, (long) offsetof(struct vfs_rec, flags), 0, 0); }
     return r;
 }
