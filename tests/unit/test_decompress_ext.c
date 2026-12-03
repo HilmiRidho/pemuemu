@@ -142,11 +142,18 @@ int main(void) {
     else {
         unsigned char *src = malloc(300000); unsigned x = 12345; for (size_t i = 0; i < 300000; i++) { x = x * 1103515245u + 12345u; src[i] = (unsigned char) (x >> 16); if ((x >> 8) % 11 == 0) src[i] = (i & 1) ? 0xE8 : 0xEB; }
         char src_p[300], cmd[800]; snprintf(src_p, sizeof src_p, "%s/src.bin", dir); put(src_p, src, 300000);
-        static const char *const fl[] = { "--x86", "--powerpc", "--ia64", "--arm", "--armthumb", "--sparc", "--arm64", "--delta=dist=4", "--x86 --delta=dist=2" };
+        static const char *const fl[] = { "--x86", "--powerpc", "--ia64", "--arm", "--armthumb", "--sparc", "--arm64", "--riscv", "--delta=dist=4", "--x86 --delta=dist=2" };
         for (unsigned i = 0; i < sizeof fl / sizeof *fl; i++) {
             snprintf(cmd, sizeof cmd, "xz -c --check=sha256 %s --lzma2=preset=1 --block-size=100000 %s > %s", fl[i], src_p, p);
             if (system(cmd) != 0) continue;                                 /* this xz does not know the filter */
             got = slurp(p, &n, &err); CHECK(got && n == 300000 && !memcmp(got, src, 300000), "xz %s: %ld", fl[i], err); free(got);
+        }
+        /* .lzma (LZMA-alone): as written, truncated, and with something behind it */
+        snprintf(cmd, sizeof cmd, "xz -c --format=lzma -1 %s > %s", src_p, p);
+        if (system(cmd) == 0) {
+            got = slurp(p, &n, &err); CHECK(got && n == 300000 && !memcmp(got, src, 300000), ".lzma: %ld", err); free(got);
+            snprintf(cmd, sizeof cmd, "printf x >> %s", p); if (system(cmd) == 0) { got = slurp(p, &n, &err); CHECK(!got && err == -EILSEQ, ".lzma with a byte behind it: %ld", err); free(got); }
+            if (truncate(p, 1000) == 0) { got = slurp(p, &n, &err); CHECK(!got && err == -EILSEQ, "a truncated .lzma: %ld", err); free(got); }
         }
         snprintf(cmd, sizeof cmd, "xz -c --check=sha256 --x86 --lzma2=preset=1 %s > %s", src_p, p); if (system(cmd) == 0) {
             FILE *f = fopen(p, "r+b"); fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, sz - 40, SEEK_SET); int c = fgetc(f); fseek(f, sz - 40, SEEK_SET); fputc(c ^ 1, f); fclose(f);
