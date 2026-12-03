@@ -48,6 +48,7 @@ Include order: a part may use what the parts above it define. `static` functions
 | `fake_owner` | `chown` remembered in an xattr |
 | `bind` | path normalisation, bind table |
 | `image_rootfs` | image rootfs in the proot layer: path walk, session lock, mount points, journal recovery |
+| `image_notify` | inotify for the image rootfs: a watch table shared by all sessions of an image (`<run dir>/inotify`), instances are datagram sockets, `image_vfs` operations report what they change |
 | `link2symlink` | `-l`: hard links as symlinks |
 | `path` | guest path canonicalisation, guest → host |
 | `secure_walk` | race-free walks (`openat2` + `RESOLVE_IN_ROOT`) |
@@ -78,7 +79,7 @@ Include order: a part may use what the parts above it define. `static` functions
 - Host call: `hs(HOP_<name>, ...)` (or `core_call*`, `host_syscall_e`), named after the Linux syscall, never `SYS_<name>` or a number. Run `python3 tools/gen_hop.py` to register it (`build.sh` fails when stale). A syscall missing from old libc headers and with one number on all architectures goes into `FALLBACK` in `tools/gen_hop.py`.
 - Arch-neutral behaviour (paths, rootfs, ids, sockets): `src/proot/`. Refusals: `src/proot/deny.inc.h`.
 - Guest numbers and argument conventions: `src/guest/x86_64/linux/syscall.inc.h`; regenerate `sysnames.inc.h` with `python3 tools/gen_sysnames.py`.
-- Image rootfs (`NAME.img`, ext2): arch-neutral code is `extfs`, `image_vfs`, `tar`, `image_rootfs`; guest syscalls on image paths/fds and `mmap` are `src/guest/x86_64/linux/image_syscalls.inc.h` (called first by `core_sys`). The sub-commands are in `subcmd.inc.h`.
+- Image rootfs (`NAME.img`, ext2): arch-neutral code is `extfs`, `image_vfs`, `tar`, `image_rootfs`, `image_notify`; guest syscalls on image paths/fds and `mmap` are `src/guest/x86_64/linux/image_syscalls.inc.h` (called first by `core_sys`). The sub-commands are in `subcmd.inc.h`.
 - `pemu resize` = `img_resize` in `extfs.inc.h`, under the session lock and journaled (`img_jr_*`); design notes are in the header comments of `extfs.inc.h`. Tests: `tests/unit/test_extfs_resize.c`.
 - Tests: unit in `tests/unit/`, end to end in `tests/integration/` with a guest in `tests/guests/`.
 
