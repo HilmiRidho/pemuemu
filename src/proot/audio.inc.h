@@ -1,58 +1,32 @@
-/* src/proot/audio.inc.h - --audio IP[:PORT]: an ALSA card (/dev/snd) for the guest, played on a remote sound server. Fragment of proot.h (not self-contained). SPDX-License-Identifier: Apache-2.0 */
-/* pavucontrol: --audio also sets PULSE_SERVER=tcp:IP:4713 in the guest (see audio_env), so PulseAudio clients reach the server's native protocol.
- * The card itself has no mixer elements: volume is the PulseAudio server's (pavucontrol, pactl).
- * The guest sees one playback-only card, and talks to it with the kernel's ALSA ioctls (alsa-lib, aplay, SDL, ffmpeg, ... work unchanged):
+/* src/proot/audio.inc.h - --audio: a dummy ALSA card (/dev/snd) for the guest.  Fragment of proot.h (not self-contained). SPDX-License-Identifier: Apache-2.0 */
+/* The guest sees one card with a playback and a capture PCM, and talks to it with the kernel's ALSA ioctls (alsa-lib, aplay, arecord, SDL, ffmpeg, ... work unchanged):
  *     /dev/snd/controlC0   card info, PCM enumeration (no mixer elements)
  *     /dev/snd/pcmC0D0p    playback PCM: interleaved read/write access (write(2) and SNDRV_PCM_IOCTL_WRITEI_FRAMES); mmap is refused (ENODEV),
  *                          so alsa-lib falls back to SNDRV_PCM_IOCTL_SYNC_PTR
- * Opening pcmC0D0p connects a TCP socket to IP:PORT (default 4712 = PulseAudio's module-simple-protocol-tcp):
- *     pactl load-module module-simple-protocol-tcp rate=44100 format=s16le channels=2 playback=true port=4712 listen=0.0.0.0
- * hw_params / sw_params / status / start / drain ... are answered here (the device consumes at once; the TCP window paces the guest), and what the guest
- * writes (U8, S8, S16 LE/BE, U16 LE/BE, S24, S24_3LE, S32, FLOAT_LE; mono or stereo; any rate) is converted to S16LE stereo 44100 Hz, which is what the server
- * above is told to expect.  Any server that takes raw S16LE/44100/stereo on a TCP port works (socat, ffplay, ...).
- * Not served: capture (no pcmC0D0c: ENOENT), /dev/snd/timer and seq, mixer elements, /proc/asound, listing the directory /dev/snd. */
+ *     /dev/snd/pcmC0D0c    capture PCM: read(2) / SNDRV_PCM_IOCTL_READI_FRAMES return silence
+ * The card is a dummy, like snd-dummy: nothing is played and nothing is connected.  hw_params / sw_params / status / start / drain ... are answered here.
+ * The device runs in real time: playback is consumed at the sample rate, so a write blocks (EAGAIN on a non-blocking descriptor) once the buffer is
+ * ahead of the clock, drain waits for what is queued, and DELAY / status report what is still queued; capture delivers frames at the sample rate.
+ * Formats: U8, S8, S16 LE/BE, U16 LE/BE, S24, S24_3LE, S32, FLOAT_LE; mono or stereo; any rate.
+ * Not served: /dev/snd/timer and seq, mixer elements, /proc/asound, listing the directory /dev/snd. */
 #ifndef PEMU_AUDIO_H
 #define PEMU_AUDIO_H
 #define AUD_RATE   44100
 #define AUD_MAXFD  16
-#define AUD_CHUNK  2048                                   /* input frames converted per send */
 #define AUD_PCMVER 0x00020011u                            /* SNDRV_PCM_VERSION 2.0.17 */
 #define AUD_CTLVER 0x00020009u                            /* SNDRV_CTL_VERSION 2.0.9 */
-enum { AUD_CTL = 1, AUD_PCM = 2 };
+enum { AUD_CTL = 1, AUD_PCM = 2, AUD_CAP = 3 };
 enum { AS_OPEN, AS_SETUP, AS_PREPARED, AS_RUNNING, AS_XRUN, AS_DRAINING, AS_PAUSED };
-static char aud_host[64]; static unsigned aud_port = 4712, aud_pulse = 4713; static int aud_on;   /* aud_pulse: the server's native protocol port, for PULSE_SERVER (0 = none) */
-static struct aud_dev { int fd, kind, st, fmt, ch, tstype; uint32_t rate; uint64_t ps, bs, appl, availmin, boundary; uint32_t acc; } aud_t[AUD_MAXFD];
+static int aud_on;                                        /* --audio given */
+static struct aud_dev { int fd, kind, st, fmt, ch, tstype; uint32_t rate; uint64_t ps, bs, appl, availmin, boundary; uint32_t acc; int64_t dl, rem; } aud_t[AUD_MAXFD];
 
-/* --audio IP[:PORT[:PULSEPORT]]: dotted IPv4 only (the runtime has no resolver) */
-static int audio_opt(const char *v) {
-    unsigned a[4]; unsigned port = 4712, pulse = 4713; const char *s = v;
-    for (int n = 0; n < 4; n++) {
-        char *e; unsigned long x = strtoul(s, &e, 10);
-        if (e == s || x > 255) return -1;
-        a[n] = (unsigned) x; s = e;
-        if (n < 3) { if (*s != '.') return -1; s++; }
-    }
-    if (*s == ':') {
-        char *e; unsigned long p = strtoul(s + 1, &e, 10); if (e == s + 1 || p < 1 || p > 65535) return -1; port = (unsigned) p; s = e;
-        if (*s == ':') { unsigned long q = strtoul(s + 1, &e, 10); if (e == s + 1 || q > 65535) return -1; pulse = (unsigned) q; s = e; }
-    }
-    if (*s) return -1;
-    snprintf(aud_host, sizeof aud_host, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]); aud_port = port; aud_pulse = pulse; aud_on = 1;
-    return 0;
-}
-/* the guest's PulseAudio clients (pavucontrol, pactl, mpv, ...) talk to the same server's native protocol: PULSE_SERVER=tcp:IP:PULSEPORT.
- * The server needs:  pactl load-module module-native-protocol-tcp port=4713 auth-ip-acl=127.0.0.1   (or the IP the guest comes from) */
-static void audio_env(void) {
-    if (!aud_on || !aud_pulse) return;
-    char b[96]; snprintf(b, sizeof b, "tcp:%s:%u", aud_host, aud_pulse);
-    setenv("PULSE_SERVER", b, 0);                          /* 0: an existing PULSE_SERVER (-e, or the one login already set) stays */
-}
-/* a guest path under /dev/snd/: AUD_CTL / AUD_PCM = a node of ours, -1 = another name there (does not exist), 0 = not ours */
+/* a guest path under /dev/snd/: AUD_CTL / AUD_PCM / AUD_CAP = a node of ours, -1 = another name there (does not exist), 0 = not ours */
 static int aud_path(const char *p) {
     if (!p || strncmp(p, "/dev/snd/", 9)) return 0;
     p += 9;
     if (!strcmp(p, "controlC0")) return AUD_CTL;
     if (!strcmp(p, "pcmC0D0p")) return AUD_PCM;
+    if (!strcmp(p, "pcmC0D0c")) return AUD_CAP;
     return -1;
 }
 static struct aud_dev *aud_find(int fd) { if (fd <= 0) return NULL; for (int i = 0; i < AUD_MAXFD; i++) if (aud_t[i].fd == fd) return &aud_t[i]; return NULL; }
@@ -64,20 +38,6 @@ static const struct { int id, bytes, width; } aud_fmts[] = {
 };
 #define AUD_NFMT ((int) (sizeof aud_fmts / sizeof *aud_fmts))
 static int aud_bps(int fmt) { for (int i = 0; i < AUD_NFMT; i++) if (aud_fmts[i].id == fmt) return aud_fmts[i].bytes; return 2; }
-static int aud_sample(int fmt, const uint8_t *q) {                                          /* one sample -> S16 */
-    switch (fmt) {
-    case 0:  return (int8_t) q[0] * 256;
-    case 1:  return ((int) q[0] - 128) * 256;
-    case 2:  return (int16_t) (q[0] | q[1] << 8);
-    case 3:  return (int16_t) (q[1] | q[0] << 8);
-    case 4:  return (int16_t) ((q[0] | q[1] << 8) - 32768);
-    case 5:  return (int16_t) ((q[1] | q[0] << 8) - 32768);
-    case 6: case 32: return (int16_t) (q[1] | q[2] << 8);                                  /* the 24 bits are q[0..2] */
-    case 10: return (int16_t) (q[2] | q[3] << 8);
-    case 14: { float f; memcpy(&f, q, 4); if (f != f) return 0; if (f >= 1.0f) return 32767; if (f <= -1.0f) return -32768; return (int) (f * 32767.0f); }
-    }
-    return 0;
-}
 
 /* ---- struct snd_pcm_hw_params (608 bytes, x86_64 / aarch64 layout) and the constraint solver */
 struct aud_mask { uint32_t bits[8]; };
@@ -175,59 +135,45 @@ static long aud_hw_params(struct aud_dev *d, struct aud_hwp *p) {
     return 0;
 }
 
-/* ---- the connection and the conversion */
+/* ---- the device */
 static long aud_open(int kind, long flags) {
-    if (kind == AUD_PCM && (flags & 3) == 0) return -ENODEV;                  /* recording is not supported */
+    if (kind == AUD_PCM && (flags & 3) == 0) return -EINVAL;                  /* the playback node is opened for writing */
+    if (kind == AUD_CAP && (flags & 3) != 0) return -EINVAL;                  /* and the capture node for reading */
     struct aud_dev *d = NULL; for (int i = 0; i < AUD_MAXFD; i++) if (aud_t[i].fd <= 0) { d = &aud_t[i]; break; }
     if (!d) return -EMFILE;
-    long fd;
-    if (kind == AUD_CTL) {                                                    /* a placeholder descriptor: the control node has nothing to connect to */
-        fd = hs(HOP_openat, AT_FDCWD, (long) "/dev/null", O_RDWR | ((flags & 02000000) ? O_CLOEXEC : 0), 0, 0, 0);
-        if (fd < 0) return fd;
-    } else {
-        unsigned a[4]; if (sscanf(aud_host, "%u.%u.%u.%u", a, a + 1, a + 2, a + 3) != 4) return -ENODEV;
-        struct { uint16_t fam; uint8_t port[2]; uint8_t ip[4]; uint8_t pad[8]; } sa = { 2, { (uint8_t) (aud_port >> 8), (uint8_t) aud_port }, { (uint8_t) a[0], (uint8_t) a[1], (uint8_t) a[2], (uint8_t) a[3] }, {0} };
-        fd = hs(HOP_socket, 2, 1 | ((flags & 02000000) ? O_CLOEXEC : 0), 0, 0, 0, 0);   /* AF_INET, SOCK_STREAM; 02000000 = x86_64 O_CLOEXEC */
-        if (fd < 0) return fd;
-        int one = 1; hs(HOP_setsockopt, fd, 6, 1, (long) &one, 4, 0);                    /* TCP_NODELAY */
-        long r = hs(HOP_connect, fd, (long) &sa, (long) sizeof sa, 0, 0, 0);
-        if (r < 0) { hs(HOP_close, fd, 0, 0, 0, 0, 0); return (r == -ECONNREFUSED || r == -ENETUNREACH || r == -EHOSTUNREACH || r == -ETIMEDOUT) ? -ENODEV : r; }
-        if (flags & O_NONBLOCK) hs(HOP_fcntl, fd, 4 /* F_SETFL */, O_NONBLOCK, 0, 0, 0);
-    }
+    long fd = hs(HOP_openat, AT_FDCWD, (long) "/dev/null", O_RDWR | ((flags & 02000000) ? O_CLOEXEC : 0), 0, 0, 0);   /* a placeholder descriptor: nothing to connect to */
+    if (fd < 0) return fd;
+    if (flags & O_NONBLOCK) hs(HOP_fcntl, fd, 4 /* F_SETFL */, O_NONBLOCK, 0, 0, 0);
     memset(d, 0, sizeof *d); d->fd = (int) fd; d->kind = kind; d->st = AS_OPEN; d->fmt = 2; d->ch = 2; d->rate = AUD_RATE;
     return fd;
 }
-static long aud_send(int fd, const uint8_t *b, size_t n) {
-    while (n) {
-        long w = hs(HOP_sendto, fd, (long) b, (long) n, 0x4000 /* MSG_NOSIGNAL */, 0, 0);
-        if (w == -EINTR) continue;
-        if (w < 0) return (w == -EPIPE || w == -ECONNRESET) ? -EIO : w;
-        b += w; n -= (size_t) w;
-    }
-    return 0;
+static int64_t aud_mono(void) { struct { int64_t s, n; } ts; hs(HOP_clock_gettime, 1 /* CLOCK_MONOTONIC */, (long) &ts, 0, 0, 0, 0); return ts.s * 1000000000LL + ts.n; }
+static int aud_nonblock(struct aud_dev *d) { long f = hs(HOP_fcntl, d->fd, 3 /* F_GETFL */, 0, 0, 0, 0); return f >= 0 && (f & O_NONBLOCK); }
+static long aud_sleep_until(int64_t t) {
+    int64_t n = aud_mono(); if (t <= n) return 0;
+    struct { int64_t s, n; } ts = { (t - n) / 1000000000LL, (t - n) % 1000000000LL };
+    return hs(HOP_nanosleep, (long) &ts, 0, 0, 0, 0, 0) == -EINTR ? -EINTR : 0;
 }
-/* convert and send `frames` frames written by the guest; returns frames or a negative errno */
+static int64_t aud_ns(uint64_t frames, uint32_t rate) { return (int64_t) (frames * 1000000000ull / (rate ? rate : AUD_RATE)); }
+/* the device clock: d->dl is when everything accepted so far has been consumed (playback) or delivered (capture).  A transfer of `frames` frames moves it on by
+ * their duration; the caller waits until the buffer is no more than one buffer ahead (playback) / the frames have arrived (capture) */
+static long aud_pace(struct aud_dev *d, size_t frames) {
+    int64_t now = aud_mono(), dl = (d->dl > now ? d->dl : now) + aud_ns(frames, d->rate);
+    int64_t wake = d->kind == AUD_PCM ? dl - aud_ns(d->bs, d->rate) : dl;
+    if (wake > now) { if (aud_nonblock(d)) return -EAGAIN; long e = aud_sleep_until(wake); if (e < 0) return e; }
+    d->dl = dl; return 0;
+}
+static int64_t aud_queued(struct aud_dev *d) {                                  /* frames still queued in the device */
+    int64_t n = aud_mono(); if (d->kind != AUD_PCM || d->dl <= n) return 0;
+    uint64_t f = (uint64_t) (d->dl - n) * d->rate / 1000000000ull; return f > d->bs ? (int64_t) d->bs : (int64_t) f;
+}
+/* `frames` frames written by the guest are taken and dropped, at the pace of the device; returns frames or a negative errno */
 static long aud_frames(struct aud_dev *d, const uint8_t *in, size_t frames) {
+    (void) in;
     if (d->st == AS_OPEN || d->st == AS_SETUP || d->st == AS_XRUN || d->st == AS_PAUSED) return -EBADFD;
+    long e = aud_pace(d, frames); if (e < 0) return e;
     if (d->st == AS_PREPARED) d->st = AS_RUNNING;                              /* the write crosses the start threshold */
     d->appl += frames;
-    int bps = aud_bps(d->fmt), fs = bps * d->ch;
-    if (d->fmt == 2 && d->ch == 2 && d->rate == AUD_RATE) { long r = aud_send(d->fd, in, frames * 4); return r < 0 ? r : (long) frames; }   /* already what the server wants */
-    int16_t out[AUD_CHUNK * 2 * 4]; size_t no = 0;
-    uint32_t step = (uint32_t) (((uint64_t) d->rate << 16) / AUD_RATE);       /* input frames per output frame, 16.16 (>= 5958) */
-    uint32_t acc = d->acc;
-    for (size_t i = 0; i < frames; i++) {
-        const uint8_t *p = in + i * (size_t) fs; int l = 0, r = 0;
-        for (int c = 0; c < d->ch; c++) { int v = aud_sample(d->fmt, p + c * bps); if (c == 0) l = r = v; else r = v; }
-        acc += 1u << 16;                                                       /* nearest neighbour: this frame fills every output tick it covers */
-        while (acc >= step) {
-            acc -= step;
-            if (no + 2 > sizeof out / sizeof *out) { long e = aud_send(d->fd, (const uint8_t*) out, no * 2); if (e < 0) return e; no = 0; }
-            out[no++] = (int16_t) l; out[no++] = (int16_t) r;
-        }
-    }
-    d->acc = acc;
-    if (no) { long e = aud_send(d->fd, (const uint8_t*) out, no * 2); if (e < 0) return e; }
     return (long) frames;
 }
 static long aud_write(struct aud_dev *d, const uint8_t *in, size_t n) {       /* write(2): whole frames only */
@@ -236,19 +182,40 @@ static long aud_write(struct aud_dev *d, const uint8_t *in, size_t n) {       /*
     long r = aud_frames(d, in, fr);
     return r < 0 ? r : (long) (fr * fs);
 }
+/* capture: silence, delivered at the sample rate.  Unsigned formats are silent at their midpoint */
+static void aud_silence(int fmt, uint8_t *b, size_t n) {
+    if (fmt == 1) { memset(b, 0x80, n); return; }
+    if (fmt == 4 || fmt == 5) { for (size_t i = 0; i + 1 < n; i += 2) { b[i] = fmt == 4 ? 0x00 : 0x80; b[i + 1] = fmt == 4 ? 0x80 : 0x00; } if (n & 1) b[n - 1] = 0; return; }
+    memset(b, 0, n);
+}
+static long aud_capture(struct aud_dev *d, uint8_t *out, size_t frames) {
+    if (d->st == AS_OPEN || d->st == AS_SETUP || d->st == AS_XRUN || d->st == AS_PAUSED) return -EBADFD;
+    if (d->st == AS_PREPARED) { d->st = AS_RUNNING; d->dl = 0; }               /* a read starts a capture stream */
+    long e = aud_pace(d, frames); if (e < 0) return e;
+    aud_silence(d->fmt, out, frames * (size_t) (aud_bps(d->fmt) * d->ch));
+    d->appl += frames;
+    return (long) frames;
+}
+static long aud_read(struct aud_dev *d, uint8_t *out, size_t n) {              /* read(2): whole frames only */
+    size_t fs = (size_t) (aud_bps(d->fmt) * d->ch), fr = n / fs;
+    if (d->kind != AUD_CAP) return -EINVAL;
+    long r = aud_capture(d, out, fr);
+    return r < 0 ? r : (long) (fr * fs);
+}
 
 /* ---- ioctls */
 static void aud_now(struct aud_dev *d, uint8_t *ts) { hs(HOP_clock_gettime, d->tstype == 0 ? 0 : d->tstype == 1 ? 1 : 4, (long) ts, 0, 0, 0, 0); }
-static void aud_pcminfo(uint8_t *b, int avail) {                              /* struct snd_pcm_info, 288 bytes */
+static void aud_pcminfo(uint8_t *b, int avail, int stream) {                              /* struct snd_pcm_info, 288 bytes */
     memset(b, 0, 288);
-    snprintf((char*) b + 16, 64, "Pemu PCM"); snprintf((char*) b + 80, 80, "Pemu remote audio"); snprintf((char*) b + 160, 32, "subdevice #0");
+    snprintf((char*) b + 16, 64, "Pemu PCM"); snprintf((char*) b + 80, 80, "Pemu dummy audio"); snprintf((char*) b + 160, 32, "subdevice #0");
+    *(int*) (b + 8) = stream;                                                  /* 0 playback, 1 capture */
     *(int*) (b + 204) = avail; *(int*) (b + 200) = 1;                          /* subdevices_avail, subdevices_count; device, subdevice, stream, card, classes = 0 */
 }
 static long aud_ioctl_pcm(struct aud_dev *d, uint32_t cmd, long arg) {
     int *p = (int*) arg; uint8_t *b = (uint8_t*) arg;
     switch (cmd) {
     case 0x80044100: *p = (int) AUD_PCMVER; return 0;                                     /* PVERSION */
-    case 0x81204101: aud_pcminfo(b, 0); return 0;                                         /* INFO */
+    case 0x81204101: aud_pcminfo(b, 0, d->kind == AUD_CAP); return 0;                                         /* INFO */
     case 0x40044102: case 0x40044104: return 0;                                           /* TSTAMP, USER_PVERSION */
     case 0x40044103: d->tstype = *p; return 0;                                            /* TTSTAMP */
     case 0xc2604110: return aud_refine((struct aud_hwp*) arg) ? -EINVAL : 0;              /* HW_REFINE */
@@ -258,9 +225,9 @@ static long aud_ioctl_pcm(struct aud_dev *d, uint32_t cmd, long arg) {
         if (d->st == AS_OPEN) return -EBADFD;
         d->availmin = *(uint64_t*) (b + 16); *(uint64_t*) (b + 64) = d->boundary; return 0;
     case 0x80984120: case 0xc0984124:                                                     /* STATUS, STATUS_EXT */
-        memset(b, 0, 152); *(int*) b = d->st; aud_now(d, b + 24);
+        memset(b, 0, 152); *(int*) b = d->st; aud_now(d, b + 24); *(int64_t*) (b + 56) = aud_queued(d);   /* delay */
         *(uint64_t*) (b + 40) = d->appl; *(uint64_t*) (b + 48) = d->appl; *(uint64_t*) (b + 64) = d->bs; *(uint64_t*) (b + 72) = d->bs; return 0;
-    case 0x80084121: *(int64_t*) b = 0; return 0;                                         /* DELAY: the device has taken everything */
+    case 0x80084121: *(int64_t*) b = aud_queued(d); return 0;                             /* DELAY: what is still queued */
     case 0x4122: return 0;                                                                /* HWSYNC */
     case 0xc0884123: {                                                                    /* SYNC_PTR: flags @0, status @8, control @72 */
         uint32_t fl = *(uint32_t*) b;
@@ -268,21 +235,31 @@ static long aud_ioctl_pcm(struct aud_dev *d, uint32_t cmd, long arg) {
         if (fl & 4) d->availmin = *(uint64_t*) (b + 80);
         memset(b + 8, 0, 64); *(int*) (b + 8) = d->st; *(uint64_t*) (b + 16) = d->appl; aud_now(d, b + 24);
         *(uint64_t*) (b + 72) = d->appl; *(uint64_t*) (b + 80) = d->availmin; return 0; }
-    case 0x4140: if (d->st == AS_OPEN) return -EBADFD; d->st = AS_PREPARED; d->appl = 0; d->acc = 0; return 0;   /* PREPARE */
-    case 0x4141: if (d->st == AS_OPEN) return -EBADFD; d->appl = 0; return 0;             /* RESET */
+    case 0x4140: if (d->st == AS_OPEN) return -EBADFD; d->st = AS_PREPARED; d->appl = 0; d->acc = 0; d->dl = 0; return 0;   /* PREPARE */
+    case 0x4141: if (d->st == AS_OPEN) return -EBADFD; d->appl = 0; d->dl = 0; return 0;             /* RESET */
     case 0x4142: if (d->st != AS_PREPARED) return -EBADFD; d->st = AS_RUNNING; return 0;  /* START */
-    case 0x4143: case 0x4144: if (d->st == AS_OPEN) return -EBADFD; d->st = AS_SETUP; return 0;   /* DROP, DRAIN: nothing is queued here */
+    case 0x4143: if (d->st == AS_OPEN) return -EBADFD; d->st = AS_SETUP; d->dl = 0; return 0;   /* DROP */
+    case 0x4144: {                                                                        /* DRAIN: wait for what is queued */
+        if (d->st == AS_OPEN) return -EBADFD;
+        if (d->kind == AUD_PCM && d->st == AS_RUNNING && d->dl > aud_mono()) { if (aud_nonblock(d)) return -EAGAIN; long e = aud_sleep_until(d->dl); if (e < 0) return e; }
+        d->st = AS_SETUP; d->dl = 0; return 0; }
     case 0x40044145:                                                                      /* PAUSE: the argument is the value, not a pointer */
-        if (arg) { if (d->st != AS_RUNNING) return -EBADFD; d->st = AS_PAUSED; } else { if (d->st != AS_PAUSED) return -EBADFD; d->st = AS_RUNNING; }
+        if (arg) { if (d->st != AS_RUNNING) return -EBADFD; int64_t n = aud_mono(); d->rem = d->dl > n ? d->dl - n : 0; d->st = AS_PAUSED; }
+        else { if (d->st != AS_PAUSED) return -EBADFD; d->dl = d->rem ? aud_mono() + d->rem : 0; d->st = AS_RUNNING; }
         return 0;
     case 0x40084146: case 0x40084149: return 0;                                           /* REWIND, FORWARD: moved 0 frames */
     case 0x4147: return -ENOSYS;                                                          /* RESUME */
     case 0x4148: return 0;                                                                /* XRUN */
     case 0x40044160: case 0x4161: return -EINVAL;                                         /* LINK, UNLINK */
     case 0x40184150: {                                                                    /* WRITEI_FRAMES: result @0, buf @8, frames @16 */
+        if (d->kind != AUD_PCM) return -EINVAL;
         long r = aud_frames(d, *(const uint8_t**) (b + 8), *(uint64_t*) (b + 16));
         *(int64_t*) b = r; return r < 0 ? r : 0; }
-    case 0x80184151: case 0x40184152: case 0x80184153: return -EINVAL;                    /* READI, WRITEN, READN */
+    case 0x80184151: {                                                                    /* READI_FRAMES */
+        if (d->kind != AUD_CAP) return -EINVAL;
+        long r = aud_capture(d, *(uint8_t**) (b + 8), *(uint64_t*) (b + 16));
+        *(int64_t*) b = r; return r < 0 ? r : 0; }
+    case 0x40184152: case 0x80184153: return -EINVAL;                                     /* WRITEN, READN */
     }
     return -ENOTTY;
 }
@@ -292,15 +269,16 @@ static long aud_ioctl_ctl(struct aud_dev *d, uint32_t cmd, long arg) {
     case 0x80045500: *p = (int) AUD_CTLVER; return 0;                                     /* PVERSION */
     case 0x81785501:                                                                      /* CARD_INFO: id @8, driver @24, name @40, longname @72, mixername @168 */
         memset(b, 0, 376);
-        snprintf((char*) b + 8, 16, "Pemu"); snprintf((char*) b + 24, 16, "pemu"); snprintf((char*) b + 40, 32, "Pemu remote audio");
-        snprintf((char*) b + 72, 80, "Pemu remote audio over TCP"); snprintf((char*) b + 168, 80, "Pemu");
+        snprintf((char*) b + 8, 16, "Pemu"); snprintf((char*) b + 24, 16, "pemu"); snprintf((char*) b + 40, 32, "Pemu dummy audio");
+        snprintf((char*) b + 72, 80, "Pemu dummy audio"); snprintf((char*) b + 168, 80, "Pemu");
         return 0;
     case 0x80045530: *p = (*p < 0) ? 0 : -1; return 0;                                    /* PCM_NEXT_DEVICE: just device 0 */
     case 0x80045520: case 0xc0045540: *p = -1; return 0;                                  /* HWDEP / RAWMIDI_NEXT_DEVICE: none */
     case 0xc1205531: {                                                                    /* PCM_INFO */
-        if (*(uint32_t*) b != 0 || *(uint32_t*) (b + 4) != 0 || *(int*) (b + 8) != 0) return -ENOENT;   /* device, subdevice, stream: playback of device 0 */
-        int busy = 0; for (int i = 0; i < AUD_MAXFD; i++) if (aud_t[i].fd > 0 && aud_t[i].kind == AUD_PCM) busy = 1;
-        aud_pcminfo(b, !busy); return 0; }
+        int st = *(int*) (b + 8);
+        if (*(uint32_t*) b != 0 || *(uint32_t*) (b + 4) != 0 || (st != 0 && st != 1)) return -ENOENT;   /* device, subdevice, stream: device 0, playback or capture */
+        int kind = st ? AUD_CAP : AUD_PCM, busy = 0; for (int i = 0; i < AUD_MAXFD; i++) if (aud_t[i].fd > 0 && aud_t[i].kind == kind) busy = 1;
+        aud_pcminfo(b, !busy, st); return 0; }
     case 0x40045532: return 0;                                                            /* PCM_PREFER_SUBDEVICE */
     case 0xc0045516: return 0;                                                            /* SUBSCRIBE_EVENTS */
     case 0xc0505510: *(uint32_t*) (b + 8) = 0; *(uint32_t*) (b + 12) = 0; return 0;       /* ELEM_LIST: no mixer elements */
@@ -309,8 +287,8 @@ static long aud_ioctl_ctl(struct aud_dev *d, uint32_t cmd, long arg) {
 }
 static long aud_ioctl(struct aud_dev *d, uint64_t cmd, long arg) { return d->kind == AUD_CTL ? aud_ioctl_ctl(d, (uint32_t) cmd, arg) : aud_ioctl_pcm(d, (uint32_t) cmd, arg); }
 
-/* ---- the nodes in stat / access: character devices 116:0 (controlC0) and 116:16 (pcmC0D0p) */
-static uint32_t aud_minor(int kind) { return kind == AUD_CTL ? 0 : 16; }
+/* ---- the nodes in stat / access: character devices 116:0 (controlC0), 116:16 (pcmC0D0p) and 116:24 (pcmC0D0c) */
+static uint32_t aud_minor(int kind) { return kind == AUD_CTL ? 0 : kind == AUD_PCM ? 16 : 24; }
 static void aud_stat(uint8_t *st, int kind) {                                 /* struct stat, x86_64 */
     memset(st, 0, 144);
     *(uint64_t*) (st + 8) = 100 + aud_minor(kind); *(uint64_t*) (st + 16) = 1; *(uint32_t*) (st + 24) = 020660;
@@ -329,7 +307,7 @@ static int aud_sys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a
     case 2:   if ((k = aud_path((const char*) a0))) { *res = k < 0 ? -ENOENT : aud_open(k, (long) a1); return 1; } return 0;
     case 257: if ((int) a0 == -100 && (k = aud_path((const char*) a1))) { *res = k < 0 ? -ENOENT : aud_open(k, (long) a2); return 1; } return 0;
     case 3:   if ((d = aud_find((int) a0))) d->fd = -1; return 0;               /* close: forget it, the host closes it */
-    case 0:   if (!aud_find((int) a0)) return 0; *res = -EINVAL; return 1;      /* read: playback only */
+    case 0:   if (!(d = aud_find((int) a0))) return 0; *res = aud_read(d, (uint8_t*) a1, (size_t) a2); return 1;   /* read: capture only */
     case 1:   if (!(d = aud_find((int) a0))) return 0; *res = aud_write(d, (const uint8_t*) a1, (size_t) a2); return 1;
     case 20:  { if (!(d = aud_find((int) a0))) return 0;                       /* writev */
                 const struct { const uint8_t *b; size_t l; } *v = (const void*) a1; long t = 0;

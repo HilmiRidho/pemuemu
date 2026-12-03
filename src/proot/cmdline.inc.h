@@ -43,7 +43,6 @@ static int core_opt(int argc, char **argv, int *a) {
     const char *o = argv[*a], *v = NULL; int m;
 #define VOPT(s, l, call) if ((m = opt_value(o, s, l, argc, argv, a, &v)) != 0) return m < 0 ? -1 : ((call) < 0 ? -1 : 1)
     VOPT("-r", "--rootfs", opt_root(v));
-    VOPT(NULL, "--audio", audio_opt(v) < 0 ? -1 : (audio_env(), 0));                      /* the guest's /dev/snd (ALSA) is played on IP[:PORT] (audio.inc.h); also what a re-exec'd pemu receives */
     VOPT(NULL, "--img", img_opt(v));                             /* the rootfs is the ext2 image FILE (image_rootfs.inc.h); also what a re-exec'd pemu receives */
     VOPT("-b", "--bind", opt_bind(v));
     VOPT("-w", "--cwd", (snprintf(core_wd, sizeof core_wd, "%s", v), wd_set = 1, 0));
@@ -62,6 +61,7 @@ static int core_opt(int argc, char **argv, int *a) {
     VOPT(NULL, "--log-file", log_opt(v));                        /* hidden: where the first pemu writes .pemu/pemu.log (a guest may have changed its HOME) */
     VOPT(NULL, "--fence-root", (fence_root = (pid_t) strtol(v, NULL, 10), 0));   /* hidden: the monitor pid of the first pemu; its presence means "PID fence on" (pidfence.inc.h) */
 #undef VOPT
+    if (!strcmp(o, "--audio")) { aud_on = 1; return 1; }       /* a dummy /dev/snd (audio.inc.h); also what a re-exec'd pemu receives */
     if (!strcmp(o, "--base-ids")) {                              /* hidden: the session's first fake uid,gid (before --ids) */
         unsigned x[2];
         if (*a + 1 >= argc || sscanf(argv[++*a], "%u,%u", x, x + 1) != 2) return -1;

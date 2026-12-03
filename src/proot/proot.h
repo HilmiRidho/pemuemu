@@ -77,7 +77,7 @@ static uint32_t pn_cookie(void);
 #include "seccomp.inc.h"
 #include "fake_proc.inc.h"
 #include "open.inc.h"
-#include "audio.inc.h"         /* --audio IP[:PORT]: ALSA /dev/snd (controlC0, pcmC0D0p) played on a remote sound server */
+#include "audio.inc.h"         /* --audio: dummy ALSA /dev/snd (controlC0, pcmC0D0p) */
 #include "idtab.inc.h"           /* fake ids of every session process, for SO_PEERCRED / SCM_CREDENTIALS */
 #include "socket.inc.h"
 #include "shm.inc.h"            /* a private /dev/shm and System V shared memory (shmget / shmat / shmdt / shmctl) that do not depend on the host */
