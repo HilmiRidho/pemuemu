@@ -43,6 +43,7 @@
 #define PVN_DELETE 0x00000200u
 #define PVN_DELETE_SELF 0x00000400u
 #define PVN_MOVE_SELF 0x00000800u
+#define PVN_OPEN_EXEC 0x00001000u
 #define PVN_ISDIR 0x40000000u
 #ifndef PV_NOTIFY
 #define PV_NOTIFY(mask, dir, nm, nl, ino, cookie) ((void) 0)       /* (uint32 mask, uint32 dir, const char *name, size_t namelen, uint32 ino, uint32 cookie) */

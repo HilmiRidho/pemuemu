@@ -30,7 +30,7 @@
  *     do not exist any more, and a session without an image keeps the host inotify as before;
  *   - IN_OPEN is sent when a file or directory is opened (not for O_PATH), IN_ACCESS for every read(2) / pread / readv / getdents that returns data, and
  *     IN_CLOSE_WRITE / IN_CLOSE_NOWRITE when a descriptor open for writing / not for writing is closed (not at the last close of a duplicated one);
- *     IN_OPEN_EXEC and IN_ACCESS on mmap'ed reads are not sent;  IN_MODIFY for every write(2) (the kernel merges identical events that nobody has read yet: here each is delivered);
+ *     IN_OPEN_EXEC is sent for every file execve(2) / execveat(2) opens (a #! script and its interpreter too), where the kernel sends it instead of IN_OPEN; IN_ACCESS on mmap'ed reads is not sent;  IN_MODIFY for every write(2) (the kernel merges identical events that nobody has read yet: here each is delivered);
  *   - IN_CLOSE_WRITE / IN_CLOSE_NOWRITE come from the close(2) of the descriptor, so a file that is only closed by the kernel (the process exits or execs, close_range) gets none;
  *     the shell's  `cmd > file`  closes its own descriptor before the command writes: the writes then follow a CLOSE_WRITE (IN_MODIFY is still sent for each);
  *   - IN_DELETE_SELF (and the IN_IGNORED after it) comes with the last name that goes, also while a descriptor still holds the file open (the kernel waits for the
@@ -45,9 +45,9 @@
 #define PN_MAGIC  0x31544e49u                           /* "INT1" */
 #define PN_NINST  256u
 #define PN_NWATCH 4096u
-#define PN_ALLEV  0x00000fffu                           /* IN_ACCESS .. IN_MOVE_SELF */
+#define PN_ALLEV  0x00001fffu                           /* IN_ACCESS .. IN_MOVE_SELF, IN_OPEN_EXEC */
 #define PN_CHILD  (PVN_MOVED_FROM | PVN_MOVED_TO | PVN_CREATE | PVN_DELETE)                 /* only ever about an entry of a watched directory */
-#define PN_BOTH   (PVN_ACCESS | PVN_MODIFY | PVN_ATTRIB | PVN_CLOSE_WRITE | PVN_CLOSE_NOWRITE | PVN_OPEN)   /* about the entry, or about the watched object itself */
+#define PN_BOTH   (PVN_ACCESS | PVN_MODIFY | PVN_ATTRIB | PVN_CLOSE_WRITE | PVN_CLOSE_NOWRITE | PVN_OPEN | PVN_OPEN_EXEC)   /* about the entry, or about the watched object itself */
 #define PN_SELF   (PVN_DELETE_SELF | PVN_MOVE_SELF)     /* only about the watched object */
 #define PN_ONESHOT 0x80000000u
 #define PN_MASK_ADD 0x20000000u
