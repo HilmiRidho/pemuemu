@@ -94,11 +94,13 @@ static void rel_mul(struct aud_iv *a, struct aud_iv *b, struct aud_iv *c, uint64
     iv_cut(a, cdiv((uint64_t) c->min * k, b->max), fdiv((uint64_t) c->max * k, b->min));
     iv_cut(b, cdiv((uint64_t) c->min * k, a->max), fdiv((uint64_t) c->max * k, a->min));
 }
-/* c = a * k / b */
+/* c = a * k / b.  c is a whole number of microseconds for an exact quotient, so going back from c to a and b it may be off by one either way
+ * (5461333 us at 48000 Hz is 262143.98 frames, and the kernel accepts it) */
 static void rel_div(struct aud_iv *a, uint64_t k, struct aud_iv *b, struct aud_iv *c) {
     iv_cut(c, fdiv((uint64_t) a->min * k, b->max), cdiv((uint64_t) a->max * k, b->min));
-    iv_cut(a, cdiv((uint64_t) c->min * b->min, k), (uint64_t) c->max * b->max / k);
-    if (c->max) iv_cut(b, cdiv((uint64_t) a->min * k, c->max), c->min ? fdiv((uint64_t) a->max * k, c->min) : U32MAX);
+    uint64_t cl = c->min ? (uint64_t) c->min - 1 : 0, ch = (uint64_t) c->max + 1;
+    iv_cut(a, cdiv(cl * b->min, k), ch * b->max / k);
+    iv_cut(b, cdiv((uint64_t) a->min * k, ch), cl ? fdiv((uint64_t) a->max * k, cl) : U32MAX);
 }
 static int mask_empty(const struct aud_mask *m) { for (int i = 0; i < 8; i++) if (m->bits[i]) return 0; return 1; }
 static int mask_has(const struct aud_mask *m, int b) { return (m->bits[b >> 5] >> (b & 31)) & 1; }
