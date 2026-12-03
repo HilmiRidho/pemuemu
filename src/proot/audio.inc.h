@@ -1,5 +1,7 @@
 /* src/proot/audio.inc.h - --audio IP[:PORT]: an ALSA card (/dev/snd) for the guest, played on a remote sound server. Fragment of proot.h (not self-contained). SPDX-License-Identifier: Apache-2.0 */
-/* The guest sees one playback-only card, and talks to it with the kernel's ALSA ioctls (alsa-lib, aplay, SDL, ffmpeg, ... work unchanged):
+/* pavucontrol: --audio also sets PULSE_SERVER=tcp:IP:4713 in the guest (see audio_env), so PulseAudio clients reach the server's native protocol.
+ * The card itself has no mixer elements: volume is the PulseAudio server's (pavucontrol, pactl).
+ * The guest sees one playback-only card, and talks to it with the kernel's ALSA ioctls (alsa-lib, aplay, SDL, ffmpeg, ... work unchanged):
  *     /dev/snd/controlC0   card info, PCM enumeration (no mixer elements)
  *     /dev/snd/pcmC0D0p    playback PCM: interleaved read/write access (write(2) and SNDRV_PCM_IOCTL_WRITEI_FRAMES); mmap is refused (ENODEV),
  *                          so alsa-lib falls back to SNDRV_PCM_IOCTL_SYNC_PTR
@@ -18,22 +20,32 @@
 #define AUD_CTLVER 0x00020009u                            /* SNDRV_CTL_VERSION 2.0.9 */
 enum { AUD_CTL = 1, AUD_PCM = 2 };
 enum { AS_OPEN, AS_SETUP, AS_PREPARED, AS_RUNNING, AS_XRUN, AS_DRAINING, AS_PAUSED };
-static char aud_host[64]; static unsigned aud_port = 4712; static int aud_on;
+static char aud_host[64]; static unsigned aud_port = 4712, aud_pulse = 4713; static int aud_on;   /* aud_pulse: the server's native protocol port, for PULSE_SERVER (0 = none) */
 static struct aud_dev { int fd, kind, st, fmt, ch, tstype; uint32_t rate; uint64_t ps, bs, appl, availmin, boundary; uint32_t acc; } aud_t[AUD_MAXFD];
 
-/* --audio IP[:PORT]: dotted IPv4 only (the runtime has no resolver) */
+/* --audio IP[:PORT[:PULSEPORT]]: dotted IPv4 only (the runtime has no resolver) */
 static int audio_opt(const char *v) {
-    unsigned a[4]; unsigned port = 4712; const char *s = v;
+    unsigned a[4]; unsigned port = 4712, pulse = 4713; const char *s = v;
     for (int n = 0; n < 4; n++) {
         char *e; unsigned long x = strtoul(s, &e, 10);
         if (e == s || x > 255) return -1;
         a[n] = (unsigned) x; s = e;
         if (n < 3) { if (*s != '.') return -1; s++; }
     }
-    if (*s == ':') { char *e; unsigned long p = strtoul(s + 1, &e, 10); if (e == s + 1 || *e || p < 1 || p > 65535) return -1; port = (unsigned) p; }
-    else if (*s) return -1;
-    snprintf(aud_host, sizeof aud_host, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]); aud_port = port; aud_on = 1;
+    if (*s == ':') {
+        char *e; unsigned long p = strtoul(s + 1, &e, 10); if (e == s + 1 || p < 1 || p > 65535) return -1; port = (unsigned) p; s = e;
+        if (*s == ':') { unsigned long q = strtoul(s + 1, &e, 10); if (e == s + 1 || q > 65535) return -1; pulse = (unsigned) q; s = e; }
+    }
+    if (*s) return -1;
+    snprintf(aud_host, sizeof aud_host, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]); aud_port = port; aud_pulse = pulse; aud_on = 1;
     return 0;
+}
+/* the guest's PulseAudio clients (pavucontrol, pactl, mpv, ...) talk to the same server's native protocol: PULSE_SERVER=tcp:IP:PULSEPORT.
+ * The server needs:  pactl load-module module-native-protocol-tcp port=4713 auth-ip-acl=127.0.0.1   (or the IP the guest comes from) */
+static void audio_env(void) {
+    if (!aud_on || !aud_pulse) return;
+    char b[96]; snprintf(b, sizeof b, "tcp:%s:%u", aud_host, aud_pulse);
+    setenv("PULSE_SERVER", b, 0);                          /* 0: an existing PULSE_SERVER (-e, or the one login already set) stays */
 }
 /* a guest path under /dev/snd/: AUD_CTL / AUD_PCM = a node of ours, -1 = another name there (does not exist), 0 = not ours */
 static int aud_path(const char *p) {

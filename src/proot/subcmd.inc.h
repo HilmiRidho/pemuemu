@@ -61,7 +61,8 @@ static void core_usage(FILE *f) {
           "  -i, --change-id UID[:GID]  fake this user id\n"
           "  -k, --kernel-release R     fake `uname -r`\n"
           "      --max-file-size SIZE   no file of the image may reach SIZE\n"
-          "      --audio IP[:PORT]      ALSA /dev/snd plays on a PulseAudio server\n"
+          "      --audio IP[:PORT[:PA]] ALSA /dev/snd on a PulseAudio server\n"
+          "                             PA: native port (4713), sets PULSE_SERVER\n"
           "  -l, --link2symlink         emulate hard links\n"
           "      --no-root-id           do not fake root\n"
           "      --no-default-binds     do not share /dev, /proc, /sys\n"
@@ -192,6 +193,7 @@ static int core_login(int *pargc, char ***pargv) {
             if (nx + 2 > 96) { fputs("pemu login: too many options\n", stderr); return 2; }
             if (i != i0) { xo[nx++] = argv[i0]; xo[nx++] = argv[i]; } else xo[nx++] = o;   /* "-x value" or "--name=value" */
             if (!strcmp(o, "-i") || !strncmp(o, "--change-id", 11)) { chid = 1; if (strtol(v, NULL, 10) != 0) idroot = 0; }
+            if (!strncmp(o, "--audio", 7) && audio_opt(v) < 0) return usage_error("pemu login: --audio wants IP[:PORT[:PA]], IP being a.b.c.d");
         }
         else if (!strcmp(o, "--no-root-id")) rootid = 0;
         else if (!strcmp(o, "--no-default-binds")) nodef = 1;
@@ -227,6 +229,7 @@ static int core_login(int *pargc, char ***pargv) {
     setenv("TERM", termv, 1); setenv("LANG", langv, 1); setenv("TMPDIR", "/tmp", 1);
     if (*ctv) setenv("COLORTERM", ctv, 1);
     if (*ps) setenv("PEMU_SET_ENV", ps, 1);
+    audio_env();                                          /* --audio: PULSE_SERVER for pavucontrol and the other PulseAudio clients; -e below can replace it */
     for (int k = 0; k < ne; k++) { char *v = strdup(env[k]), *eq = strchr(v, '='); if (eq) { *eq = 0; setenv(v, eq + 1, 1); } }
     /* command */
     int cc = argc - i; const char *shell = NULL;
