@@ -39,7 +39,7 @@ static long selfexe_readlink(char*buf, long sz) { long l = (long) strlen(core_ex
 
 /* ---- /proc/<pid>/maps and smaps.  The host's files describe the emulator, not the guest.  Two kinds of lines would give a program the wrong file name for its own
  * libraries (VLC derives its plugin directory from the path of libvlccore: with "/memfd:imgfs-map (deleted)" it looks in "/vlc/plugins"):
- *  - a file of the image rootfs that the guest mapped is a memfd copy (pis_snap).  The memfd is created with the guest path in its name ("imgfs-map:<path>"), so the
+ *  - a file of the image rootfs that the guest mapped is a host file of the mmap cache (pis_cached, named below) or a memfd copy (pis_snap).  The memfd is created with the guest path in its name ("imgfs-map:<path>"), so the
  *    host's line reads "/memfd:imgfs-map:<path> (deleted)" for every process, and maps_fd() turns it back into "<path>";
  *  - the program and its interpreter are read into anonymous memory by load_elf(), so their lines carry no name at all: maps_seg_note() records the file-backed
  *    pages of each PT_LOAD with the file's guest path and offset.  That is known only to the process itself, so it names its own lines but not another process's.
@@ -72,6 +72,7 @@ static void maps_memfd_name(char *out, const char *gp, long gl) {
  * "<host_tmp>/.pemu-imgfs-map/<guest path> (deleted)" (a path may be PATH_MAX long, a memfd name 249 bytes).  maps_fd() recognises the directory name wherever it
  * stands, so processes with another temp directory still read it.  The directories made on the way are removed again, which the shown name survives. */
 #define MAPN_TREE "/.pemu-imgfs-map"
+#define MAPN_MC IMG_MC "/"                                  /* the shared mmap cache: "<run dir>/.pemu-mc/<version><guest path>" (pis_cached) */
 static int maps_gp_plain(const char *gp, long gl) {         /* absolute, no newline / NUL */
     if (!gp || gl < 2 || gp[0] != '/') return 0;
     for (long i = 0; i < gl; i++) if (gp[i] == '\n' || gp[i] == 0) return 0;
@@ -197,15 +198,18 @@ static long maps_fd(const char *p, long hostflags, int code) {
             const char *ino_end = q, *ps = q; while (ps < end && *ps == ' ') ps++;
             size_t pl = (size_t) (end - ps); if (pl && ps[pl - 1] == '\n') pl--;
             const char *gs = NULL;                                                         /* the guest path inside the name, up to the kernel's " (deleted)" */
-            if (pl > sl0 && !memcmp(ps + pl - sl0, MAPN_SFX, sl0)) {
+            const size_t ml = sizeof MAPN_MC - 1; size_t gend = pl;                         /* gend: where the guest path stops */
+            if (pl > sl0 && !memcmp(ps + pl - sl0, MAPN_SFX, sl0)) gend = pl - sl0;
+            for (const char *c = ps; c + ml < ps + gend; c++) if (!memcmp(c, MAPN_MC, ml)) { gs = memchr(c + ml, '/', (size_t) (ps + gend - (c + ml))); break; }
+            if (!gs && gend != pl) {
                 if (pl > pl0 + sl0 && !memcmp(ps, MAPN_PFX, pl0)) gs = ps + pl0;         /* a memfd made by maps_file_create: "/memfd:imgfs-map:<path>" */
                 else { const char *tm = NULL;                                              /* a file of its tree: "<temp dir>/.pemu-imgfs-map/<path>" */
                        for (const char *c = ps; c + sizeof MAPN_TREE <= ps + pl - sl0; c++) if (!memcmp(c, MAPN_TREE "/", sizeof MAPN_TREE)) { tm = c; break; }
                        if (tm) gs = tm + sizeof MAPN_TREE - 1; }
             }
-            if (gs && ps + pl - sl0 > gs + 1) {                                            /* an image file mapped by pis_snap / load_elf: the name is its guest path */
+            if (gs && ps + gend > gs + 1) {                                            /* an image file mapped by pis_snap / load_elf: the name is its guest path */
                 if (mapo_put(&out, &olen, &ocap, ln, (size_t) (ino_end - ln)) || mapo_put(&out, &olen, &ocap, " ", 1) ||
-                    mapo_put(&out, &olen, &ocap, gs, (size_t) (ps + pl - sl0 - gs)) || mapo_put(&out, &olen, &ocap, "\n", 1)) bad = 1;      /* the path alone, without the kernel's " (deleted)" */
+                    mapo_put(&out, &olen, &ocap, gs, (size_t) (ps + gend - gs)) || mapo_put(&out, &olen, &ocap, "\n", 1)) bad = 1;      /* the path alone, without the kernel's " (deleted)" */
                 pos += ll; continue;
             } else if (!other && pl == 0 && ino == 0 && hi > lo) {                         /* anonymous: perhaps pages of the program / its interpreter */
                 int first = segn_at(lo);
