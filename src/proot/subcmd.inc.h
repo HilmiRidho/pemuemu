@@ -128,20 +128,32 @@ static long img_text(const char *path, char *b, size_t sz) {            /* conte
     long n = img_read(ino, 0, b, sz - 1); if (n < 0) return n;
     b[n] = 0; return n;
 }
+/* vfs_mkdir / vfs_open take away the bits of the umask of the HOST process (a guest's own umask() reaches the host the same way).  With a umask of 077
+ * (the default of Termux and of some shells) the files below came out 0600 and the directories 0700, root's, and a fake non-root guest user (pemu login
+ * -i UID, apt's sandbox user) got "Permission denied" on /etc/resolv.conf, /etc/hosts and /etc/apt/apt.conf.d/99pemu-nosandbox; even with 022 /tmp was 1755,
+ * so nobody but root could write there.  So the launcher sets the mode of what it makes itself, with a chmod (which no umask touches), and it also repairs
+ * what an earlier run of an older pemu left behind: a root-owned file or directory that lacks a bit in `need` gets `want`.  Nothing else is touched. */
+static void img_fixmode(const char *path, uint32_t want, uint32_t need) {
+    uint32_t ino; struct img_st st;
+    if (vfs_lookup(IMG_ROOT, path, 0, &ino) < 0 || img_stat(ino, &st) < 0) return;
+    if (S_ISLNK(st.mode) || st.uid != 0 || (st.mode & need) == need) return;
+    (void) vfs_chmod_ino(ino, want);
+}
 static void img_dir(const char *path, uint32_t mode) {
     uint32_t ino; if (vfs_lookup(IMG_ROOT, path, 1, &ino) == 0) return;       /* exists (or is a symlink to something that does) */
-    (void) vfs_mkdir(IMG_ROOT, path, mode, 0, 0);
+    if (vfs_mkdir(IMG_ROOT, path, mode, 0, 0) == 0) (void) vfs_chmod(IMG_ROOT, path, 0, mode);
 }
 static void img_write_if_missing(const char *path, const char *text, int replace_empty) {
     uint32_t ino; struct img_st st;
     if (vfs_lookup(IMG_ROOT, path, 0, &ino) == 0 && img_stat(ino, &st) == 0) {
         if (S_ISLNK(st.mode)) (void) vfs_unlink(IMG_ROOT, path, 0);
-        else if (!(replace_empty && S_ISREG(st.mode) && st.size == 0)) return;
+        else if (!(replace_empty && S_ISREG(st.mode) && st.size == 0)) { img_fixmode(path, 0644, 0444); return; }   /* ours from an earlier run: readable by everybody */
     }
     long fd = vfs_open(IMG_ROOT, path, O_WRONLY | O_CREAT | O_TRUNC, 0644, 0, 0);
     if (fd < 0) return;
     (void) vfs_write(fd, text, strlen(text), 0);
     hs(HOP_close, fd, 0, 0, 0, 0, 0);
+    (void) vfs_chmod(IMG_ROOT, path, 0, 0644);
 }
 static int img_isdir(const char *path) { uint32_t ino; struct img_st st; return vfs_lookup(IMG_ROOT, path, 1, &ino) == 0 && img_stat(ino, &st) == 0 && S_ISDIR(st.mode); }
 static int img_exists(const char *path) { uint32_t ino; return vfs_lookup(IMG_ROOT, path, 1, &ino) == 0; }
@@ -154,6 +166,7 @@ static int login_img_prep(const char *img, const char **shell, int *has_root) {
     }
     static const char *sh[] = { "/bin/bash", "/usr/bin/bash", "/bin/sh" };
     img_dir("/etc", 0755); img_dir("/tmp", 01777); img_dir("/root", 0700);
+    img_fixmode("/etc", 0755, 0555); img_fixmode("/tmp", 01777, 01777);          /* made by an earlier run under a strict umask */
     { char t[4096]; long n = img_text("/etc/resolv.conf", t, sizeof t);
       if (n >= 0 && !resolv_usable_buf(t)) (void) vfs_unlink(IMG_ROOT, "/etc/resolv.conf", 0); }   /* comments only / loopback only: replace below */
     img_write_if_missing("/etc/resolv.conf", "nameserver 8.8.8.8\nnameserver 8.8.4.4\n", 1);
