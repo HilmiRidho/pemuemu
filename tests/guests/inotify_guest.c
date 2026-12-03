@@ -19,6 +19,10 @@
 #include <sys/epoll.h>
 #include <sys/syscall.h>
 
+#ifndef IN_OPEN_EXEC
+#define IN_OPEN_EXEC 0x00001000        /* older glibc headers lack it */
+#endif
+
 static int bad;
 #define CHECK(c) do { if (c) printf("ok   %s\n", #c); else { bad++; printf("FAIL %s (errno %d: %s)\n", #c, errno, strerror(errno)); } } while (0)
 
@@ -130,6 +134,14 @@ static void do_local(void) {
       int df = open("/acc", O_RDONLY | O_DIRECTORY); char db[1024]; CHECK(df >= 0 && syscall(SYS_getdents64, df, db, sizeof db) > 0); close(df);
       EXPECT(a, IN_OPEN | IN_ISDIR, "", aw); EXPECT(a, IN_ACCESS | IN_ISDIR, "", aw); EXPECT(a, IN_CLOSE_NOWRITE | IN_ISDIR, "", aw);
       close(a); }
+    /* IN_OPEN_EXEC: execve of a file of the image (the kernel sends it instead of IN_OPEN) */
+    { int x = inotify_init1(IN_NONBLOCK | IN_CLOEXEC); CHECK(x >= 0);
+      int xw = inotify_add_watch(x, "/bin", IN_OPEN_EXEC); CHECK(xw > 0);
+      pid_t c = fork();
+      if (c == 0) { char *av[] = { "inotify_guest", "noop", NULL }; execv("/bin/inotify_guest", av); _exit(127); }
+      int st = 0; CHECK(c > 0 && waitpid(c, &st, 0) == c && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+      EXPECT(x, IN_OPEN_EXEC, "inotify_guest", xw);
+      close(x); }
 }
 
 static void do_fork(void) {
@@ -210,6 +222,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "watch") && argc >= 4) { do_watch(argv[2], atoi(argv[3])); return 0; }
     else if (!strcmp(argv[1], "change") && argc >= 3) { do_change(argv[2]); return 0; }
     else if (!strcmp(argv[1], "burst")) do_burst();
+    else if (!strcmp(argv[1], "noop")) return 0;                                  /* what the IN_OPEN_EXEC check runs */
     else return 2;
     printf(bad ? "inotify_guest: %d FAILED\n" : "inotify_guest: all ok\n", bad);
     return bad ? 1 : 0;
