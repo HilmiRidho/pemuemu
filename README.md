@@ -107,6 +107,7 @@ Each rootfs is one sparse ext2 file `NAME.img`, read and written by pemu itself:
 - **Resize:** `pemu resize NAME 16G | +4G | -500M`, in place, stays sparse, refused while a session runs. Growth is limited to 2 TiB. Shrinking moves data into free space; if it does not fit, nothing changes and the needed size is reported. The result may be slightly larger than requested.
 - **Journal:** a resize writes an undo log to `NAME.img.journal`; after a crash the next `login` or `resize` rolls back or completes it. Guest writes are **not** journaled and nothing protects against disk failure: keep backups.
 - **Run folder:** hidden `.NAME.run` next to the image; if unwritable, `~/.pemu/tmp/.pemu-UID-NAME.run`. Several sessions may share an image.
+- **mmap:** a mapped image file is copied once to `.pemu-mc` in the run folder and shared by all processes. It needs free host space (at most the size of the mapped files, per version) and is emptied when the last session ends, or at the next start after a kill. A file changed less than 2 seconds ago gets a private copy in memory instead.
 - **Binds:** `/dev`, `/proc`, `/sys` and `-b` paths come from the host.
 - **Supported:** extended attributes (`user.`, `trusted.`, `security.`; `system.*` and POSIX ACLs are not kept), `O_TMPFILE`, `fallocate` `PUNCH_HOLE`/`ZERO_RANGE`, `SEEK_DATA`/`SEEK_HOLE`, `chattr`/`lsattr` (immutable and append-only are enforced; changing them needs fake root).
 - **File size limits:** `RLIMIT_FSIZE` (`ulimit -f`, `setrlimit`, `prlimit`) is enforced by pemu for image files, as the kernel does (`SIGXFSZ` and `EFBIG`). It follows `fork` and `execve`; only a root guest can raise its hard limit. Host-bind files are not limited.
@@ -137,6 +138,7 @@ The log is always on, rotates at 8 MiB (`pemu.log.1`) and records requests pemu 
 | `PEMU_SECURE_OPEN=0\|1` | race-free opens via `openat2` (default on, except Android) |
 | `PEMU_FAKE_PROC=1` | always serve fake `/proc` files (default: only if the real one cannot be opened) |
 | `PEMU_FAKE_OWNER=0` | disable fake owners |
+| `PEMU_MMAP_CACHE=0` | do not share mapped image files between processes (each `mmap` gets a private copy in memory) |
 | `PEMU_PID_FENCE=0` | disable the PID fence |
 | `PEMU_FUSE_CACHE_MAX=N` | FUSE cache limit per mount (MiB, or a number with `k`/`m`/`g`; default 1024; `0` = unlimited) |
 | `PEMU_FUSE_TIMEOUT=S` | seconds one FUSE request may take (default 60) |
