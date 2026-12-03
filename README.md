@@ -97,8 +97,8 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 `pemu install` lists <https://images.linuxcontainers.org>; `pemu install NAME` downloads that distribution's `rootfs.tar.xz` into `~/.pemu/rootfs/NAME.img`, after checking its SHA-256 against the `SHA256SUMS` of that build (a mismatch installs nothing; a missing list only prints a warning).
 Images are for the supported guest architecture, whatever your CPU is. Cloud/desktop variants and BSDs are not listed. With several releases a terminal asks; in scripts use `--release`.
 
-Unpacking needs no external tool: pemu reads .tar, .gz, .xz, .bz2 and .zst itself and verifies CRC/SHA-256/XXH64.
-Unsupported: zstd dictionaries, the xz RISC-V filter, `.lzma`.
+Unpacking needs no external tool: pemu reads .tar, .gz, .xz, .lzma, .bz2 and .zst itself and verifies CRC/SHA-256/XXH64 (`.lzma` carries no checksum).
+Unsupported: zstd dictionaries.
 
 Each rootfs is one sparse ext2 file `NAME.img`, read and written by pemu itself: nothing is mounted and no root is needed.
 `login NAME`, `login NAME.img` and `login /path/NAME.img` are equivalent. Directory rootfs of older versions are not found.
@@ -163,7 +163,7 @@ Limits:
 - read-only snapshot: nothing is written back to the server; writes into the mount stay in the cache;
 - a big file costs its full size on first open;
 - FIFOs, sockets and devices of the served tree are left out;
-- the server must use `read`/`readv` and `write`/`writev` on the fd (libfuse does); `fcntl(F_DUPFD)` of the fd is not followed;
+- the server must use `read`/`readv` and `write`/`writev` on the fd (libfuse does);
 - a request not answered within the timeout fails with `ETIMEDOUT`;
 - no `BATCH_FORGET`, `ACCESS`, `FLUSH`, `LSEEK`; at most 16 mounts per session;
 - not yet tested with a real AppImage runtime.
