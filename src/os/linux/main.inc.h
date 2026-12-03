@@ -46,11 +46,13 @@ int main(int argc, char**argv) {
     log_set_prog(prog);                                 /* .pemu/pemu.log: lines carry the guest program name */
     char*sete = getenv("PEMU_SET_ENV"); if (sete) { sete = strdup(sete); char*sp1; for (char*t = strtok_r(sete, ",", &sp1); t; t = strtok_r(NULL, ",", &sp1)) { char*eq = strchr(t, '='); if (eq) { *eq = 0; setenv(t, eq + 1, 1); } } }
     ElfInfo prg = {0}, itp = {0};
+    g_load_name = core_exe[0] ? core_exe : prog;
     { int lr = load_elf(loadp, &prg); if (execfd >= 0) { host_close(execfd); execfd = -1; } if (lr < 0) return 127; }
     u64 entry = prg.entry;
     if (prg.has_interp) {
         const char*ip = prg.interp; char ih[PEMU_HP];
         if (core_on) { long e = core_path(AT_FDCWD, ip, 1, ih, sizeof ih, NULL); if (e < 0) { core_err("pemu: %s: %s\n", ip, strerror((int) -e)); return 127; } if (e == 0) ip = ih; }
+        g_load_name = prg.interp;
         if (load_elf(ip, &itp) < 0) return 127;
     }
     if (prg.has_interp) entry = itp.entry;

@@ -50,6 +50,7 @@ static int load_elf(const char*path, ElfInfo*ei) {
         int prot = ((p->p_flags & PF_R) ? PROT_READ : 0) | ((p->p_flags & PF_W) ? PROT_WRITE : 0) | ((p->p_flags & PF_X) ? PROT_EXEC : 0);
         if ((prot & PROT_WRITE) && (prot & PROT_EXEC)) PEMU_ELF_NOTE_RWX(s, e - s);
         host_mprotect((void*) s, e - s, prot | PROT_READ);
+        { u64 fe = (base + p->p_vaddr + p->p_filesz + 4095) & ~4095ULL; if (p->p_filesz && fe > s) maps_seg_note(s, fe, p->p_offset & ~4095ULL, g_load_name); }   /* /proc/self/maps names these pages by the file */
         if (!shared || e > prev_e) prev_e = e;
         prev_s = s; have_prev = 1;
         if (!phdr_addr && p->p_offset <= eh.e_phoff && eh.e_phoff < p->p_offset + p->p_filesz) phdr_addr = base + p->p_vaddr + (eh.e_phoff - p->p_offset);

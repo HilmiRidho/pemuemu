@@ -31,8 +31,10 @@ static long cpuinfo_fd(long hostflags) {
     return fd >= 0 ? fd : -EACCES;
 }
 /* files the emulator serves itself: /proc/cpuinfo and the guest's own /proc/self/cmdline and /proc/self/auxv */
-static int is_cpuinfo(const char*p, long hostflags) { return p && (hostflags & O_ACCMODE) == O_RDONLY && (!strcmp(p, "/proc/cpuinfo") || is_cmdline(p) || is_auxv(p)); }
-static long fake_proc_fd(const char*p, long hostflags) { return is_cmdline(p) ? cmdline_fd(hostflags) : is_auxv(p) ? auxv_fd(hostflags) : cpuinfo_fd(hostflags); }
+static int is_cpuinfo(const char*p, long hostflags) { return p && (hostflags & O_ACCMODE) == O_RDONLY && (!strcmp(p, "/proc/cpuinfo") || is_cmdline(p) || is_auxv(p) || is_maps(p)); }
+static long fake_proc_fd(const char*p, long hostflags) {
+    if (is_maps(p)) { long m = maps_fd(p, hostflags, is_maps(p)); if (m >= 0) return m; return hs(HOP_openat, AT_FDCWD, (long) p, hostflags, 0, 0, 0); }   /* no memfd: the host's own file, unchanged */
+    return is_cmdline(p) ? cmdline_fd(hostflags) : is_auxv(p) ? auxv_fd(hostflags) : cpuinfo_fd(hostflags); }
 /* syscalls whose path argument may name /proc/self/exe: the path is swapped for the program's own, so exec, open and stat see the guest file */
 static __thread char g_sxbuf[PATH_MAX];
 static int selfexe_patch(u64 n, u64*a0, u64*a1) {
