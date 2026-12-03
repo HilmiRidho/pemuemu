@@ -320,9 +320,9 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
         int fol = n == 265 && (a4 & 0x400);
         r = pis_res2(d1, o, fol, gc, d2, nw, 0, g2); if (r < 0) RET(r); if (r == 0) return 0;
         RET(vfs_link(IMG_ROOT, gc, 0, IMG_ROOT, g2)); }
-    case 90:  PATH(AT_FDCWD, a0, 1, 0); RET(vfs_chmod(IMG_ROOT, gc, 0, (uint32_t) a1 & 07777));
-    case 268: PATH(a0, a1, 1, 0);       RET(vfs_chmod(IMG_ROOT, gc, 0, (uint32_t) a2 & 07777));
-    case 452: PATH(a0, a1, !(a3 & 0x100), 0); RET(vfs_chmod(IMG_ROOT, gc, 0, (uint32_t) a2 & 07777));
+    case 90:  PATH(AT_FDCWD, a0, 1, 0); r = vfs_chmod(IMG_ROOT, gc, 0, (uint32_t) a1 & 07777); if (r == -ENOENT && sock_mirror_chmod(gc, (uint32_t) a1) == 0) r = 0; RET(r);
+    case 268: PATH(a0, a1, 1, 0);       r = vfs_chmod(IMG_ROOT, gc, 0, (uint32_t) a2 & 07777); if (r == -ENOENT && sock_mirror_chmod(gc, (uint32_t) a2) == 0) r = 0; RET(r);
+    case 452: PATH(a0, a1, !(a3 & 0x100), 0); r = vfs_chmod(IMG_ROOT, gc, 0, (uint32_t) a2 & 07777); if (r == -ENOENT && sock_mirror_chmod(gc, (uint32_t) a2) == 0) r = 0; RET(r);
     case 92: case 94: { PATH(AT_FDCWD, a0, n == 92, 0); RET(vfs_chown(IMG_ROOT, gc, 0, (uint32_t) a1, (uint32_t) a2)); }
     case 260: PATH(a0, a1, !(a4 & 0x100), 0); RET(vfs_chown(IMG_ROOT, gc, 0, (uint32_t) a2, (uint32_t) a3));
     case 133: case 259: {
