@@ -372,9 +372,12 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
                 if ((r = vfs_perm(ino, 4)) < 0) RET(r);                                             /* a watch needs read permission, as in the kernel */
                 RET(pn_add((long) (int) a0, ino, mk)); }
     case 255: { uint32_t ip, is; if (!pn_fd_inst((long) (int) a0, &ip, &is)) return 0; RET(pn_rm((long) (int) a0, (int32_t) a1)); }
-    /* close: the file of a descriptor that was open for writing is complete (IN_CLOSE_WRITE).  The kernel closes it afterwards (return 0); only asked when somebody watches */
+    /* close: the file of a descriptor that was open for writing is complete (IN_CLOSE_WRITE), any other one is IN_CLOSE_NOWRITE (O_PATH: none).
+     * The kernel closes it afterwards (return 0); only asked when somebody watches */
     case 3:   if (!pn_on()) return 0;
-              FD(a0); if ((rc.flags & PV_OACC) != O_RDONLY && !(rc.flags & PV_OPATH)) PV_NOTIFY_FD(PVN_CLOSE_WRITE, (int) a0, rc.ino);
+              FD(a0); if (rc.flags & PV_OPATH) return 0;
+              if ((rc.flags & PV_OACC) != O_RDONLY) PV_NOTIFY_FD(PVN_CLOSE_WRITE, (int) a0, rc.ino);
+              else { struct img_st cst; PV_NOTIFY_FD(PVN_CLOSE_NOWRITE | (img_stat(rc.ino, &cst) == 0 && S_ISDIR(cst.mode) ? PVN_ISDIR : 0), (int) a0, rc.ino); }
               return 0;
     }
     return 0;
