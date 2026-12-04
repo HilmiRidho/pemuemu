@@ -73,6 +73,8 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 | `--audio` | a dummy ALSA card `/dev/snd/*` for the guest (`controlC0`, `pcmC0D0p` playback, `pcmC0D0c` capture), like `snd-dummy`: `aplay`, `arecord`, SDL, ffmpeg and other ALSA clients open it without error; playback is discarded and capture is silence, both at the real-time pace of the sample rate |
 | `--host-shm` | use the host's `/dev/shm` (default: a per-session directory) |
 | `--host-ipc` | send System V IPC to the host kernel (default: handled by pemu, one key space per session) |
+| `--no-uring` | `io_uring` answers `ENOSYS`, so programs fall back to plain system calls |
+| `--host-uring` | pass `io_uring` to the host kernel when there is no rootfs (the old behaviour; inside a rootfs it still answers `ENOSYS`) |
 | `--kill-on-exit` | kill leftover processes when the main one exits |
 | `-k, --kernel-release R` | fake `uname -r` |
 | `--max-file-size SIZE` | no file of the image rootfs may reach SIZE (`20M`, `1G`, bytes; fails with `EFBIG`) |
@@ -91,6 +93,7 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 - System V IPC and POSIX shared memory without host support: `/dev/shm` is a per-session directory, and `shm*`, `sem*`, `msg*` have their own key space per session. This works on hosts that block SysV IPC (Android), with or without a rootfs.
   Temporary files go to `$PEMU_TMPDIR`, else `~/.pemu/tmp`; on flash storage prefer a tmpfs.
 - FUSE servers inside the guest, including AppImage (see *FUSE and AppImage*).
+- `io_uring`, emulated by pemu (`src/guest/x86_64/linux/uring.inc.h`): the host kernel is never asked for a ring, so it works inside a rootfs (an `OPENAT`, `STATX`, `UNLINKAT` ... of the ring resolves its paths through the rootfs like the plain system call, bind mounts and fake root included) and on hosts that block it (Android). Implemented: files, sockets and path operations, `poll`, timeouts and link timeouts, links / `IO_DRAIN` / `CQE_SKIP_SUCCESS`, multishot accept / recv / read / poll / timeout, cancel, provided buffers, registered files and buffers, direct descriptors, eventfd, personalities, restrictions, probe, `EXT_ARG` waits, `SQE128` / `CQE32`, `NO_MMAP`, the CQ overflow list. Not implemented (reported like a kernel without the feature, absent from the probe): `SQPOLL`, `URING_CMD`, zero-copy receive, `WAITID`, futex operations, BPF filters, ring resizing. There is no worker thread: an operation that cannot be tested for readiness and may block (opening a FIFO, a `connect` to a silent host) blocks `io_uring_enter`, and waiting requests complete when the program enters the ring, not while it only spins on the CQ ring in memory.
 
 ## Root filesystem images
 
