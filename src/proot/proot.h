@@ -66,9 +66,11 @@ static uint32_t pn_cookie(void);
 static long wm_read(uint32_t ino, uint64_t off, void *buf, size_t n);
 static void wm_wrote(uint32_t ino, uint64_t off, const void *buf, size_t n);
 static void wm_resize(uint32_t ino, uint64_t size);
+static void wm_stat(uint32_t ino);
 #define PV_WM_READ(ino, off, buf, n) wm_read(ino, off, buf, n)
 #define PV_WM_WROTE(ino, off, buf, n) wm_wrote(ino, off, buf, n)
 #define PV_WM_RESIZE(ino, size) wm_resize(ino, size)
+#define PV_WM_STAT(ino) wm_stat(ino)
 #include "image_vfs.inc.h"
 #include "log.inc.h"
 #include "fake_owner.inc.h"

@@ -18,20 +18,31 @@
  *              loses what a later store put there.
  *   unlinked   a file without a name (Wine's shared memory is created and unlinked at once) is not written back: nobody can see its content in the image.
  *
- * Known limits:
- *   - at most WM_NSLOT inodes at a time, each version of an inode that was mapped stays in the table until the session ends (more: ENODEV, as before);
- *   - the stores of a map are not in the image (and its mtime does not move) before one of the write back events above;
- *   - /proc/<pid>/maps shows the host path of the map file for such a map;
- *   - a write(2) that lands while the map file of its inode is being filled (the very first map) can be missing from the map file. */
+ * Limits:
+ *   - at most WM_NSLOT inodes at a time (more: ENODEV, as before).  The slot of a file version that cannot be reached any more (the inode number was reused) is
+ *     taken again when the table is full; a file that was only unlinked keeps its slot (a process may still map it) until the session ends;
+ *   - the stores of a map reach the image at the write back events above, and also when the guest asks for the attributes of the file (stat / fstat / statx):
+ *     at most once a second per file, so size and mtime follow the stores the way a program that polls them expects.  Without such a call the mtime does
+ *     not move before a write back event;
+ *   - /proc/<pid>/maps names the file by its guest path (a side file "<ino>-<gen>.n" of the map file keeps it; a rename of the file is seen at its next mmap);
+ *   - a write(2) / ftruncate / fallocate that lands while the map file of its inode is being filled (the very first map) is kept in a short log and replayed
+ *     before the map file is used; two overlapping writes that race at that very moment can still end in either order. */
 #ifndef IMG_WMAP_H
 #define IMG_WMAP_H
 #define IMG_MW "/.pemu-mw"
-#define WM_NSLOT 128
-#define WM_NLOC 64
-#define WM_MAGIC 0x574d4150u
+#define WM_NSLOT 4096
+#define WM_NLOC 256
+#define WM_NFILL 16
+#define WM_MAGIC 0x574d4152u
 
-struct wm_slot { uint32_t ino, gen; };                                   /* ino 0: free */
-struct wm_tab  { uint32_t magic, n; struct wm_slot s[WM_NSLOT]; };       /* n: 1 + the highest slot ever used */
+struct wm_slot { uint32_t ino, gen, last; };                             /* ino 0: free; last: the time (s) of its last write back by stat */
+struct wm_fent { uint64_t off, len; uint32_t ok, pad; };                 /* a change made while the map file is filled; len UINT64_MAX: the size or the whole content changed */
+struct wm_tab  {
+    uint32_t magic, n;                                                   /* n: 1 + the highest slot ever used */
+    uint32_t fill_ino, fill_n, fill_all, pad;                            /* the map file being filled (one at a time, under the lock): changes made to its inode meanwhile */
+    struct wm_fent fill[WM_NFILL];
+    struct wm_slot s[WM_NSLOT];
+};
 struct wm_loc  { uint64_t a, l; uint32_t ino, gen; };                    /* a range of this process that maps a map file (l 0: free) */
 
 static struct wm_tab *wm_tab;                           /* this process's mapping of <run dir>/.pemu-mw/tab (inherited by a fork child) */
@@ -77,17 +88,18 @@ static int wm_lock(void) {
 }
 static void wm_unlock(int fd) { hs(HOP_flock, fd, 8 /* LOCK_UN */, 0, 0, 0, 0); host_close(fd); }
 
-/* does the inode have a map file of its present version?  *gen: that version */
-static int wm_find(uint32_t ino, uint32_t *gen) {
-    struct wm_tab *t = wm_map(); if (!t) return 0;
-    uint32_t hi = WM_LD(t->n); if (!hi) return 0; if (hi > WM_NSLOT) hi = WM_NSLOT;
+/* does the inode have a map file of its present version?  Its slot, or -1.  *gen: that version */
+static int wm_slot(uint32_t ino, uint32_t *gen) {
+    struct wm_tab *t = wm_map(); if (!t) return -1;
+    uint32_t hi = WM_LD(t->n); if (!hi) return -1; if (hi > WM_NSLOT) hi = WM_NSLOT;
     int cand = 0;
     for (uint32_t i = 0; i < hi; i++) if (WM_LD(t->s[i].ino) == ino) { cand = 1; break; }
-    if (!cand) return 0;
-    uint32_t cg; if (img_getgen(ino, &cg) < 0) return 0;                  /* a slot of an earlier file that had this inode number never matches */
-    for (uint32_t i = 0; i < hi; i++) if (WM_LD(t->s[i].ino) == ino && WM_LD(t->s[i].gen) == cg) { *gen = cg; return 1; }
-    return 0;
+    if (!cand) return -1;
+    uint32_t cg; if (img_getgen(ino, &cg) < 0) return -1;                 /* a slot of an earlier file that had this inode number never matches */
+    for (uint32_t i = 0; i < hi; i++) if (WM_LD(t->s[i].ino) == ino && WM_LD(t->s[i].gen) == cg) { *gen = cg; return (int) i; }
+    return -1;
 }
+static int wm_find(uint32_t ino, uint32_t *gen) { return wm_slot(ino, gen) >= 0; }
 
 /* the bytes [0, size) of the file into the map file, a page of zeros stays a hole.  0 or -errno */
 static long wm_fill(uint32_t ino, long fd, uint64_t size) {
@@ -105,6 +117,81 @@ static long wm_fill(uint32_t ino, long fd, uint64_t size) {
         o += (uint64_t) n;
     }
     return 0;
+}
+
+/* ---- changes made to the file while its map file is being filled.  The fill reads the image, so a write(2) / ftruncate / fallocate that lands meanwhile
+ * (the image already has it, the hook comes after) may be missed by the copy.  Such a change is logged in the table (fill_ino names the inode being filled),
+ * and wm_replay() copies the logged ranges from the image again: once before the slot is published and once after it, so a change whose log entry came in
+ * after the first pass finds a published slot and writes the map file itself. */
+static void wm_fill_log(struct wm_tab *t, uint32_t ino, uint64_t off, uint64_t len) {
+    if (WM_LD(t->fill_ino) != ino) return;
+    uint32_t i = __atomic_fetch_add(&t->fill_n, 1, __ATOMIC_ACQ_REL);
+    if (i >= WM_NFILL || len == UINT64_MAX) { __atomic_fetch_add(&t->fill_all, 1, __ATOMIC_ACQ_REL); if (i >= WM_NFILL) return; }
+    t->fill[i].off = off; t->fill[i].len = len;
+    __atomic_store_n(&t->fill[i].ok, 1, __ATOMIC_RELEASE);
+}
+/* the logged changes from entry *from on (and a whole refill when *allseen is behind): image -> map file.  The size of the map file follows the file's. */
+static long wm_replay(uint32_t ino, long fd, struct wm_tab *t, uint32_t *from, uint32_t *allseen) {
+    static __thread unsigned char buf[65536];
+    uint32_t n = WM_LD(t->fill_n); if (n > WM_NFILL) n = WM_NFILL;
+    uint32_t all = WM_LD(t->fill_all); struct img_st st; long r = 0;
+    if (img_stat(ino, &st) < 0) return -EIO;
+    int whole = all != *allseen;
+    for (uint32_t i = *from; i < n && !whole; i++) {                      /* an entry whose writer is between the counter and the store: a moment */
+        int spin = 0; while (!WM_LD(t->fill[i].ok) && spin < 2000000) spin++;
+        if (!WM_LD(t->fill[i].ok)) whole = 1;
+    }
+    if (whole) {
+        if ((r = hs(HOP_ftruncate, fd, 0, 0, 0, 0, 0)) < 0) return r;
+        if ((r = hs(HOP_ftruncate, fd, (long) st.size, 0, 0, 0, 0)) < 0) return r;
+        r = wm_fill(ino, fd, st.size);
+    } else {
+        if ((r = hs(HOP_ftruncate, fd, (long) st.size, 0, 0, 0, 0)) < 0) return r;
+        for (uint32_t i = *from; i < n && r == 0; i++) {
+            uint64_t o = t->fill[i].off, e = o + t->fill[i].len;
+            if (e < o || e > st.size) e = st.size;
+            while (o < e && r == 0) {
+                size_t want = e - o < sizeof buf ? (size_t) (e - o) : sizeof buf;
+                long k = img_read(ino, o, buf, want); if (k <= 0) { if (k < 0) r = k; break; }
+                long w = hs(HOP_pwrite64, fd, (long) buf, k, (long) o, 0, 0);
+                if (w != k) r = w < 0 ? w : -EIO;
+                o += (uint64_t) k;
+            }
+        }
+    }
+    *from = n; *allseen = all;
+    return r;
+}
+
+/* ---- the guest path of a map file, for /proc/<pid>/maps: the side file "<ino>-<gen>.n" holds it (maps_mw_name, procself.inc.h, reads it).  Written
+ * whole and renamed into place, only when it differs. */
+static void wm_name(uint32_t ino, uint32_t gen, const char *gp, long gl) {
+    char p[PATH_MAX], t[PATH_MAX + 16], cur[IMG_PATHMAX + 16];
+    if (!gp || gl <= 0 || gl > IMG_PATHMAX || gp[0] != '/' || !wm_path(p, sizeof p - 4, ino, gen)) return;
+    for (long i = 0; i < gl; i++) if (gp[i] == '\n' || gp[i] == 0) return;
+    size_t pl = strlen(p); memcpy(p + pl, ".n", 3);
+    int fd = host_open(p, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) { long k = hs(HOP_pread64, fd, (long) cur, (long) sizeof cur, 0, 0, 0); host_close(fd); if (k == gl && !memcmp(cur, gp, (size_t) gl)) return; }
+    int n = snprintf(t, sizeof t, "%s.%u", p, (unsigned) host_getpid()); if (n <= 0 || (size_t) n >= sizeof t) return;
+    fd = host_open(t, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600); if (fd < 0) return;
+    long w = hs(HOP_pwrite64, fd, (long) gp, gl, 0, 0, 0);
+    host_close(fd);
+    if (w != gl || host_rename(t, p) != 0) host_unlink(t);
+}
+
+/* A slot that nothing can reach any more: the inode number was given to another file (the version of the slot is gone).  Its map file is removed.
+ * Returns a free slot, or -1.  Called under the lock when the table is full. */
+static int wm_reap(struct wm_tab *t, uint32_t hi) {
+    int got = -1;
+    for (uint32_t i = 0; i < hi; i++) {
+        uint32_t u = WM_LD(t->s[i].ino); if (!u) continue;
+        uint32_t cg; if (img_getgen(u, &cg) >= 0 && cg == WM_LD(t->s[i].gen)) continue;
+        char op[PATH_MAX + 4]; uint32_t og = WM_LD(t->s[i].gen);
+        __atomic_store_n(&t->s[i].ino, 0, __ATOMIC_RELEASE);
+        if (wm_path(op, sizeof op - 4, u, og)) { host_unlink(op); size_t l = strlen(op); memcpy(op + l, ".n", 3); host_unlink(op); }
+        if (got < 0) got = (int) i;
+    }
+    return got;
 }
 
 /* The map file of the inode, opened read-write (the caller closes it).  create: make it when there is none.  -ENOENT: there is none (and create is 0);
@@ -131,17 +218,27 @@ static long wm_open(uint32_t ino, const struct img_st *st, int create, uint32_t 
     if (!wm_path(p, sizeof p, ino, g)) { wm_unlock(lk); return -ENODEV; }
     if (hit >= 0 && (fd = host_open(p, O_RDWR | O_CLOEXEC)) >= 0) { wm_unlock(lk); *gen = g; return fd; }   /* made by another process meanwhile */
     int slot = hit >= 0 ? hit : stale >= 0 ? stale : fre >= 0 ? fre : (hi < WM_NSLOT ? (int) hi : -1);
+    if (slot < 0) slot = wm_reap(t, hi);                                                      /* full: take the slot of a version that is gone */
     if (slot < 0) { wm_unlock(lk); return -ENODEV; }
     __atomic_store_n(&t->s[slot].ino, 0, __ATOMIC_RELEASE);                                   /* retire the slot before the file is touched */
     if (stale >= 0 && slot == stale) { char op[PATH_MAX]; if (wm_path(op, sizeof op, ino, staleg)) host_unlink(op); }
     fd = host_open(p, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) { wm_unlock(lk); return -ENODEV; }
+    /* from here on a change of the file is logged (wm_fill_log) until the slot is published and replayed */
+    __atomic_store_n(&t->fill_n, 0, __ATOMIC_RELAXED); __atomic_store_n(&t->fill_all, 0, __ATOMIC_RELAXED);
+    for (int i = 0; i < WM_NFILL; i++) __atomic_store_n(&t->fill[i].ok, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->fill_ino, ino, __ATOMIC_SEQ_CST);
+    uint32_t from = 0, allseen = 0;
     r = hs(HOP_ftruncate, fd, (long) st->size, 0, 0, 0, 0);
     if (r >= 0) r = wm_fill(ino, fd, st->size);
-    if (r < 0) { host_close(fd); host_unlink(p); wm_unlock(lk); return r; }
+    if (r >= 0) r = wm_replay(ino, fd, t, &from, &allseen);                                   /* what was written while the file was read */
+    if (r < 0) { __atomic_store_n(&t->fill_ino, 0, __ATOMIC_SEQ_CST); host_close(fd); host_unlink(p); wm_unlock(lk); return r; }
     __atomic_store_n(&t->s[slot].gen, g, __ATOMIC_RELAXED);
-    __atomic_store_n(&t->s[slot].ino, ino, __ATOMIC_RELEASE);                                 /* published: the file is complete */
+    __atomic_store_n(&t->s[slot].last, (uint32_t) time(NULL), __ATOMIC_RELAXED);
+    __atomic_store_n(&t->s[slot].ino, ino, __ATOMIC_SEQ_CST);                                 /* published: the file is complete */
     if ((uint32_t) slot >= hi) __atomic_store_n(&t->n, (uint32_t) slot + 1, __ATOMIC_RELEASE);
+    (void) wm_replay(ino, fd, t, &from, &allseen);                                            /* a change that was logged after the first pass and found no slot */
+    __atomic_store_n(&t->fill_ino, 0, __ATOMIC_SEQ_CST);
     wm_unlock(lk);
     *gen = g;
     return fd;
@@ -158,14 +255,20 @@ static long wm_read(uint32_t ino, uint64_t off, void *buf, size_t n) {          
 }
 static void wm_wrote(uint32_t ino, uint64_t off, const void *buf, size_t n) {   /* off UINT64_MAX: the write was an append, it ended at the end of the file */
     uint32_t g; char p[PATH_MAX];
-    if (!n || !wm_on() || !wm_find(ino, &g) || !wm_path(p, sizeof p, ino, g)) return;
+    struct wm_tab *t = wm_map(); if (!n || !t) return;
+    int filling = WM_LD(t->fill_ino) == ino;
+    if (!filling && !wm_on()) return;
     if (off == UINT64_MAX) { struct img_st st; if (img_stat(ino, &st) < 0 || st.size < n) return; off = st.size - n; }
+    if (filling) wm_fill_log(t, ino, off, n);                                   /* the map file is being filled: the replay takes this from the image */
+    if (!wm_on() || !wm_find(ino, &g) || !wm_path(p, sizeof p, ino, g)) return;
     int fd = host_open(p, O_RDWR | O_CLOEXEC); if (fd < 0) return;
     hs(HOP_pwrite64, fd, (long) buf, (long) n, (long) off, 0, 0);
     host_close(fd);
 }
 static void wm_resize(uint32_t ino, uint64_t size) {                              /* truncate: the map file gets the size of the file */
     uint32_t g; char p[PATH_MAX];
+    struct wm_tab *t = wm_map(); if (!t) return;
+    if (WM_LD(t->fill_ino) == ino) wm_fill_log(t, ino, 0, UINT64_MAX);
     if (!wm_on() || !wm_find(ino, &g) || !wm_path(p, sizeof p, ino, g)) return;
     int fd = host_open(p, O_RDWR | O_CLOEXEC); if (fd < 0) return;
     hs(HOP_ftruncate, fd, (long) size, 0, 0, 0, 0);
@@ -174,6 +277,8 @@ static void wm_resize(uint32_t ino, uint64_t size) {                            
 /* after fallocate: PUNCH_HOLE / ZERO_RANGE (mode 2 / 0x10) read as zeros, then the size follows the file */
 static void wm_falloc(uint32_t ino, int mode, uint64_t off, uint64_t len) {
     uint32_t g; char p[PATH_MAX]; struct img_st st;
+    struct wm_tab *t = wm_map(); if (!t) return;
+    if (WM_LD(t->fill_ino) == ino) wm_fill_log(t, ino, 0, UINT64_MAX);
     if (!wm_on() || !wm_find(ino, &g) || !wm_path(p, sizeof p, ino, g) || img_stat(ino, &st) < 0) return;
     int fd = host_open(p, O_RDWR | O_CLOEXEC); if (fd < 0) return;
     if (mode & (2 | 0x10)) {
@@ -218,6 +323,14 @@ static long wm_flush(uint32_t ino, uint32_t gen) {
 }
 /* the inode of a descriptor (fsync): write back its map file when it has one */
 static void wm_sync(uint32_t ino) { uint32_t g; if (wm_on() && wm_find(ino, &g)) (void) wm_flush(ino, g); }
+/* stat / fstat / statx of a file: its size and mtime must follow the stores of a map, so they are written back first, at most once a second per file */
+static void wm_stat(uint32_t ino) {
+    struct wm_tab *t = wm_map(); if (!t || !WM_LD(t->n)) return;
+    uint32_t g, now = (uint32_t) time(NULL); int i = wm_slot(ino, &g); if (i < 0) return;
+    if (WM_LD(t->s[i].last) == now) return;
+    __atomic_store_n(&t->s[i].last, now, __ATOMIC_RELAXED);
+    (void) wm_flush(ino, g);
+}
 /* every map file of the table (the end of the last session, the recovery of a crashed one) */
 static void wm_flush_all(void) {
     struct wm_tab *t = wm_map(); if (!t) return;

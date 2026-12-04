@@ -58,6 +58,7 @@
 #define PV_WM_READ(ino, off, buf, n) PV_WM_NO
 #define PV_WM_WROTE(ino, off, buf, n) ((void) 0)
 #define PV_WM_RESIZE(ino, size) ((void) 0)
+#define PV_WM_STAT(ino) ((void) 0)                                 /* stat / fstat of a file: its map file is written back first (at most once a second) */
 #endif
 
 struct vfs_rec { uint64_t magic; uint32_t ino, flags; uint64_t cookie; };
@@ -369,10 +370,12 @@ static void vfs_fill_statx(unsigned char *b, const struct img_st *st) {
 }
 static __attribute__((unused)) long vfs_fstat(long fd, struct img_st *st) {
     struct vfs_rec rc; if (!vfs_rec(fd, &rc)) return -EBADF;
+    PV_WM_STAT(rc.ino);
     return img_stat(rc.ino, st);
 }
 static long vfs_stat(uint32_t base, const char *path, int follow, struct img_st *st) {
     uint32_t ino; long r = vfs_lookup(base, path, follow, &ino); if (r < 0) return r;
+    PV_WM_STAT(ino);
     return img_stat(ino, st);
 }
 
