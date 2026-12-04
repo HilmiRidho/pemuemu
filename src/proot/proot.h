@@ -61,6 +61,14 @@ static uint32_t pn_cookie(void);
 #define PV_NOTIFY_FD(mask, fd, ino) pn_fd_event(mask, fd, ino)
 #define PV_NOTIFY_ON() pn_on()
 #define PV_COOKIE() pn_cookie()
+/* a writable MAP_SHARED of an image file: while the file has a map file, reads come from it and changes of the content go into it (image_wmap.inc.h) */
+#define PV_WM_NO (-100000L)
+static long wm_read(uint32_t ino, uint64_t off, void *buf, size_t n);
+static void wm_wrote(uint32_t ino, uint64_t off, const void *buf, size_t n);
+static void wm_resize(uint32_t ino, uint64_t size);
+#define PV_WM_READ(ino, off, buf, n) wm_read(ino, off, buf, n)
+#define PV_WM_WROTE(ino, off, buf, n) wm_wrote(ino, off, buf, n)
+#define PV_WM_RESIZE(ino, size) wm_resize(ino, size)
 #include "image_vfs.inc.h"
 #include "log.inc.h"
 #include "fake_owner.inc.h"
@@ -68,6 +76,7 @@ static uint32_t pn_cookie(void);
 #include "fuse.inc.h"          /* FUSE, kernel side: /dev/fuse, mount("fuse"), lazily filled cache directories (AppImage) */
 #include "image_rootfs.inc.h"       /* image rootfs: path walk through the image, session lock, mount points */
 #include "image_notify.inc.h"       /* inotify for the image rootfs: watch table, instances (sockets), events (needs image_vfs and image_rootfs) */
+#include "image_wmap.inc.h"         /* writable MAP_SHARED of an image file: a shared map file, written back to the image (needs image_vfs and image_rootfs) */
 #include "link2symlink.inc.h"
 #include "path.inc.h"
 #include "secure_walk.inc.h"

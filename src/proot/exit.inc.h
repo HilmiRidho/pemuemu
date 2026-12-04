@@ -79,6 +79,7 @@ static void ph_cleanup(void) {
 /* called just before the first guest process leaves with exit_group */
 static void exit_hook(void) {
     sysv_exit();                                                    /* System V attachments of this process go (shm.inc.h) */
+    wm_exit();                                                      /* what this process stored through a writable shared map of an image file reaches the image (image_wmap.inc.h) */
     log_summary();                                                  /* .pemu/pemu.log: events that repeated in this process */
     host_stats_dump();                                               /* PEMU_HOST_STATS: how often this process called the host kernel (host/host.h) */
     if (core_wait && host_getpid() == core_top) {
