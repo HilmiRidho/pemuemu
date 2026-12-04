@@ -1,4 +1,17 @@
 /* src/proot/socket.inc.h - AF_UNIX socket address translation. Fragment of proot.h (not self-contained). SPDX-License-Identifier: Apache-2.0 */
+/* A mirror directory must be searchable and writable by us whatever the guest's umask is.  host_mkdir(path, 0700) loses the bits of the umask of the HOST
+ * process, and a guest's own umask() reaches the host the same way: ssh-agent does umask(0177) before bind(), so its mkdir(0700) came out 0600 (no x),
+ * and the bind() into that directory failed "unix_listener: cannot bind to path /tmp/ssh-XXXXXX/agent.N: Permission denied" (also for fake root: the host
+ * kernel checks the host user).  So the mode is set with a chmod (which no umask touches), and a directory an older pemu left with a bad mode is repaired.
+ * 0 = the directory exists and is usable (made now, or already there); else -errno. */
+static int sock_mkdir_mirror(const char *hp) {
+    struct stat st;
+    if (host_mkdir(hp, 0700) == 0) return chmod(hp, 0700) == 0 ? 0 : -errno;
+    if (errno != EEXIST) return -errno;
+    if (host_lstat(hp, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid() && (st.st_mode & 0700) != 0700 && chmod(hp, (mode_t) ((st.st_mode & 07777) | 0700)) != 0)
+        return -errno;
+    return 0;
+}
 /* Image rootfs: the image (an ext2 file driven in userspace) cannot hold a socket, so a socket lives below the run directory next to the image
  * (img_run, the host side of "/" in the bind table, image_rootfs.inc.h).  gp = canonical guest path -> host path in `host`.
  * mk (bind): the parent directory must exist in the IMAGE (the kernel answers ENOENT / ENOTDIR otherwise); its mirror below img_run is made on demand. */
@@ -19,9 +32,8 @@ static long sock_imgpath(const char *gp, int mk, char *host, size_t hsz) {
     *hl = 0;
     size_t rl = strlen(img_run);
     if (strncmp(hp, img_run, rl) || (hp[rl] && hp[rl] != '/')) return 0;      /* not below the run directory (a bind): nothing to make */
-    for (char *q = hp + rl; *q; q++) if (*q == '/' && q > hp + rl) { *q = 0; host_mkdir(hp, 0700); *q = '/'; }
-    if (host_mkdir(hp, 0700) != 0 && errno != EEXIST) return -errno;
-    return 0;
+    for (char *q = hp + rl; *q; q++) if (*q == '/' && q > hp + rl) { *q = 0; (void) sock_mkdir_mirror(hp); *q = '/'; }
+    return sock_mkdir_mirror(hp);
 }
 /* A socket of an image rootfs exists only as a host file below img_run (see above), so the image answers ENOENT for it: `rm -f /tmp/bus` did nothing
  * (rm -f stops at the ENOENT of its lstat) and the next bind() failed "Address already in use" for ever: dbus-daemon, X11 and Wayland sockets could not
