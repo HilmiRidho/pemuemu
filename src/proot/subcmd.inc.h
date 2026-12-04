@@ -88,8 +88,7 @@ static void core_usage(FILE *f) {
           "  PEMU_FUSE_EVICT_GRACE=S  spare recent files (seconds)\n\n"
           "Files:\n"
           "  ~/.pemu/rootfs/NAME.img    images\n"
-          "  ~/.pemu/pemu.log           problem log\n\n"
-          "More: README.md (Electron / Chromium need --no-sandbox)\n", f);
+          "  ~/.pemu/pemu.log           problem log\n", f);
 }
 /* A mistake on the command line: say what is wrong in one line, then where to read more.  Returns 2, the exit status for a usage error. */
 static int usage_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
