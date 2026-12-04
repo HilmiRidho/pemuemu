@@ -357,7 +357,10 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
         PATH(dfd, p, !(fl & 0x100), 0);
         if ((r = vfs_stat(IMG_ROOT, gc, 0, &st)) < 0 && (r != -ENOENT || sock_mirror_stat(gc, &st) < 0)) RET(r);
         if ((md & 1) && S_ISREG(st.mode) && !(st.mode & 0111)) RET(-EACCES);                       /* X_OK on a file nobody may execute */
-        if ((md & 1) && S_ISREG(st.mode) && (r = vfs_perm(st.ino, 1)) < 0) RET(r);                 /* ... and, for a fake non-root user, in its own class */
+        /* ... and, for a fake non-root user, R_OK / W_OK / X_OK in its own class (vfs_perm is a no-op for fake root and for a session without fake ids).  access()
+         * must agree with open() and mkdir(): apt asks access(/var/cache/apt, W_OK) to decide whether it may write srcpkgcache.bin and, told "yes" while the
+         * mkstemp() that follows gives EACCES, stops with "E:Could not create temporary file for /var/cache/apt/srcpkgcache.bin - mkstemp (13: Permission denied)". */
+        if ((md & 7) && (r = vfs_perm(st.ino, (unsigned) (md & 7))) < 0) RET(r);
         RET(0); }
     case 137: { PATH(AT_FDCWD, a0, 1, 0); if ((r = vfs_stat(IMG_ROOT, gc, 0, &st)) < 0 && (r != -ENOENT || sock_mirror_stat(gc, &st) < 0)) RET(r); RET(pis_fill_statfs((u8*) a1)); }
 
