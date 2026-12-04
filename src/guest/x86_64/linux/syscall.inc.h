@@ -163,6 +163,12 @@ static long gsys(CPU*c, int*noset) {
         if (sk != PEMU_SC_RUN) sc_die((int) sv, n, c->rip);
     }
     if (sc_call(n, a0, a1, a2, a3, a4, &r)) return r;   /* prctl(NO_NEW_PRIVS / SECCOMP), seccomp() */
+    return gsys_body(c, noset);
+}
+/* the translation of one guest system call, after the guest's own seccomp filter: also what a ring operation of the emulated io_uring runs (uring.inc.h) */
+static long gsys_body(CPU*c, int*noset) {
+    u64 n = c->r[RAX], a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], a3 = c->r[10], a4 = c->r[8], a5 = c->r[9];
+    long r, nr;
     if (core_policy(n, a0, a1, a2, a3, a4, &r)) return r;     /* the one refusal table (src/proot/deny.inc.h), with or without a rootfs */
     if (fence_call(n, a0, a1, a2, a3, &r)) return r;      /* only processes of the guest's own tree; mq names per rootfs (src/proot/pidfence.inc.h) */
     selfexe_patch(n, &a0, &a1);                                              /* /proc/self/exe -> the guest program (see is_selfexe) */
@@ -314,6 +320,7 @@ static long gsys(CPU*c, int*noset) {
     case 59: return do_execve((const char*) a0, (char**) a1, (char**) a2);
     case 9:
         if (a3 & 0x40 /*MAP_32BIT*/ && !a0) return mmap32(a1, a2, a3 & ~0x40UL & ~(u64) MAP_FIXED, a4, a5);
+        if (ur_any && !(a3 & 0x20 /*MAP_ANONYMOUS*/) && ur_mmap(a0, a1, a2, a3, a4, a5, &r)) return r;          /* the rings of an emulated io_uring (uring.inc.h) */
         r = hs(HOP_mmap, (long) a0, (long) a1, (long) a2, (long)(a3 & ~0x40UL), (long) a4, (long) a5);
         if (r >= 0 && (a3 & 0x10 /*MAP_FIXED*/) && sv_mine) sysv_unmapped((u64) r, a1);          /* it replaced what was there: System V attachments included (shm.inc.h) */
         return r;
@@ -357,19 +364,24 @@ static long gsys(CPU*c, int*noset) {
     /* rseq: an emulator cannot restart a critical section on preemption, so claiming it would corrupt per-CPU data.  ENOSYS makes glibc and others fall back.
      * Every thread of every glibc program asks, and nothing is wrong with that: not written to .pemu/pemu.log (seccomp is answered by sc_call). */
     case 334: log_noted = 1; return -ENOSYS;
-    /* io_uring: its OPENAT / STATX / UNLINKAT / RENAMEAT / MKDIRAT / SYMLINKAT / LINKAT / BIND / CONNECT operations carry guest
-     * paths that the KERNEL resolves later, asynchronously, from the submission ring - pemu never sees them, so they would act on the
-     * HOST file system, outside the rootfs (reproduced: open() read the rootfs file, an io_uring OPENAT of the same path read the host's).
-     * With a rootfs there is nothing to translate them with: answer ENOSYS, as libuv, tokio, liburing
-     * users and glibc-based programs expect when io_uring is unavailable (they fall back to plain syscalls).  Without a rootfs
-     * (no -r / login) guest and host paths are the same thing, so the rings are passed through. */
+    /* io_uring.  By default it is EMULATED (uring.inc.h): the ring is a memfd pemu shares with the guest, and every operation of the submission ring is run as the
+     * equivalent GUEST system call (gsys_body), so rootfs paths, binds, fake root, image rootfs and sockets apply as they do to the plain call.  The host kernel never
+     * sees an io_uring, so it works inside a rootfs and on hosts that forbid it (Android).
+     * --no-uring: ENOSYS (programs fall back to plain system calls).  --host-uring: the old behaviour - without a rootfs the host kernel's rings are passed
+     * through (the kernel resolves the paths itself, which is only right when guest and host paths are the same thing); inside a rootfs ENOSYS. */
     case 425: case 426: case 427:
-        if (core_on) return PLOG_ENOSYS("io_uring would bypass the rootfs (paths are resolved by the kernel), declined inside a rootfs");
-        if (n == 425) { long ur = hs(HOP_io_uring_setup, (long) a0, (long) a1, 0, 0, 0, 0);
-                        if (ur >= 0) mt_barriers();                                                         /* the kernel now writes the rings behind our back */
-                        return ur; }
-        if (n == 426) return hs(HOP_io_uring_enter, (long) a0, (long) a1, (long) a2, (long) a3, (long) a4, (long) a5);
-        return hs(HOP_io_uring_register, (long) a0, (long) a1, (long) a2, (long) a3, 0, 0);
+        if (ur_mode == 2) return PLOG_ENOSYS("io_uring is switched off (--no-uring)");
+        if (ur_mode == 1) {
+            if (core_on) return PLOG_ENOSYS("io_uring would bypass the rootfs (paths are resolved by the kernel), declined inside a rootfs (--host-uring)");
+            if (n == 425) { long ur = hs(HOP_io_uring_setup, (long) a0, (long) a1, 0, 0, 0, 0);
+                            if (ur >= 0) mt_barriers();                                                         /* the kernel now writes the rings behind our back */
+                            return ur; }
+            if (n == 426) return hs(HOP_io_uring_enter, (long) a0, (long) a1, (long) a2, (long) a3, (long) a4, (long) a5);
+            return hs(HOP_io_uring_register, (long) a0, (long) a1, (long) a2, (long) a3, 0, 0);
+        }
+        if (n == 425) return ur_setup((u32) a0, (u8*) a1);
+        if (n == 426) return ur_enter(a0, a1, a2, a3, a4, a5);
+        return ur_register(a0, a1, a2, a3);
     default:
         nr = pass_nr(n);
         if (nr >= 0) return hs(nr, (long) a0, (long) a1, (long) a2, (long) a3, (long) a4, (long) a5);

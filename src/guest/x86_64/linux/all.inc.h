@@ -12,6 +12,7 @@
 #include "../../../os/linux/procself.inc.h"
 #include "procfake.inc.h"                         /* /proc/cpuinfo, /proc/self/exe patching, getdents */
 #include "image_syscalls.inc.h"                         /* image rootfs (--img): syscalls on image paths and image fds, mmap; used first by core_sys */
+#include "uring.inc.h"                           /* io_uring emulated in userspace (io_uring_setup / enter / register); runs ring operations through gsys_body */
 #include "syscall.inc.h"                          /* dispatch: core_sys, gsys, do_syscall */
 #include "cpu_loop.inc.h"
 #include "../../../os/linux/elfload.inc.h"
