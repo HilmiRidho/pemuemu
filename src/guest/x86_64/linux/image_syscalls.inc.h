@@ -8,8 +8,10 @@
  * Returns 1 and sets *res when it handled the call, 0 to let the normal translation run.
  *
  * Known limits (each answers with the errno a file system without the feature would give):
- *   - mmap: the guest maps a copy of the file: MAP_PRIVATE and read-only MAP_SHARED work; a writable MAP_SHARED is ENODEV.  The copy is one host file
- *     shared by all processes (pis_cached); a file changed in the last seconds, or a host that refuses it, gets a private memfd (pis_snap);
+ *   - mmap: the guest maps a copy of the file: MAP_PRIVATE and read-only MAP_SHARED see the content as it was at the map.  The copy is one host file
+ *     shared by all processes (pis_cached); a file changed in the last seconds, or a host that refuses it, gets a private memfd (pis_snap).  A writable
+ *     MAP_SHARED maps a host file that holds the content for as long as the session runs (image_wmap.inc.h): the stores of the map and read(2) / write(2)
+ *     on the file see each other, and the stores reach the image at msync / munmap / fsync / exit (more than WM_NSLOT such files: ENODEV);
  *   - extended attributes: user.*, trusted.*, security.* are kept in the ext2 EA block (extfs.inc.h); system.* (POSIX ACLs) is ENODATA / EOPNOTSUPP;
  *     inotify works on the image (image_notify.inc.h: an instance is a socket, pemu says what it changes); mknod of a device by a non-fake root: EPERM;
  *     flock and POSIX record locks answer "got it" without locking;
@@ -226,9 +228,9 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
               if ((rc.flags & O_ACCMODE) == O_RDONLY || (rc.flags & O_PATH)) RET(-EBADF);
               if (!(a1 & 1) && a2 + a3 >= a2 && (r = vfs_fs_grow(rc.ino, a2 + a3)) < 0) RET(r);          /* the size grows: RLIMIT_FSIZE / quota */
               r = img_falloc(rc.ino, (int) a1, a2, a3);
-              if (r == 0) PV_NOTIFY_FD(PVN_MODIFY, (int) a0, rc.ino);
+              if (r == 0) { wm_falloc(rc.ino, (int) a1, a2, a3); PV_NOTIFY_FD(PVN_MODIFY, (int) a0, rc.ino); }
               RET(r);
-    case 74: case 75: case 277: FD(a0); (void) img_fsync(); RET(0);
+    case 74: case 75: case 277: FD(a0); wm_sync(rc.ino); (void) img_fsync(); RET(0);        /* fsync, fdatasync, syncfs: the stores of a shared map reach the image first */
     case 221: case 187: FD(a0); RET(0);                                                              /* fadvise64, readahead */
     case 73: FD(a0); RET(0);                                                                         /* flock */
     case 91: FD(a0); r = vfs_chmod_ino(rc.ino, (uint32_t) a1 & 07777); if (r == 0) PV_NOTIFY_FD(PVN_ATTRIB, (int) a0, rc.ino); RET(r);
@@ -290,15 +292,28 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
     case 9: {
         if (a3 & 0x20 /* MAP_ANONYMOUS */) return 0;
         FD(a4);
-        if ((a3 & 3) != 2 && (a2 & 2)) RET(-ENODEV);                                                 /* a writable shared map would never reach the image */
+        int shw = (a3 & 3) != 2 && (a2 & 2);                                                         /* a writable shared map: its stores must reach the file */
+        if (shw && (a3 & 3) == 0) RET(-EINVAL);
         char gp[IMG_PATHMAX + 16]; long gl = vfs_fdpath((long) a4, gp, sizeof gp);
         if ((r = pis_mappable(&rc, &st)) < 0) RET(r);
-        long x = 0, m = pis_cached(&rc, &st, gp, gl); int shared = m >= 0;
+        if (shw && ((rc.flags & O_ACCMODE) != O_RDWR || (st.iflags & 0x30))) RET(-EACCES);           /* not open for writing, or append-only / immutable */
+        /* A file with a shared map file (image_wmap.inc.h) is mapped from it, whatever the kind of the map: the pages of a writable shared map are the content,
+         * and a private map must see them too.  The first writable shared map makes the map file; with no room for it the answer is what it always was. */
+        long x = 0, m = -1; int wmd = 0, shared = 0; uint32_t wg = 0;
+        if (shw || wm_on()) {
+            m = wm_open(rc.ino, &st, shw, &wg);
+            if (m >= 0) wmd = 1; else if (shw) RET(m == -ENOENT ? -ENODEV : m);
+        }
+        if (!wmd) { m = pis_cached(&rc, &st, gp, gl); shared = m >= 0; }
         for (;;) {
-            if (!shared && (m = pis_snap(&rc, &st, a5, a1, gp, gl)) < 0) RET(m);                        /* the file carries the guest path: /proc/<pid>/maps of any process shows it */
+            if (!wmd && !shared && (m = pis_snap(&rc, &st, a5, a1, gp, gl)) < 0) RET(m);            /* the file carries the guest path: /proc/<pid>/maps of any process shows it */
             x = (a3 & 0x40 /* MAP_32BIT */ && !a0) ? mmap32(a1, a2, a3 & ~0x40UL & ~(u64) MAP_FIXED, (u64) m, a5)
                                                    : hs(HOP_mmap, (long) a0, (long) a1, (long) a2, (long) (a3 & ~0x40UL), m, (long) a5);
             hs(HOP_close, m, 0, 0, 0, 0, 0);
+            if (wmd) {
+                if (shw || (x != -EPERM && x != -EACCES)) { if (shw && x >= 0) wm_note((u64) x, a1, rc.ino, wg); break; }
+                wm_sync(rc.ino); wmd = 0; continue;                                                  /* a noexec host directory: the image has the content again, use a copy of it */
+            }
             if (!shared || (x != -EPERM && x != -EACCES)) break;                                       /* a noexec host directory: use the memfd */
             shared = 0;
         }

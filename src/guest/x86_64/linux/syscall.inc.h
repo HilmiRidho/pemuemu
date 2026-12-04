@@ -320,6 +320,11 @@ static long gsys(CPU*c, int*noset) {
     case 11:                                                                                    /* munmap: an attached System V range that goes this way is not shmdt (shm.inc.h) */
         r = hs(HOP_munmap, (long) a0, (long) a1, 0, 0, 0, 0);
         if (r == 0 && sv_mine) sysv_unmapped(a0, a1);
+        if (r == 0 && wm_nloc) wm_range(a0, a1, 1);                                              /* a writable shared map of an image file: its stores reach the image (image_wmap.inc.h) */
+        return r;
+    case 26:                                                                                    /* msync */
+        r = hs(HOP_msync, (long) a0, (long) a1, (long) a2, 0, 0, 0);
+        if (r == 0 && wm_nloc) wm_range(a0, a1, 0);
         return r;
     case 25:                                                                                    /* mremap: a shrunk or moved attachment */
         r = hs(HOP_mremap, (long) a0, (long) a1, (long) a2, (long) a3, (long) a4, 0);
