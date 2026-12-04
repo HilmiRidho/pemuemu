@@ -78,6 +78,7 @@ static long do_execve(const char*path, char**argv, char**envp) {
 #ifdef HAVE_JIT
     if (g_jit_on) jcache_flush();                              /* what this image translated is kept for the next run (persistent translation cache) */
 #endif
+    wm_exit();                                            /* the new image has no map of this one: write back the shared maps of image files (image_wmap.inc.h) */
     long r = hs(HOP_execve, (long) g_self, (long) nv, (long) nenv, 0, 0, 0);
     exec_ids_undo(&ids);                                  /* still here: the exec failed */
     if (keep >= 0) host_close(keep);
