@@ -92,7 +92,7 @@ static void do_write(void) {
     CHECK(chdir("/") == 0 && fchdir(dfd) == 0 && getcwd(b, sizeof b) && !strcmp(b, "/data"));
     CHECK(mkdirat(dfd, "viafd", 0755) == 0 && unlinkat(dfd, "viafd", AT_REMOVEDIR) == 0);
     close(dfd); CHECK(chdir("/") == 0);
-    /* mmap: a private and a read-only shared map see the file, a writable shared one is refused */
+    /* mmap: a private and a read-only shared map see the file */
     fd = open("/data/m.bin", O_RDWR | O_CREAT | O_TRUNC, 0644); CHECK(fd >= 0);
     char *pg = malloc(8192); memset(pg, 'Q', 8192); memcpy(pg + 4096, "second page", 12);
     CHECK(write(fd, pg, 8192) == 8192);
@@ -103,8 +103,43 @@ static void do_write(void) {
     CHECK(pread(fd, b, 1, 4096) == 1 && b[0] == 's');                          /* a private write never reaches the file */
     m = mmap(NULL, 8192, PROT_READ, MAP_SHARED, fd, 0); CHECK(m != MAP_FAILED && m[8191] == 'Q');
     if (m != MAP_FAILED) munmap(m, 8192);
-    m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); CHECK(m == MAP_FAILED && errno == ENODEV);
     close(fd); free(pg);
+    /* a writable shared map: the pages and read / write on the file are one content, and the stores reach the file */
+    fd = open("/data/mw.bin", O_RDWR | O_CREAT | O_TRUNC, 0644); CHECK(fd >= 0 && ftruncate(fd, 8192) == 0 && pwrite(fd, "start", 5, 0) == 5);
+    int rd = open("/data/mw.bin", O_RDONLY); CHECK(rd >= 0);
+    m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, rd, 0); CHECK(m == MAP_FAILED && errno == EACCES);            /* the descriptor is not open for writing */
+    m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); CHECK(m != MAP_FAILED && !memcmp(m, "start", 5));
+    if (m != MAP_FAILED) {
+        memcpy(m + 10, "stored", 7);
+        CHECK(pread(fd, b, 7, 10) == 7 && !memcmp(b, "stored", 7));                                                       /* a store is seen by read */
+        CHECK(pwrite(fd, "WRITE", 5, 20) == 5 && !memcmp(m + 20, "WRITE", 5));                                          /* a write is seen by the map */
+        CHECK(read_all("/data/mw.bin", b, 17) == 16 && !memcmp(b + 10, "stored", 6));                                    /* ... by another descriptor of the file too */
+        char *pm = mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, rd, 0);                                                      /* a private map sees the shared stores */
+        CHECK(pm != MAP_FAILED && !memcmp(pm + 10, "stored", 7));
+        if (pm != MAP_FAILED) munmap(pm, 8192);
+        m[8191] = 'E';
+        pid_t cp = fork();                                                                                               /* a child's stores are the parent's */
+        if (cp == 0) { memcpy(m + 4096, "from child", 11); _exit(0); }
+        int cs; CHECK(cp > 0 && waitpid(cp, &cs, 0) == cp && WIFEXITED(cs) && WEXITSTATUS(cs) == 0 && !memcmp(m + 4096, "from child", 11));
+        CHECK(msync(m, 8192, MS_SYNC) == 0);
+        CHECK(munmap(m, 8192) == 0);
+    }
+    CHECK(pread(fd, b, 11, 4096) == 11 && !memcmp(b, "from child", 11));
+    CHECK(ftruncate(fd, 4096) == 0 && fstat(fd, &st) == 0 && st.st_size == 4096);
+    m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); CHECK(m != MAP_FAILED && !memcmp(m + 10, "stored", 7));
+    if (m != MAP_FAILED) { memcpy(m + 100, "kept", 5); munmap(m, 4096); }
+    close(rd); close(fd);
+    { static char big[4097]; CHECK(read_all("/data/mw.bin", big, sizeof big) == 4096 && !memcmp(big + 100, "kept", 5)); }
+    fd = open("/data/mw.bin", O_RDWR); CHECK(fd >= 0 && pread(fd, b, 7, 10) == 7 && !memcmp(b, "stored", 7)); close(fd);
+    /* a file without a name (what Wine does): shared memory between a parent and a child */
+    fd = open("/data", O_RDWR | O_TMPFILE, 0600); CHECK(fd >= 0 && ftruncate(fd, 4096) == 0);
+    m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); CHECK(m != MAP_FAILED);
+    if (m != MAP_FAILED) {
+        pid_t cp = fork(); if (cp == 0) { strcpy(m, "anon shared"); _exit(0); }
+        int cs; CHECK(cp > 0 && waitpid(cp, &cs, 0) == cp && !strcmp(m, "anon shared"));
+        munmap(m, 4096);
+    }
+    close(fd);
     /* sendfile image -> image, and into a pipe */
     int in = open("/data/m.bin", O_RDONLY), out = open("/data/copy.bin", O_RDWR | O_CREAT | O_TRUNC, 0644);
     off_t off = 4096; CHECK(in >= 0 && out >= 0 && sendfile(out, in, &off, 4096) == 4096 && off == 8192);
@@ -145,6 +180,7 @@ static void do_read(void) {
     CHECK(access("/data/w.bin", F_OK) < 0 && access("/data/d1", F_OK) < 0);
     CHECK(unlink("/data/a.txt") == 0);
     CHECK(access("/data/a.txt", F_OK) < 0);
+    { static char big[4097]; CHECK(read_all("/data/mw.bin", big, sizeof big) == 4096 && !memcmp(big, "start", 5) && !memcmp(big + 10, "stored", 7) && !memcmp(big + 100, "kept", 5)); }   /* what a shared map stored */
 }
 
 int main(int argc, char **argv) {
