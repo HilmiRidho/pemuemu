@@ -49,6 +49,7 @@ Include order: a part may use what the parts above it define. `static` functions
 | `bind` | path normalisation, bind table |
 | `image_rootfs` | image rootfs in the proot layer: path walk, session lock, mount points, journal recovery |
 | `image_notify` | inotify for the image rootfs: a watch table shared by all sessions of an image (`<run dir>/inotify`), instances are datagram sockets, `image_vfs` operations report what they change |
+| `image_wmap` | writable `MAP_SHARED` of an image file: a host map file that is the content of the file while the session runs (read / write / truncate follow it), written back to the image at `msync` / `munmap` / `fsync` / exit / end of session |
 | `link2symlink` | `-l`: hard links as symlinks |
 | `path` | guest path canonicalisation, guest → host |
 | `secure_walk` | race-free walks (`openat2` + `RESOLVE_IN_ROOT`) |
