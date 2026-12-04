@@ -162,6 +162,27 @@ static int mapo_piece(char **o, size_t *len, size_t *cap, u64 lo, u64 hi, const 
     if (path) { if (mapo_put(o, len, cap, " ", 1) || mapo_put(o, len, cap, path, strlen(path))) return -1; }
     return mapo_put(o, len, cap, "\n", 1);
 }
+/* a map file of a writable shared map of an image file (image_wmap.inc.h): "<run dir>/.pemu-mw/<ino>-<gen>" (then perhaps " (deleted)").  Its side file with ".n" added holds
+ * the guest path of the file; out gets it.  0: the name is not that of a map file, or the side file is missing / unusable */
+static int maps_mw_name(const char *ps, size_t pl, char *out, size_t osz) {
+    const size_t sl0 = sizeof MAPN_SFX - 1, ml = sizeof IMG_MW;                          /* ml: IMG_MW and its '/' */
+    size_t gend = pl; if (pl > sl0 && !memcmp(ps + pl - sl0, MAPN_SFX, sl0)) gend = pl - sl0;
+    const char *c = NULL;
+    for (const char *q = ps; q + ml < ps + gend; q++) if (!memcmp(q, IMG_MW "/", ml)) c = q;     /* the last one: the run dir may hold the name too */
+    if (!c) return 0;
+    const char *d = c + ml, *e = ps + gend; int dg1 = 0, dg2 = 0;
+    while (d < e && *d >= '0' && *d <= '9') { d++; dg1++; }
+    if (d >= e || *d != '-' || !dg1) return 0;
+    d++; while (d < e && *d >= '0' && *d <= '9') { d++; dg2++; }
+    if (d != e || !dg2 || gend + 3 > osz || gend + 3 > PATH_MAX) return 0;
+    char np[PATH_MAX + 4]; memcpy(np, ps, gend); memcpy(np + gend, ".n", 3);
+    int fd = host_open(np, O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
+    ssize_t k = host_read(fd, out, osz - 1); host_close(fd);
+    if (k <= 1 || out[0] != '/') return 0;
+    out[k] = 0;
+    for (ssize_t i = 0; i < k; i++) if (out[i] == '\n' || out[i] == 0) { if (out[i] == '\n' && i == k - 1) { out[i] = 0; break; } return 0; }
+    return 1;
+}
 /* a read-only fd with the maps / smaps text that code (from is_maps) names, for the guest path p; the lines named as above; -errno when it cannot be made */
 static long maps_fd(const char *p, long hostflags, int code) {
     int which = code & 3, other = (code & 0x10) != 0;
@@ -197,6 +218,12 @@ static long maps_fd(const char *p, long hostflags, int code) {
         if (ok) {
             const char *ino_end = q, *ps = q; while (ps < end && *ps == ' ') ps++;
             size_t pl = (size_t) (end - ps); if (pl && ps[pl - 1] == '\n') pl--;
+            { char gn[PATH_MAX + 4];                                                           /* a map file of a writable shared map: the name is the file's guest path */
+              if (maps_mw_name(ps, pl, gn, sizeof gn)) {
+                  if (mapo_put(&out, &olen, &ocap, ln, (size_t) (ino_end - ln)) || mapo_put(&out, &olen, &ocap, " ", 1) ||
+                      mapo_put(&out, &olen, &ocap, gn, strlen(gn)) || mapo_put(&out, &olen, &ocap, "\n", 1)) bad = 1;
+                  pos += ll; continue;
+              } }
             const char *gs = NULL;                                                         /* the guest path inside the name, up to the kernel's " (deleted)" */
             const size_t ml = sizeof MAPN_MC - 1; size_t gend = pl;                         /* gend: where the guest path stops */
             if (pl > sl0 && !memcmp(ps + pl - sl0, MAPN_SFX, sl0)) gend = pl - sl0;
