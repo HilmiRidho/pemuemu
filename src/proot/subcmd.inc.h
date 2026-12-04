@@ -68,6 +68,8 @@ static void core_usage(FILE *f) {
           "      --kill-on-exit         kill leftover processes on exit\n"
           "      --host-shm             /dev/shm is the host's\n"
           "      --host-ipc             System V IPC goes to the host\n"
+          "      --no-uring             io_uring answers ENOSYS\n"
+          "      --host-uring           io_uring to the host kernel (no rootfs)\n"
           "  -v, --verbose N            log level\n"
           "  -strace, -nojit            trace syscalls / disable the JIT\n\n"
           "Environment:\n"
@@ -209,7 +211,7 @@ static int core_login(int *pargc, char ***pargv) {
         else if (!strcmp(o, "--no-root-id")) rootid = 0;
         else if (!strcmp(o, "--no-default-binds")) nodef = 1;
         else if (!strcmp(o, "-l") || !strcmp(o, "--link2symlink") || !strcmp(o, "--kill-on-exit")
-                 || !strcmp(o, "--host-shm") || !strcmp(o, "--host-ipc")
+                 || !strcmp(o, "--host-shm") || !strcmp(o, "--host-ipc") || !strcmp(o, "--no-uring") || !strcmp(o, "--host-uring")
                  || !strcmp(o, "-strace") || !strcmp(o, "-nojit")) { if (nx + 1 > 96) return 2; xo[nx++] = o; }
         else return usage_error("pemu login: unknown option %s", o);
 #undef LOPT

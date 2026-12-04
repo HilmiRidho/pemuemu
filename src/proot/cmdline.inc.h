@@ -83,6 +83,8 @@ static int core_opt(int argc, char **argv, int *a) {
     if (!strcmp(o, "--root-id")) { set_ids(0, 0); return 1; }
     if (!strcmp(o, "--no-default-binds")) { nodefb = 1; return 1; }
     if (!strcmp(o, "--host-shm")) { shm_host = 1; return 1; }       /* /dev/shm stays the host's (the old behaviour) */
+    if (!strcmp(o, "--no-uring")) { ur_mode = 2; return 1; }          /* io_uring answers ENOSYS: programs fall back to plain system calls */
+    if (!strcmp(o, "--host-uring")) { ur_mode = 1; return 1; }       /* io_uring goes to the host kernel without a rootfs (the old behaviour) */
     if (!strcmp(o, "--host-ipc")) { sysv_host = 1; return 1; }      /* shmget & co. go to the host kernel (the old behaviour) */
     if (!strcmp(o, "--kill-on-exit")) { killall = 1; return 1; }
     if (!strcmp(o, "-l") || !strcmp(o, "--link2symlink")) { core_l2s = 1; return 1; }

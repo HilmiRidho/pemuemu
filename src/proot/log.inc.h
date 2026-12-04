@@ -2,7 +2,7 @@
  *
  * pemu writes down everything that goes wrong or is not (fully) supported, so that it can be read afterwards without -strace:
  *   unsupported-syscall   a guest syscall pemu has no implementation for (answered ENOSYS)
- *   enosys                a syscall that was answered ENOSYS (declined on purpose: rseq, seccomp, io_uring ...; or the host said so)
+ *   enosys                a syscall that was answered ENOSYS (declined on purpose: rseq, seccomp, io_uring with --no-uring ...; or the host said so)
  *   refused               a call pemu refuses on purpose (EPERM / ESRCH / EINVAL): ptrace, namespaces, pivot_root, PID fence, seccomp ...
  *   host-seccomp          the HOST's seccomp filter (Android, containers) blocked a syscall that pemu forwarded
  *   unsupported-insn      an instruction the interpreter does not implement (the guest gets SIGILL)

@@ -59,6 +59,7 @@
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
 /* ---- /dev/shm: the private directory of this session */
+static int ur_mode;                                     /* io_uring: 0 emulated (default), 1 --host-uring, 2 --no-uring */
 static int shm_host;                                    /* --host-shm: /dev/shm is the host's (the old behaviour) */
 static char shm_base[PATH_MAX];                         /* "<tmp>/.pemu-shm-<uid>-<pid>"; "" = nothing made */
 static pid_t shm_owner;                                 /* the launching pemu: removes shm_base when the session ends */
@@ -661,6 +662,7 @@ static void sysv_atfork_child(void) {
 }
 /* the options that make an execve'd pemu join this session (core_reexec_opts, and do_execve without a rootfs) */
 static int sysv_reexec_opts(char **nv, int k) {
+    if (ur_mode == 2) nv[k++] = "--no-uring"; else if (ur_mode == 1) nv[k++] = "--host-uring";   /* the io_uring decision (guest/x86_64/linux/uring.inc.h) */
     if (sysv_host) { nv[k++] = "--host-ipc"; return k; }
     if (!sysv_decided) return k;
     if (sysv_dir[0]) { char *sv = strdup(sysv_dir); if (!sv) return -1; nv[k++] = "--ipc-session"; nv[k++] = sv; }
