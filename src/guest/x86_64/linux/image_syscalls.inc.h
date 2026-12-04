@@ -11,7 +11,7 @@
  *   - mmap: the guest maps a copy of the file: MAP_PRIVATE and read-only MAP_SHARED see the content as it was at the map.  The copy is one host file
  *     shared by all processes (pis_cached); a file changed in the last seconds, or a host that refuses it, gets a private memfd (pis_snap).  A writable
  *     MAP_SHARED maps a host file that holds the content for as long as the session runs (image_wmap.inc.h): the stores of the map and read(2) / write(2)
- *     on the file see each other, and the stores reach the image at msync / munmap / fsync / exit (more than WM_NSLOT such files: ENODEV);
+ *     on the file see each other, and the stores reach the image at msync / munmap / fsync / exit (more than WM_NSLOT such files at a time: ENODEV);
  *   - extended attributes: user.*, trusted.*, security.* are kept in the ext2 EA block (extfs.inc.h); system.* (POSIX ACLs) is ENODATA / EOPNOTSUPP;
  *     inotify works on the image (image_notify.inc.h: an instance is a socket, pemu says what it changes); mknod of a device by a non-fake root: EPERM;
  *     flock and POSIX record locks answer "got it" without locking;
@@ -235,7 +235,7 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
     case 73: FD(a0); RET(0);                                                                         /* flock */
     case 91: FD(a0); r = vfs_chmod_ino(rc.ino, (uint32_t) a1 & 07777); if (r == 0) PV_NOTIFY_FD(PVN_ATTRIB, (int) a0, rc.ino); RET(r);
     case 93: FD(a0); r = vfs_chown_ino(rc.ino, (uint32_t) a1, (uint32_t) a2); if (r == 0) PV_NOTIFY_FD(PVN_ATTRIB, (int) a0, rc.ino); RET(r);
-    case 5:  { FD(a0); u8 *o = (u8*) a1; if ((r = img_stat(rc.ino, &st)) < 0) RET(r); vfs_fill_stat(o, &st); RET(0); }
+    case 5:  { FD(a0); u8 *o = (u8*) a1; wm_stat(rc.ino); if ((r = img_stat(rc.ino, &st)) < 0) RET(r); vfs_fill_stat(o, &st); RET(0); }
     case 138: FD(a0); RET(pis_fill_statfs((u8*) a1));
     case 72: { FD(a0); int h; r = pis_fcntl((int) a0, a1, a2, &rc, &h); if (h) RET(r); return 0; }
     case 16: FD(a0);                                                                                 /* ioctl on an image file */
@@ -302,7 +302,7 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
         long x = 0, m = -1; int wmd = 0, shared = 0; uint32_t wg = 0;
         if (shw || wm_on()) {
             m = wm_open(rc.ino, &st, shw, &wg);
-            if (m >= 0) wmd = 1; else if (shw) RET(m == -ENOENT ? -ENODEV : m);
+            if (m >= 0) { wmd = 1; wm_name(rc.ino, wg, gp, gl); } else if (shw) RET(m == -ENOENT ? -ENODEV : m);   /* gp: /proc/<pid>/maps shows it */
         }
         if (!wmd) { m = pis_cached(&rc, &st, gp, gl); shared = m >= 0; }
         for (;;) {
@@ -339,10 +339,10 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
     /* ---- stat family (the path is canonical: its last symlink is resolved already when the call follows) */
     case 4: case 6: { PATH(AT_FDCWD, a0, n == 4, 0); if ((r = vfs_stat(IMG_ROOT, gc, 0, &st)) < 0 && (r != -ENOENT || sock_mirror_stat(gc, &st) < 0)) RET(r); vfs_fill_stat((u8*) a1, &st); RET(0); }
     case 262: {
-        if (!a1 || !*(const char*) a1) { if (!(a3 & 0x1000)) return 0; FD(a0); if ((r = img_stat(rc.ino, &st)) < 0) RET(r); vfs_fill_stat((u8*) a2, &st); RET(0); }
+        if (!a1 || !*(const char*) a1) { if (!(a3 & 0x1000)) return 0; FD(a0); wm_stat(rc.ino); if ((r = img_stat(rc.ino, &st)) < 0) RET(r); vfs_fill_stat((u8*) a2, &st); RET(0); }
         PATH(a0, a1, !(a3 & 0x100), 0); if ((r = vfs_stat(IMG_ROOT, gc, 0, &st)) < 0 && (r != -ENOENT || sock_mirror_stat(gc, &st) < 0)) RET(r); vfs_fill_stat((u8*) a2, &st); RET(0); }
     case 332: {
-        if (!a1 || !*(const char*) a1) { if (!(a2 & 0x1000)) return 0; FD(a0); if ((r = img_stat(rc.ino, &st)) < 0) RET(r); vfs_fill_statx((u8*) a4, &st); RET(0); }
+        if (!a1 || !*(const char*) a1) { if (!(a2 & 0x1000)) return 0; FD(a0); wm_stat(rc.ino); if ((r = img_stat(rc.ino, &st)) < 0) RET(r); vfs_fill_statx((u8*) a4, &st); RET(0); }
         PATH(a0, a1, !(a2 & 0x100), 0); if ((r = vfs_stat(IMG_ROOT, gc, 0, &st)) < 0 && (r != -ENOENT || sock_mirror_stat(gc, &st) < 0)) RET(r); vfs_fill_statx((u8*) a4, &st); RET(0); }
     case 21: case 269: case 439: {
         u64 md = n == 21 ? a1 : a2, fl = n == 439 ? a3 : 0; long dfd = n == 21 ? AT_FDCWD : (long) a0; const char *p = (const char*) (n == 21 ? a0 : a1);
