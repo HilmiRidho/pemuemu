@@ -354,7 +354,9 @@ static long gsys(CPU*c, int*noset) {
     case 329: if ((int) a3 != -1) return -EINVAL;                                                            /* pkey_mprotect(addr, len, prot, -1) is mprotect */
               r = hs(HOP_mprotect, (long) a0, (long) a1, (long) a2, 0, 0, 0);
               return r;
-    case 334: return -ENOSYS;                                                                                /* rseq: glibc and others fall back (seccomp is answered by sc_call) */
+    /* rseq: an emulator cannot restart a critical section on preemption, so claiming it would corrupt per-CPU data.  ENOSYS makes glibc and others fall back.
+     * Every thread of every glibc program asks, and nothing is wrong with that: not written to .pemu/pemu.log (seccomp is answered by sc_call). */
+    case 334: log_noted = 1; return -ENOSYS;
     /* io_uring: its OPENAT / STATX / UNLINKAT / RENAMEAT / MKDIRAT / SYMLINKAT / LINKAT / BIND / CONNECT operations carry guest
      * paths that the KERNEL resolves later, asynchronously, from the submission ring - pemu never sees them, so they would act on the
      * HOST file system, outside the rootfs (reproduced: open() read the rootfs file, an io_uring OPENAT of the same path read the host's).

@@ -126,12 +126,12 @@
 #endif
 #endif
 
-#ifdef SYS_close_range
 #ifdef PEMU_HOP_SCRAMBLE
 #define HOP_close_range (PEMU_HOP_BASE + 14)
-#else
+#elif defined(SYS_close_range)
 #define HOP_close_range SYS_close_range
-#endif
+#else
+#define HOP_close_range 436      /* the host's headers predate it */
 #endif
 
 #ifdef SYS_connect
@@ -2101,6 +2101,8 @@ static const int hop_tab[PEMU_HOP_N] = {
 #endif
 #ifdef SYS_close_range
     [14] = SYS_close_range,
+#else
+    [14] = 436,
 #endif
 #ifdef SYS_connect
     [15] = SYS_connect,

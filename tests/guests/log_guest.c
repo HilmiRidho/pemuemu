@@ -1,10 +1,10 @@
 /* Freestanding guest used by tests/integration/log.sh (x86_64 under `pemu`; raw syscalls, no libc).  SPDX-License-Identifier: Apache-2.0
  * It does things pemu must write down in .pemu/pemu.log, and prints nothing: the log must never reach the guest's stdout / stderr.
- *   argv[1] absent : unsupported syscall (6 times), rseq (ENOSYS), ptrace (refused), unshare(CLONE_NEWNS) (refused), then exit 0
+ *   argv[1] absent : unsupported syscall (6 times), rseq (ENOSYS, not logged), io_uring_setup (logged ENOSYS inside a rootfs), ptrace (refused), unshare(CLONE_NEWNS) (refused), then exit 0
  *   argv[1] "ill"  : an instruction pemu does not implement (SIGILL)
  *   argv[1] "exec" : execve itself with HOME changed to a directory that must not be used, then behave as with no argument */
 typedef unsigned long u64; typedef long i64;
-enum { S_exit = 231, S_ptrace = 101, S_unshare = 272, S_rseq = 334, S_execve = 59 };
+enum { S_exit = 231, S_ptrace = 101, S_unshare = 272, S_rseq = 334, S_io_uring_setup = 425, S_execve = 59 };
 static i64 sc(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
     register i64 r10 __asm__("r10") = d, r8 __asm__("r8") = e, r9 __asm__("r9") = f;
     i64 ret;
@@ -22,7 +22,8 @@ void core_main(u64 *sp) {
         sc(S_exit, 99, 0, 0, 0, 0, 0);
     }
     for (int i = 0; i < 6; i++) sc(1000, 1, 2, 3, 0, 0, 0);        /* no such syscall in any ABI: unsupported-syscall, x6 */
-    sc(S_rseq, 0, 0, 0, 0, 0, 0);                                  /* answered ENOSYS on purpose */
+    sc(S_rseq, 0, 0, 0, 0, 0, 0);                                  /* answered ENOSYS on purpose, expected of every program: not logged */
+    sc(S_io_uring_setup, 0, 0, 0, 0, 0, 0);                        /* inside a rootfs: declined with ENOSYS, logged */
     sc(S_ptrace, 16, 0x7ffffff0, 0, 0, 0, 0);                      /* refused (a pid that cannot exist, in case the refusal were missing) */
     sc(S_unshare, 0x20000 | 1, 0, 0, 0, 0, 0);                     /* CLONE_NEWNS | an invalid bit: refused before the host sees it */
     sc(S_exit, 0, 0, 0, 0, 0, 0);

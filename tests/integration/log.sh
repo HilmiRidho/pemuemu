@@ -24,7 +24,7 @@ run() {   # target emulator
     chk "$L" ' unsupported-syscall: syscall 1000 (?) has no implementation' "$2 unsupported syscall"
     chk "$L" ' unsupported-syscall: repeated x6: syscall 1000' "$2 repeated summary"
     [ "$(grep -c ' unsupported-syscall: syscall 1000' "$L")" = 1 ] || { echo "log $2: FAILED, the repeated syscall was written more than once"; rc=1; }
-    chk "$L" ' enosys: syscall [0-9]* (rseq) answered ENOSYS' "$2 rseq"
+    if grep -q '(rseq)' "$L"; then echo "log $2: FAILED, rseq was written to the log"; rc=1; fi
     chk "$L" ' refused: syscall [0-9]* (ptrace): refused on purpose' "$2 ptrace"
     chk "$L" ' refused: syscall [0-9]* (unshare): new namespace refused' "$2 unshare"
     chk "$L" "pid=[0-9]* \[guest-$2\]" "$2 program name"
@@ -43,6 +43,8 @@ run() {   # target emulator
     [ ! -s "$T/rfout-$2" ] || { echo "log $2: FAILED, output inside the rootfs:"; cat "$T/rfout-$2"; rc=1; }
     [ -z "$(find "$T/img-$2" -name 'pemu.log*')" ] || { echo "log $2: FAILED, a log file next to the rootfs image"; rc=1; }
     [ "$(grep -c ' unsupported-syscall: syscall 1000' "$L")" = 2 ] || { echo "log $2: FAILED, the rootfs run did not add its line"; rc=1; }
+    chk "$L" ' enosys: syscall [0-9]* (io_uring_setup): ' "$2 enosys inside the rootfs"
+    if grep -q '(rseq)' "$L"; then echo "log $2: FAILED, rseq was written to the log (rootfs run)"; rc=1; fi
     # a guest that changes HOME (execve with another environment) cannot move the log: the re-exec'd pemu is told the first one's path
     HOME=$H timeout 60 "$B/$2" "$g" exec > "$T/xout-$2" 2>&1 || { echo "log $2: the execve run failed"; rc=1; }
     [ ! -e /nonexistent-log-home ] || { echo "log $2: FAILED, the log followed the guest's HOME"; rc=1; }

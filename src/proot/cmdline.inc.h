@@ -185,6 +185,7 @@ static int core_finish(void) {
         if (core_l2s) { core_l2s = 0; core_note(PEMU_INFO, "--link2symlink ignored: an image has real hard links"); }
     }
     core_on = 1;
+    if (core_reexec) lk_adopt();                              /* image rootfs: the locks of the image that exec'd this one (image_lock.inc.h) */
     if (core_reexec && fuse_bl && fuse_tab_open(0) < 0) { fuse_bl = 0; fuse_base[0] = 0; }
     if (!core_reexec) fuse_init_base();                         /* FUSE caches of this session: <tmp>/.pemu-fuse-<uid>-<pid>, removed by the launching pemu at the end */
     if (!core_reexec) {

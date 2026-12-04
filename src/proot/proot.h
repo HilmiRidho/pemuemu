@@ -79,6 +79,7 @@ static void wm_stat(uint32_t ino);
 #include "image_rootfs.inc.h"       /* image rootfs: path walk through the image, session lock, mount points */
 #include "image_notify.inc.h"       /* inotify for the image rootfs: watch table, instances (sockets), events (needs image_vfs and image_rootfs) */
 #include "image_wmap.inc.h"         /* writable MAP_SHARED of an image file: a shared map file, written back to the image (needs image_vfs and image_rootfs) */
+#include "image_lock.inc.h"        /* flock and fcntl record locks on image files, taken by the host on one lock file per inode (needs image_vfs and image_rootfs) */
 #include "link2symlink.inc.h"
 #include "path.inc.h"
 #include "secure_walk.inc.h"

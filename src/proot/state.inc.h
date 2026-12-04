@@ -65,7 +65,8 @@ static void log_error(const char *fmt, ...) __attribute__((format(printf, 1, 2))
 static void img_atfork_child(void);                      /* extfs.inc.h */
 static void fuse_atfork_child(void);                     /* fuse.inc.h */
 static void sysv_atfork_child(void);                     /* shm.inc.h */
-static void atfork_child(void) { core_lk = 0; privlk = 0; ownlk = 0; fdclk = 0; core_seq += core_seq & 1u; log_atfork_child(); img_atfork_child(); fuse_atfork_child(); sysv_atfork_child(); }
+static void lk_atfork_child(void);                       /* image_lock.inc.h */
+static void atfork_child(void) { core_lk = 0; privlk = 0; ownlk = 0; fdclk = 0; core_seq += core_seq & 1u; log_atfork_child(); img_atfork_child(); fuse_atfork_child(); sysv_atfork_child(); lk_atfork_child(); }
 static void uts_string(char *o, size_t sz);
 
 /* proot's note(): "<tool> warning: ..." / "<tool> error: ..." / "<tool> info: ..."; -v -1 keeps only errors */

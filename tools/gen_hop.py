@@ -19,7 +19,7 @@ TOKEN = re.compile(r"\bHOP_([a-z0-9_]+)\b")
 # Syscalls newer than an old libc's headers (glibc < 2.35 has no SYS_fchmodat2 ...).  Their numbers are the same on every architecture (the common
 # table from 424 on), so the Linux backend can name them itself.  Without this entry the name exists only when the host's header has it.
 # Keep this list short and only add a number that is the same on x86_64 and aarch64.
-FALLBACK = {"fchmodat2": 452, "io_uring_enter": 426, "io_uring_register": 427, "io_uring_setup": 425}
+FALLBACK = {"close_range": 436, "fchmodat2": 452, "io_uring_enter": 426, "io_uring_register": 427, "io_uring_setup": 425}
 
 
 def names(root):

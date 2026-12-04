@@ -14,7 +14,7 @@
  *     on the file see each other, and the stores reach the image at msync / munmap / fsync / exit (more than WM_NSLOT such files at a time: ENODEV);
  *   - extended attributes: user.*, trusted.*, security.* are kept in the ext2 EA block (extfs.inc.h); system.* (POSIX ACLs) is ENODATA / EOPNOTSUPP;
  *     inotify works on the image (image_notify.inc.h: an instance is a socket, pemu says what it changes); mknod of a device by a non-fake root: EPERM;
- *     flock and POSIX record locks answer "got it" without locking;
+ *     flock, POSIX record locks and OFD locks are real: the host takes them on a lock file per inode (image_lock.inc.h);
  *   - O_TMPFILE works (an unnamed file; linkat with AT_EMPTY_PATH or /proc/self/fd/N names it); fallocate PUNCH_HOLE / ZERO_RANGE free blocks, plain
  *     fallocate and KEEP_SIZE only move the size; SEEK_DATA / SEEK_HOLE read the block map; FS_IOC_GETFLAGS / SETFLAGS (chattr +i / +a are enforced);
  *   - no permission checks beyond what the guest's own ids give: the image is the guest's file system and the host user owns the file. */
@@ -195,10 +195,7 @@ static long pis_fcntl(long fd, u64 cmd, u64 arg, const struct vfs_rec *rc, int *
         hs(HOP_pwrite64, fd, (long) &nf, 4, (long) offsetof(struct vfs_rec, flags), 0, 0);
         return 0;
     }
-    /* POSIX record locks (apt, dpkg, useradd/lckpwdf): the memfd under the fd is private to each open, so a host lock would only fail (EACCES) or
-     * mean nothing.  Like flock below, answer "got it": F_SETLK / F_SETLKW / F_OFD_SETLK(W) succeed, F_GETLK / F_OFD_GETLK report "no conflict". */
-    if (cmd == 6 || cmd == 7 || cmd == 37 || cmd == 38) return 0;
-    if (cmd == 5 || cmd == 36) { short t = 2 /* F_UNLCK */; return guest_copy(1, (void*) arg, &t, 2) < 0 ? -EFAULT : 0; }
+    if (cmd == 5 || cmd == 6 || cmd == 7 || cmd == 36 || cmd == 37 || cmd == 38) return lk_fcntl((int) fd, rc, (int) cmd, (void*) arg);   /* record locks (apt, dpkg, SQLite): image_lock.inc.h */
     *handled = 0; return 0;
 }
 
@@ -232,7 +229,17 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
               RET(r);
     case 74: case 75: case 277: FD(a0); wm_sync(rc.ino); (void) img_fsync(); RET(0);        /* fsync, fdatasync, syncfs: the stores of a shared map reach the image first */
     case 221: case 187: FD(a0); RET(0);                                                              /* fadvise64, readahead */
-    case 73: FD(a0); RET(0);                                                                         /* flock */
+    case 73: FD(a0); RET(lk_flock((int) a0, &rc, (int) a1));                                         /* flock (image_lock.inc.h) */
+    /* descriptors that go away take their locks with them; the host does the call itself afterwards (return 0) */
+    case 33: case 292:
+        if (!lk_any() || a0 == a1 || (n == 292 && (a2 & ~(u64) 02000000 /* the guest's O_CLOEXEC */))) return 0;
+        r = lk_dup_onto((int) a0, (int) a1); if (r) RET(r);
+        return 0;
+#ifdef HOP_close_range
+    case 436:
+        if (!lk_any() || (u32) a0 > (u32) a1 || (a2 & ~2ULL /* CLOSE_RANGE_UNSHARE; CLOEXEC closes nothing now */)) return 0;
+        RET(lk_close_range((u32) a0, (u32) a1, (u32) a2));
+#endif
     case 91: FD(a0); r = vfs_chmod_ino(rc.ino, (uint32_t) a1 & 07777); if (r == 0) PV_NOTIFY_FD(PVN_ATTRIB, (int) a0, rc.ino); RET(r);
     case 93: FD(a0); r = vfs_chown_ino(rc.ino, (uint32_t) a1, (uint32_t) a2); if (r == 0) PV_NOTIFY_FD(PVN_ATTRIB, (int) a0, rc.ino); RET(r);
     case 5:  { FD(a0); u8 *o = (u8*) a1; wm_stat(rc.ino); if ((r = img_stat(rc.ino, &st)) < 0) RET(r); vfs_fill_stat(o, &st); RET(0); }
@@ -442,7 +449,8 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
     case 255: { uint32_t ip, is; if (!pn_fd_inst((long) (int) a0, &ip, &is)) return 0; RET(pn_rm((long) (int) a0, (int32_t) a1)); }
     /* close: the file of a descriptor that was open for writing is complete (IN_CLOSE_WRITE), any other one is IN_CLOSE_NOWRITE (O_PATH: none).
      * The kernel closes it afterwards (return 0); only asked when somebody watches */
-    case 3:   if (!pn_on()) return 0;
+    case 3:   if (lk_any() && (r = lk_close((int) a0)) != 0) RET(r);
+              if (!pn_on()) return 0;
               FD(a0); if (rc.flags & PV_OPATH) return 0;
               if ((rc.flags & PV_OACC) != O_RDONLY) PV_NOTIFY_FD(PVN_CLOSE_WRITE, (int) a0, rc.ino);
               else { struct img_st cst; PV_NOTIFY_FD(PVN_CLOSE_NOWRITE | (img_stat(rc.ino, &cst) == 0 && S_ISDIR(cst.mode) ? PVN_ISDIR : 0), (int) a0, rc.ino); }

@@ -64,10 +64,12 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
     if (g_jit_on) jit_atfork(0);                  /* no other thread may hold the JIT lock across the fork */
 #endif
     int svlk = sysv_fork_prepare();                 /* System V IPC: the table stays locked until the child's records are in (shm.inc.h) */
+    lk_fork_prepare();                              /* image rootfs: parent and child share the lock descriptors (image_lock.inc.h) */
     long pid = host_fork(); int fe = errno;
 #ifdef HAVE_JIT
     if (g_jit_on) jit_atfork(pid == 0 ? 2 : 1);
 #endif
+    if (pid != 0) lk_fork_done();
     if (pid != 0) sysv_fork_end(svlk, pid);         /* the parent: records for the child (or just the unlock when the fork failed) */
     if (pid < 0) return -fe;
     if (pid == 0) {
