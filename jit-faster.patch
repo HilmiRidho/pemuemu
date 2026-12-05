@@ -1,0 +1,271 @@
+diff -ruN /tmp/orig_tree/src/guest/x86_64/cpu/cpu.inc.h pemuemu-main/src/guest/x86_64/cpu/cpu.inc.h
+--- /tmp/orig_tree/src/guest/x86_64/cpu/cpu.inc.h	2026-12-05 06:41:49.077137942 +0000
++++ pemuemu-main/src/guest/x86_64/cpu/cpu.inc.h	2026-12-05 06:47:37.743450044 +0000
+@@ -75,7 +75,8 @@
+ #define DF_ 0x400
+ #define OF_ 0x800
+ 
+-#define RSB_N 256                                      /* the JIT indexes the ring with the low 8 bits of a free-running counter (add ..., uxtb #4): keep it 256 */
++#define RSB_BITS 9
++#define RSB_N (1 << RSB_BITS)                          /* JIT return stack buffer slots: indexed by (guest rsp >> 4) when rsp is pinned (8 KB of stack), else by the low 8 bits of a free-running counter (add ..., uxtb #4: only the first 256 are used) */
+ typedef struct {
+     u64 r[16];
+     u64 rip, rf, fs, gs;
+@@ -84,13 +85,13 @@
+     u64 patch;                                        /* JIT: chain patch site left by an exit stub (bit 0: it is a bl); 1 = interpret one instruction */
+     u64 jpp, jic;                                     /* JIT: the running thread's pending-event word and inline cache, stored at every entry into the cache (they used to live in host registers) */
+     volatile u64 pw;                                  /* events for the thread that runs this CPU (signals, bit 0 = leave the JIT cache). The JIT polls it with one load off x28 */
+-    u64 rsbi; u64 rsb[RSB_N][2];                      /* JIT return stack buffer: ring of (guest return address, host continuation) pairs, filled by call, checked by ret */
+-    u64 mm[8];                                        /* MMX registers (kept apart from the x87 stack they alias on real hardware) */
+-    V x[16] __attribute__((aligned(16)));
+-    u32 mxcsr; u16 fcw, fsw;
+-    long double st[8]; int top;
++    u32 mxcsr; u16 fcw, fsw; int top;                 /* (small fields first: the JIT reaches fcw with a halfword immediate, 8190 bytes at most, so nothing big may sit before them) */
+     u8 ftw;                                           /* x87 abridged tag word: bit n = physical register n is not empty (0 after reset = all empty) */
+     u64 jscr[2];                                      /* JIT: scratch for the helpers that return their result and their flags in two steps (shld / shrd) */
++    u64 rsbi; u64 rsb[RSB_N][2];                      /* JIT return stack buffer: (guest return address, host continuation) pairs, filled by call, checked by ret. OFF_RSB must stay below 512 (ldp immediate) */
++    u64 mm[8];                                        /* MMX registers (kept apart from the x87 stack they alias on real hardware) */
++    V x[16] __attribute__((aligned(16)));
++    long double st[8];
+ } CPU;
+ 
+ static CPU cpu;
+diff -ruN /tmp/orig_tree/src/jit/x86_64-aarch64/codegen.inc.h pemuemu-main/src/jit/x86_64-aarch64/codegen.inc.h
+--- /tmp/orig_tree/src/jit/x86_64-aarch64/codegen.inc.h	2026-12-05 06:41:49.077397316 +0000
++++ pemuemu-main/src/jit/x86_64-aarch64/codegen.inc.h	2026-12-05 06:50:38.793672570 +0000
+@@ -338,26 +338,42 @@
+ enum { JS_SIDE, JS_CALL, JS_IND };
+ typedef struct { int kind; u32 *br[2]; u64 from, target; int fpend, fkind, fsz, live; typeof(fl) fls; } JStub;
+ static JStub jstub[2 * JMAXI]; static int jnstub;
+-static void jx_ret(void) {                              /* guest return address in x0: predicted by the return stack buffer, then the inline cache */
++/* Return stack buffer, indexed by the guest stack pointer instead of a free-running counter: the entry of a call is slot (rsp >> 4) & (RSB_N - 1) of the rsp the call leaves
++ * (the address of the pushed return address), and the matching ret finds the same rsp before it pops. A call costs ubfx + add + stp (no counter load, increment and store),
++ * a ret ubfx + add + ldp + cmp; there is no counter to restore after a miss, and longjmp / setjmp, calls that are not inline and a stack that is switched all just miss
++ * (the guest return address is always compared) instead of shifting every ret below them. Used only while guest rsp is pinned. */
++static inline int jrsb_sp(void) { return (g_jopt & JOPT_RSB) ? pin(RSP) : -1; }
++static void jrsb_slot(int hs) { a_bfm(1, 0, 3, hs, 4, 3 + RSB_BITS); a_addsh(3, RCPU, 3, 4); }     /* x3 = &rsb[(rsp >> 4) & (RSB_N - 1)] */
++static void jx_ret(int slot3) {                         /* guest return address in x0; slot3: x3 already holds the slot (taken before rsp was popped) */
+     if (!(g_jopt & JOPT_RSB)) { jx_indirect(); return; }
+-    /* The ring is indexed by the low 8 bits of a free-running counter (add ..., uxtb #4), so there is no mask to apply. A hit returns at once without polling: every
+-     * loop has a backward branch or an indirect jump, which poll, and a pending signal is seen there. A miss goes through jx_indirect, which polls. */
++    /* A hit returns at once without polling: every loop has a backward branch or an indirect jump, which poll, and a pending signal is seen there. A miss goes through jx_indirect, which polls. */
++    if (slot3) {
++        a_ldp(4, 30, 3, OFF_RSB);
++        a_addsub(1, 1, 1, 31, 4, 0);                   /* cmp x4, x0 */
++        u32 *s2 = a_bcond_fwd(1);
++        a_ret();                                       /* host ret: the CPU's own return predictor follows the bl of the call */
++        jpatch19(s2);
++        jx_indirect();
++        return;
++    }
++    /* guest rsp not pinned: the old counter scheme (pairs with jrsb_push's) */
+     c_ld(2, OFF_RSBI); a_addi(1, 2, 2, 1, 0); c_st(2, OFF_RSBI);
+     a_addx(3, RCPU, 2, 0, 4); a_ldp(4, 30, 3, OFF_RSB);
+     a_addsub(1, 1, 1, 31, 4, 0);                       /* cmp x4, x0 */
+     u32 *s2 = a_bcond_fwd(1);
+-    a_ret();                                           /* host ret: the CPU's own return predictor follows the bl of the call */
++    a_ret();
+     jpatch19(s2);
+-    a_addi(0, 2, 2, 1, 0); c_st(2, OFF_RSBI);          /* a miss: put the entry back, so a ret whose call pushed nothing (a call that is not inline) does not shift every ret below it */
++    a_addi(0, 2, 2, 1, 0); c_st(2, OFF_RSBI);          /* a miss: put the entry back, so a ret whose call pushed nothing does not shift every ret below it */
+     jx_indirect();
+ }
+ static void jrsb_push(u64 retaddr, u32 **adrsite, int x0_has_ret) {    /* uses x2-x5; *adrsite = adr of the host continuation, patched by the caller; x0_has_ret: 1 = x0 already holds retaddr, 2 = x4 does */
+-    c_ld(2, OFF_RSBI); a_addx(3, RCPU, 2, 0, 4);
++    int hs = jrsb_sp();
++    if (hs >= 0) jrsb_slot(hs); else { c_ld(2, OFF_RSBI); a_addx(3, RCPU, 2, 0, 4); }
+     if (x0_has_ret == 2) { }                            /* the caller left the return address in x4 */
+     else if (x0_has_ret) a_mov(4, 0); else a_movia(4, retaddr);
+     *adrsite = jcur; E(0);
+     a_stp(4, 5, 3, OFF_RSB);
+-    a_addi(0, 2, 2, 1, 0); c_st(2, OFF_RSBI);
++    if (hs < 0) { a_addi(0, 2, 2, 1, 0); c_st(2, OFF_RSBI); }
+ }
+ static void jstub_add(int kind, u32 *b0, u32 *b1, u64 from, u64 target, int live) {
+     JStub *t = &jstub[jnstub++]; t->kind = kind; t->br[0] = b0; t->br[1] = b1; t->from = from; t->target = target; t->live = live;
+@@ -700,9 +716,13 @@
+         else j_callabs((void*) jh_hci);
+         fl.nz = 0;
+         break; }
+-    case JO_FCW:                                         /* fldcw (t = 0): fcw = [m16]; fnstcw (t = 1): [m16] = fcw. A faulting load leaves fcw unchanged, as in x87() */
++    case JO_FCW:                                         /* (t = 2, 3: ldmxcsr / stmxcsr, below) fldcw (t = 0): fcw = [m16]; fnstcw (t = 1): [m16] = fcw. A faulting load leaves fcw unchanged, as in x87() */
+         fl_flush(j->lvb); j_ea(j, &rb, &off);
+-        if (j->t) { a_ldst_u(1, 1, 0, RCPU, OFF_FCW); m_st(2, 0, rb, off); }
++        if (j->t >= 2) {                                 /* ldmxcsr (t = 2) / stmxcsr (t = 3): the same with the 32-bit mxcsr; a faulting load leaves it unchanged */
++            if (j->t == 3) { a_ldst_u(2, 1, 0, RCPU, OFF_MXCSR); m_st(4, 0, rb, off); }
++            else { m_ld(4, 0, 0, 0, rb, off); a_ldst_u(2, 0, 0, RCPU, OFF_MXCSR); }
++        }
++        else if (j->t) { a_ldst_u(1, 1, 0, RCPU, OFF_FCW); m_st(2, 0, rb, off); }
+         else { m_ld(2, 0, 0, 0, rb, off); a_ldst_u(1, 0, 0, RCPU, OFF_FCW); }
+         break;
+     case JO_SYSI: fl_flush(j->lvb); j_hc(j, (void*) jh_sysi, j->t); break;
+@@ -1432,14 +1452,15 @@
+     case JO_RET:
+         fl_flush(j->lvb);
+         if (pin(RSP) >= 0) {
+-            int hs = pin(RSP);
++            int hs = pin(RSP), sl = jrsb_sp() >= 0;
++            if (sl) jrsb_slot(hs);                       /* the slot of the call that pushed this address: from rsp before the pop */
+             j_pop(0);                                    /* ldr x0, [rsp], #8 when the guest has one thread */
+             if (j->imm) { a_movi(2, j->imm); a_addsh(hs, hs, 2, 0); }
+-            jx_ret(); return 1;
++            jx_ret(sl); return 1;
+         }
+         c_ld(1, OFF_R(RSP)); m_ld(8, 0, 0, 0, 1, 0); a_addi(0, 1, 1, 8, 0);
+         if (j->imm) { a_movi(2, j->imm); a_addsh(1, 1, 2, 0); }
+-        c_st(1, OFF_R(RSP)); jx_ret(); return 1;
++        c_st(1, OFF_R(RSP)); jx_ret(0); return 1;
+     case JO_JMPI: case JO_CALLI:
+         fl_flush(j->lvb);
+         if (j->at == OT_MEM) { j_ea_x(j, 8, &rb, &off); m_ld(8, 0, 0, 0, rb, off); } else g_ld(0, j->ar, 8, 0);
+diff -ruN /tmp/orig_tree/src/jit/x86_64-aarch64/decode.inc.h pemuemu-main/src/jit/x86_64-aarch64/decode.inc.h
+--- /tmp/orig_tree/src/jit/x86_64-aarch64/decode.inc.h	2026-12-05 06:41:49.077422369 +0000
++++ pemuemu-main/src/jit/x86_64-aarch64/decode.inc.h	2026-12-05 06:50:38.793285711 +0000
+@@ -373,6 +373,11 @@
+             j->op = JO_SHD; j->sz = (u8) opsz; j->t = (u8)(o2 >= 0xAC); SETRM(m, 0); j->bt = OT_REG; j->br = (u8) m.reg;
+             if (o2 & 1) j->cnt = 2; else j->imm = (u8) *p++ & (opsz == 8 ? 63 : 31);
+             break;
++        case 0xAE: {                                         /* ldmxcsr m32 (/2) / stmxcsr m32 (/3): a word between memory and mxcsr (the emulator keeps no more than the value, see jh_hci) */
++            int ext = (*p >> 3) & 7;
++            if (!(g_jopt & JOPT_X87) || (ext != 2 && ext != 3) || p66 || pf3 || pf2) FB();
++            jmodrm(&p, j, &m, 0); if (BADM(m) || !m.ismem) FB();
++            j->op = JO_FCW; j->t = (u8)(2 + (ext == 3)); SETRM(m, 0); break; }
+         case 0xA2: case 0x31:                                /* cpuid, rdtsc: touch rax rbx rcx rdx only, no flags, no memory */
+             if (!(g_jopt & JOPT_HC) || lock) FB();
+             j->op = JO_SYSI; j->t = o2 == 0xA2 ? 0 : 1; break;
+diff -ruN /tmp/orig_tree/src/jit/x86_64-aarch64/tcg_target.inc.h pemuemu-main/src/jit/x86_64-aarch64/tcg_target.inc.h
+--- /tmp/orig_tree/src/jit/x86_64-aarch64/tcg_target.inc.h	2026-12-05 06:41:49.077476861 +0000
++++ pemuemu-main/src/jit/x86_64-aarch64/tcg_target.inc.h	2026-12-05 06:50:38.793844882 +0000
+@@ -75,8 +75,10 @@
+ #define OFF_PATCH  ((u32) offsetof(CPU, patch))
+ _Static_assert(offsetof(CPU, lr) == offsetof(CPU, la) + 16 && offsetof(CPU, lmeta) == offsetof(CPU, lr) + 8, "fl_spill stores lr and lmeta with one stp");
+ #define OFF_FCW    ((u32) offsetof(CPU, fcw))
++#define OFF_MXCSR  ((u32) offsetof(CPU, mxcsr))
+ #define OFF_RSBI   ((u32) offsetof(CPU, rsbi))
+ #define OFF_RSB    ((int) offsetof(CPU, rsb))      /* must stay below 512: ldp/stp immediate */
++_Static_assert(offsetof(CPU, rsb) <= 504 && offsetof(CPU, fcw) < 8190 && offsetof(CPU, mxcsr) < 16380 && offsetof(CPU, jscr) <= 504, "CPU field offsets the JIT reaches with immediates");
+ 
+ typedef struct { u64 pc; u32 *code; } JEnt;
+ static u32 *jbase, *jcur, *jlim, *jenter, *jepi;
+diff -ruN /tmp/orig_tree/tests/guests/jit_mxcsr.c pemuemu-main/tests/guests/jit_mxcsr.c
+--- /tmp/orig_tree/tests/guests/jit_mxcsr.c	1970-01-01 00:00:00.000000000 +0000
++++ pemuemu-main/tests/guests/jit_mxcsr.c	2026-12-05 06:50:38.792874779 +0000
+@@ -0,0 +1,84 @@
++/* tests/guests/jit_mxcsr.c - ldmxcsr m32 / stmxcsr m32 (guest for tests/integration/jit_embed.sh).
++ * The JIT turns them into a word load and store against the CPU struct (JO_FCW, t = 2 / 3). Every addressing form (base, base+disp8/disp32, base+index*scale+disp, rip-relative),
++ * pinned registers as base and as index, the value read back after each ldmxcsr, exactly four bytes written by stmxcsr, and a faulting access (mxcsr must not change on a faulting
++ * ldmxcsr; a faulting stmxcsr stores nothing). Only values the hardware accepts are loaded (no reserved bits), so the native run is the reference.
++ * SPDX-License-Identifier: Apache-2.0 */
++#define _GNU_SOURCE
++#include <stdio.h>
++#include <stdint.h>
++#include <string.h>
++#include <signal.h>
++#include <setjmp.h>
++typedef uint32_t u32; typedef uint64_t u64;
++static u32 g_w __attribute__((aligned(16)));
++static u32 buf[64] __attribute__((aligned(16)));
++static const u32 vals[] = { 0x1F80, 0x1F00, 0x3F80, 0x5F80, 0x7F80, 0x9F80, 0x1FC0, 0x1D80, 0x1E80, 0x1B80, 0x1380, 0x0380, 0x0000 + 0x1F80, 0x1FFF, 0xFFBF & 0xFFFF };
++#define NV ((int)(sizeof vals / sizeof vals[0]))
++static u32 get(void) { u32 v; __asm__ volatile("stmxcsr %0" : "=m"(v)); return v; }
++static void set(u32 v) { __asm__ volatile("ldmxcsr %0" : : "m"(v)); }
++static void show(const char *tag, u32 v) { printf("%s %08x\n", tag, v); }
++
++static __attribute__((noinline)) void st_base(u32 *p) { __asm__ volatile("stmxcsr (%0)" : : "r"(p) : "memory"); }
++static __attribute__((noinline)) void st_d8(u32 *p) { __asm__ volatile("stmxcsr 12(%0)" : : "r"(p) : "memory"); }
++static __attribute__((noinline)) void st_d32(u32 *p) { __asm__ volatile("stmxcsr 0x100(%0)" : : "r"(p) : "memory"); }
++static __attribute__((noinline)) void st_neg(u32 *p) { __asm__ volatile("stmxcsr -16(%0)" : : "r"(p) : "memory"); }
++static __attribute__((noinline)) void st_idx(u32 *p, u64 i) { __asm__ volatile("stmxcsr 4(%0,%1,4)" : : "r"(p), "r"(i) : "memory"); }
++static __attribute__((noinline)) void st_idx8(u32 *p, u64 i) { __asm__ volatile("stmxcsr (%0,%1,8)" : : "r"(p), "r"(i) : "memory"); }
++static __attribute__((noinline)) void st_odd(u32 *p) { __asm__ volatile("stmxcsr 2(%0)" : : "r"(p) : "memory"); }      /* unaligned */
++static __attribute__((noinline)) void st_rip(void) { __asm__ volatile("stmxcsr %0" : "=m"(g_w)); }
++static __attribute__((noinline)) void ld_base(u32 *p) { __asm__ volatile("ldmxcsr (%0)" : : "r"(p) : "memory"); }
++static __attribute__((noinline)) void ld_d8(u32 *p) { __asm__ volatile("ldmxcsr 12(%0)" : : "r"(p) : "memory"); }
++static __attribute__((noinline)) void ld_d32(u32 *p) { __asm__ volatile("ldmxcsr 0x100(%0)" : : "r"(p) : "memory"); }
++static __attribute__((noinline)) void ld_neg(u32 *p) { __asm__ volatile("ldmxcsr -16(%0)" : : "r"(p) : "memory"); }
++static __attribute__((noinline)) void ld_idx(u32 *p, u64 i) { __asm__ volatile("ldmxcsr 4(%0,%1,4)" : : "r"(p), "r"(i) : "memory"); }
++static __attribute__((noinline)) void ld_idx8(u32 *p, u64 i) { __asm__ volatile("ldmxcsr (%0,%1,8)" : : "r"(p), "r"(i) : "memory"); }
++static __attribute__((noinline)) void ld_odd(u32 *p) { __asm__ volatile("ldmxcsr 2(%0)" : : "r"(p) : "memory"); }
++static __attribute__((noinline)) void ld_rip(void) { __asm__ volatile("ldmxcsr %0" : : "m"(g_w)); }
++static __attribute__((noinline)) void st_pin(u32 *p, u64 i) {
++    __asm__ volatile("movq %0, %%rbx\n\tmovq %1, %%r12\n\tmovq %0, %%r15\n\tstmxcsr (%%rbx)\n\tstmxcsr 4(%%r12,%%rbx,1)\n\tstmxcsr 8(%%r15)\n\t" : : "r"(p), "r"(i) : "rbx", "r12", "r15", "memory");
++}
++static __attribute__((noinline)) void ld_pin(u32 *p) {
++    __asm__ volatile("movq %0, %%r13\n\tldmxcsr (%%r13)\n\tldmxcsr 4(%%r13)\n\t" : : "r"(p) : "r13", "memory");
++}
++
++static sigjmp_buf jb;
++static void onsegv(int s) { (void) s; siglongjmp(jb, 1); }
++
++int main(void) {
++    u32 sv = get();
++    show("initial", sv);
++    for (int i = 0; i < NV; i++) {
++        u32 w = vals[i];
++        buf[0] = w; ld_base(buf); show("ld_base", get());
++        set(0x1F80); buf[3] = w; ld_d8(buf); show("ld_d8", get());
++        set(0x1F80); ld_d32((u32 *) ((char *) buf - 0x100)); show("ld_d32", get());
++        set(0x1F80); ld_neg((u32 *) ((char *) buf + 16)); show("ld_neg", get());
++        set(0x1F80); buf[3] = w; ld_idx(buf, 2); show("ld_idx", get());
++        set(0x1F80); buf[4] = w; ld_idx8(buf, 2); show("ld_idx8", get());
++        set(0x1F80); { unsigned char *q = (unsigned char *) buf; memcpy(q + 2, &w, 4); ld_odd(buf); show("ld_odd", get()); }
++        set(0x1F80); g_w = w; ld_rip(); show("ld_rip", get());
++        set(w);
++        memset(buf, 0xA5, sizeof buf);
++        st_base(buf); show("st_base", buf[0]); if (buf[1] != 0xA5A5A5A5) printf("st_base wrote more than 4 bytes\n");
++        memset(buf, 0xA5, sizeof buf); st_d8(buf); show("st_d8", buf[3]); if (buf[4] != 0xA5A5A5A5 || buf[2] != 0xA5A5A5A5) printf("st_d8 wrote outside\n");
++        memset(buf, 0xA5, sizeof buf); st_d32((u32 *) ((char *) buf - 0x100)); show("st_d32", buf[0]);
++        memset(buf, 0xA5, sizeof buf); st_neg((u32 *) ((char *) buf + 16)); show("st_neg", buf[0]);
++        memset(buf, 0xA5, sizeof buf); st_idx(buf, 2); show("st_idx", buf[3]);
++        memset(buf, 0xA5, sizeof buf); st_idx8(buf, 1); show("st_idx8", buf[2]);
++        memset(buf, 0xA5, sizeof buf); st_odd(buf); { u32 t; memcpy(&t, (unsigned char *) buf + 2, 4); show("st_odd", t); }
++        g_w = 0xA5A5A5A5; st_rip(); show("st_rip", g_w);
++        memset(buf, 0xA5, sizeof buf); st_pin(buf, 4); show("st_pin0", buf[0]); show("st_pin1", buf[1]); show("st_pin2", buf[2]);
++        buf[0] = vals[(i + 1) % NV]; buf[1] = w; ld_pin(buf); show("ld_pin", get());      /* the second load wins */
++    }
++    set(sv);
++    /* a faulting load leaves mxcsr unchanged; a faulting store writes nothing */
++    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = onsegv; sa.sa_flags = SA_NODEFER; sigaction(SIGSEGV, &sa, NULL);
++    set(0x1F80 | 0x2000);
++    if (!sigsetjmp(jb, 1)) { ld_base((u32 *) 8); printf("ldmxcsr did not fault\n"); } else show("~ld_fault", get());      /* ~: whether a signal handler entry resets mxcsr is the kernel's business: interpreter and JIT must agree, native need not */
++    set(0x1F80);
++    if (!sigsetjmp(jb, 1)) { st_base((u32 *) 8); printf("stmxcsr did not fault\n"); } else printf("st_fault ok\n");
++    show("~final", get());
++    set(sv);
++    printf("done\n");
++    return 0;
++}
+diff -ruN /tmp/orig_tree/tests/integration/jit_embed.sh pemuemu-main/tests/integration/jit_embed.sh
+--- /tmp/orig_tree/tests/integration/jit_embed.sh	2026-12-05 06:41:49.078898883 +0000
++++ pemuemu-main/tests/integration/jit_embed.sh	2026-12-05 06:51:07.261852734 +0000
+@@ -20,7 +20,7 @@
+ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
+ $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
+ rc=0
+-for g in sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw; do
++for g in sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr; do
+     case $g in sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
+     if [ $g = pin ]; then
+         command -v python3 >/dev/null || { echo "jit_embed pin: python3 missing, skipping"; continue; }
+@@ -87,4 +87,9 @@
+ elif grep 'interpreter fallbacks executed' "$T/stats-seg" | grep -E ' (8c|8e) x' > /dev/null || [ "$(grep 'interpreter fallbacks executed' "$T/stats-seg" | grep -oE ' 8f x[0-9]+' | sed 's/.* x//' | head -1 | grep . || echo 0)" -gt 1 ]; then
+     grep 'interpreter fallbacks executed' "$T/stats-seg"; echo "jit_embed: pop r/m64 / mov Sreg still fall back: FAILED"; rc=1
+ else echo "jit_embed: pop r/m64 / mov r/m16,Sreg / mov Sreg,r/m16 no longer fall back: ok"; fi
++# ldmxcsr / stmxcsr are a word load / store against the CPU struct (JO_FCW, t = 2 / 3): libm's sin / log / exp / floor save and restore mxcsr on every call, so they must not run through a C helper
++if ! grep -q 'run through a C helper' "$T/stats-mxcsr"; then echo "jit_embed: no helper statistics for the mxcsr guest: FAILED"; rc=1
++elif grep 'run through a C helper' "$T/stats-mxcsr" | grep -q '\[p0 c4 ae\]'; then
++    grep 'run through a C helper' "$T/stats-mxcsr"; echo "jit_embed: ldmxcsr / stmxcsr still run through a C helper: FAILED"; rc=1
++else echo "jit_embed: ldmxcsr / stmxcsr are translated: ok"; fi
+ exit $rc
+diff -ruN /tmp/orig_tree/tests/manual/jit_hw.sh pemuemu-main/tests/manual/jit_hw.sh
+--- /tmp/orig_tree/tests/manual/jit_hw.sh	2026-12-05 06:41:49.079132483 +0000
++++ pemuemu-main/tests/manual/jit_hw.sh	2026-12-05 06:50:38.794098826 +0000
+@@ -13,7 +13,7 @@
+ mode=$1 D=$2
+ [ -n "$D" ] || { echo "usage: $0 make DIR | run DIR [PEMU]" >&2; exit 2; }
+ cd "$(dirname "$0")/../.."
+-GUESTS="sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg"
++GUESTS="sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg mxcsr"
+ case "$mode" in
+ make)
+     [ "$(uname -m)" = x86_64 ] || { echo "jit_hw make: needs an x86_64 machine" >&2; exit 2; }
