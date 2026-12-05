@@ -66,6 +66,7 @@ static void core_usage(FILE *f) {
           "      --no-root-id           do not fake root\n"
           "      --no-default-binds     do not share /dev, /proc, /sys\n"
           "      --kill-on-exit         kill leftover processes on exit\n"
+          "      --host-pids            no PID namespace: the guest sees host PIDs\n"
           "      --host-shm             /dev/shm is the host's\n"
           "      --host-ipc             System V IPC goes to the host\n"
           "      --no-uring             io_uring answers ENOSYS\n"
@@ -191,6 +192,7 @@ static int core_login(int *pargc, char ***pargv) {
     }
     const char *name = argv[2];
     int i = 3, rootid = 1, chid = 0, idroot = 1, nodef = 0, ne = 0, nb = 0, nx = 0; const char *env[64], *bind[PEMU_MAXB], *cwd = NULL;
+    int hostpids = 0;
     const char *xo[96];                                   /* options handed to the internal parser as they are */
     for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
         const char *o = argv[i], *v = NULL; int m, i0 = i;
@@ -210,6 +212,7 @@ static int core_login(int *pargc, char ***pargv) {
         else if (!strcmp(o, "--audio")) { if (nx + 1 > 96) return 2; xo[nx++] = o; aud_on = 1; }
         else if (!strcmp(o, "--no-root-id")) rootid = 0;
         else if (!strcmp(o, "--no-default-binds")) nodef = 1;
+        else if (!strcmp(o, "--host-pids")) hostpids = 1;
         else if (!strcmp(o, "-l") || !strcmp(o, "--link2symlink") || !strcmp(o, "--kill-on-exit")
                  || !strcmp(o, "--host-shm") || !strcmp(o, "--host-ipc") || !strcmp(o, "--no-uring") || !strcmp(o, "--host-uring")
                  || !strcmp(o, "-strace") || !strcmp(o, "-nojit")) { if (nx + 1 > 96) return 2; xo[nx++] = o; }
@@ -256,6 +259,7 @@ static int core_login(int *pargc, char ***pargv) {
     nv[k++] = "-w"; nv[k++] = (char*) (cwd ? cwd : (rootid && imgroot ? "/root" : "/"));
     if (rootid) nv[k++] = "--root-id";
     if (nodef) nv[k++] = "--no-default-binds";
+    if (!hostpids) nv[k++] = "--pid-ns";
     for (int j = 0; j < nx; j++) nv[k++] = (char*) xo[j];
     nv[k++] = "--";
     if (cc <= 0) { nv[k++] = (char*) shell; nv[k++] = "-l"; } else for (int j = i; j < argc; j++) nv[k++] = argv[j];

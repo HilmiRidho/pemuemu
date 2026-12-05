@@ -100,6 +100,8 @@ static int core_opt(int argc, char **argv, int *a) {
     }
     if (!strcmp(o, "--reexec")) { core_reexec = 1; return 1; }
     if (!strcmp(o, "--top")) { core_wait = 1; return 1; }
+    if (!strcmp(o, "--pid-ns")) { core_pidns = 1; return 1; }
+    if (!strcmp(o, "--host-tmp") && *a + 1 < argc) { snprintf(core_htmp, sizeof core_htmp, "%s", argv[++*a]); return 1; }
     return 0;
 }
 

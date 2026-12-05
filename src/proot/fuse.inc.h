@@ -176,7 +176,7 @@ static const char *host_tmp(void) {
     if (got[0]) return got;
     const char *h = getenv("HOME"); char hd[PATH_MAX]; hd[0] = 0;
     if (h && *h == '/') snprintf(hd, sizeof hd, "%s/.pemu/tmp", h);
-    const char *c[] = { getenv(PEMU_HOST_TMP_ENV), getenv("PEMU_TMPDIR"), hd[0] ? hd : NULL };
+    const char *c[] = { core_htmp[0] ? core_htmp : NULL, getenv("PEMU_TMPDIR"), hd[0] ? hd : NULL };
     for (unsigned q = 0; q < sizeof c / sizeof *c; q++) {
         struct stat st;
         if (!c[q] || *c[q] != '/' || tmp_mkdir_p(c[q]) != 0 || host_stat(c[q], &st) != 0 || !S_ISDIR(st.st_mode) || access(c[q], W_OK | X_OK) != 0) continue;

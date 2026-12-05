@@ -1,6 +1,7 @@
 /* src/os/linux/signal.inc.h - signal state, host signal handlers, pending-signal delivery; shared by every guest. SPDX-License-Identifier: Apache-2.0
  * Needs from guest/<arch>/linux/guest.inc.h: GUEST_PC(cpu); and deliver_sig() (the guest's signal frame, guest/<arch>/linux/sigframe.inc.h). */
 static void deliver_sig(CPU*c, int s);
+static void pns_robust_exit(int all);                   /* robust futexes of a dying process (pidns_futex.inc.h) */
 static void pns_siginfo(void *info);                    /* si_pid in the numbering of the PID namespace (pidns.inc.h) */
 struct gsa { u64 handler, flags, restorer, mask; };
 static struct gsa gsa[65];
@@ -124,14 +125,14 @@ static void hsegv(int s, siginfo_t*si, void*u) {
     if (g_in_frame) {                                                      /* no room for the frame (stack overflow, bad sigaltstack): the kernel kills the process with SIGSEGV; delivering again would loop for ever */
         g_in_frame = 0;
         log_ev("guest-fault", 0, "cannot build the signal frame (guest stack not writable): process killed by SIGSEGV");
-        log_summary(); signal(SIGSEGV, SIG_DFL); host_raise(SIGSEGV); host_exit(128 + SIGSEGV);
+        pns_robust_exit(1); log_summary(); signal(SIGSEGV, SIG_DFL); host_raise(SIGSEGV); host_exit(128 + SIGSEGV);
     }
     if (gsa[s].handler > 1) { g_fwrite = fault_was_write(u); g_fault = s; g_faddr = (u64) si->si_addr; pinfo[s] = *si; siglongjmp(g_jb, 1); }
     log_ev("guest-fault", 0, "fatal signal %d (%s) at addr=%p rip=%#llx, no guest handler", s, strsignal(s), si->si_addr, (unsigned long long) GUEST_PC(g_cur));
     fault_detail(si, GUEST_PC(g_cur));
     log_summary();
     core_tr("pemu: guest fault (signal %d) at addr=%p rip=%#llx\n", s, si->si_addr, (unsigned long long) GUEST_PC(g_cur));
-    signal(s, SIG_DFL); host_raise(s);
+    pns_robust_exit(1); signal(s, SIG_DFL); host_raise(s);
     host_exit(128 + s);
 }
 static void trace_map(const char *tag, u64 a) {                  /* diagnostics: the mapping that holds address a, with the offset in its file */

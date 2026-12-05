@@ -82,6 +82,7 @@ static long do_execve(const char*path, char**argv, char**envp) {
 #endif
     wm_exit();                                            /* the new image has no map of this one: write back the shared maps of image files (image_wmap.inc.h) */
     lk_exec_prepare();                                    /* image rootfs: the locks follow their descriptors over the exec (image_lock.inc.h) */
+    pns_robust_exit(1);
     long r = hs(HOP_execve, (long) g_self, (long) nv, (long) nenv, 0, 0, 0);
     exec_ids_undo(&ids);                                  /* still here: the exec failed */
     if (keep >= 0) host_close(keep);

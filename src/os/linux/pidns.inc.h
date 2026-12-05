@@ -18,9 +18,9 @@
  *   - this is a view, not a security boundary (like the rest of pemu). */
 #define PNS_MAX_LEVEL 32
 #define PNS_NNS 128
-#define PNS_NTASK 2048
+#define PNS_NTASK 32768                            /* only the used part of the table is scanned (pns_tab->hw) */
 #define PNS_RESERVED 300
-#define PNS_PID_MAX 32768
+#define PNS_PID_MAX 4194304
 #define PNS_INO_BASE 0xf0000000u
 
 struct pns_ns { int used, parent, level, init, next, dead, reboot; uint32_t serial; };   /* init: host pid, 0 before the first task */
@@ -28,7 +28,7 @@ struct pns_task {
     int used, htid, htgid, ns, child_ns, reaped;   /* ns: active namespace; child_ns: pid_for_children, -1 = same as ns */
     int nr[PNS_MAX_LEVEL + 1];                     /* nr[1 .. level of ns]; level 0 is htid */
 };
-struct pns_tab { volatile int lock; uint32_t serial; struct pns_ns ns[PNS_NNS]; struct pns_task t[PNS_NTASK]; };
+struct pns_tab { volatile int lock; uint32_t serial; int hw; struct pns_ns ns[PNS_NNS]; struct pns_task t[PNS_NTASK]; };
 
 static char pns_dir[PATH_MAX];
 static pid_t pns_owner;                            /* the launching pemu removes the directory */
@@ -36,6 +36,8 @@ static struct pns_tab *pns_tab;
 static int pns_me, pns_mylevel;                    /* this process's active namespace (0 = initial) and its level */
 static int pns_kids = -1;                          /* pid_for_children after unshare / setns, -1 = pns_me */
 
+static int pns_session_init_parent;
+static long pns_hide(const char *host);
 static void pns_set_dir(const char *d) { snprintf(pns_dir, sizeof pns_dir, "%s", d); }
 
 static int pns_alive(int pid) { long r = hs(HOP_kill, pid, 0, 0, 0, 0, 0); return r == 0 || r == -EPERM; }
@@ -69,7 +71,7 @@ static int pns_map(void) {
 /* ---- lookups (the caller holds the lock) */
 static struct pns_task *pns_find(int htid) {               /* a live entry wins over a reaped one */
     struct pns_task *old = NULL;
-    for (int i = 0; i < PNS_NTASK; i++) {
+    for (int i = 0; i < pns_tab->hw; i++) {
         struct pns_task *t = &pns_tab->t[i];
         if (!t->used || t->htid != htid) continue;
         if (!t->reaped) return t;
@@ -88,7 +90,7 @@ static int pns_nr_in(const struct pns_task *t, int view) {
 }
 static struct pns_task *pns_by_nr(int view, int nr) {
     int lv = pns_tab->ns[view].level;
-    for (int i = 0; i < PNS_NTASK; i++) {
+    for (int i = 0; i < pns_tab->hw; i++) {
         struct pns_task *t = &pns_tab->t[i];
         if (t->used && !t->reaped && t->htid && pns_within(t->ns, view) && t->nr[lv] == nr) return t;
     }
@@ -108,16 +110,18 @@ static int pns_v2h(int v) {
 }
 
 static struct pns_task *pns_slot(void) {
-    for (int pass = 0; pass < 3; pass++)
-        for (int i = 0; i < PNS_NTASK; i++) {
+    for (int pass = 0; pass < 3; pass++) {
+        for (int i = 0; i < pns_tab->hw; i++) {
             struct pns_task *t = &pns_tab->t[i];
             if (!t->used || (pass == 1 && t->reaped) || (pass == 2 && t->htid && !pns_alive(t->htid))) { memset(t, 0, sizeof *t); t->used = 1; t->child_ns = -1; return t; }
         }
+        if (!pass && pns_tab->hw < PNS_NTASK) { struct pns_task *t = &pns_tab->t[pns_tab->hw++]; memset(t, 0, sizeof *t); t->used = 1; t->child_ns = -1; return t; }
+    }
     return NULL;
 }
 static int pns_nr_taken(int ns, int nr) {
     int lv = pns_tab->ns[ns].level;
-    for (int i = 0; i < PNS_NTASK; i++) {
+    for (int i = 0; i < pns_tab->hw; i++) {
         struct pns_task *t = &pns_tab->t[i];
         if (t->used && !t->reaped && pns_within(t->ns, ns) && t->nr[lv] == nr) {
             if (t->htid && !pns_alive(t->htid)) { t->reaped = 1; return 0; }    /* auto-reaped (SIGCHLD ignored) */
@@ -149,7 +153,7 @@ static struct pns_task *pns_reserve(int ns, long *err) {
 
 static int pns_ns_in_use(int ns) {
     for (int i = 1; i < PNS_NNS; i++) if (pns_tab->ns[i].used && pns_tab->ns[i].parent == ns) return 1;
-    for (int i = 0; i < PNS_NTASK; i++) {
+    for (int i = 0; i < pns_tab->hw; i++) {
         struct pns_task *t = &pns_tab->t[i];
         if (t->used && (t->ns == ns || t->child_ns == ns) && (!t->htid || (!t->reaped && pns_alive(t->htid)))) return 1;
     }
@@ -169,7 +173,7 @@ static int pns_new_ns(int parent) {
         }
         for (int i = PNS_NNS - 1; i > 0; i--)          /* full: give back dead namespaces nobody refers to */
             if (i != parent && pns_tab->ns[i].used && pns_tab->ns[i].dead && !pns_ns_in_use(i)) {
-                for (int k = 0; k < PNS_NTASK; k++) if (pns_tab->t[k].used && pns_tab->t[k].ns == i) pns_tab->t[k].used = 0;
+                for (int k = 0; k < pns_tab->hw; k++) if (pns_tab->t[k].used && pns_tab->t[k].ns == i) pns_tab->t[k].used = 0;
                 pns_tab->ns[i].used = 0;
             }
     }
@@ -200,7 +204,7 @@ static void pns_load_self(void) {
     struct pns_task *t = pns_find((int) host_getpid());
     if (t && !t->reaped) { pns_me = t->ns; pns_mylevel = pns_me ? pns_tab->ns[pns_me].level : 0; pns_kids = t->child_ns; }
     int self = (int) host_getpid();                        /* execve: the other threads of the process are gone */
-    for (int i = 0; i < PNS_NTASK; i++) { struct pns_task *o = &pns_tab->t[i]; if (o->used && o->htgid == self && o->htid != self) o->used = 0; }
+    for (int i = 0; i < pns_tab->hw; i++) { struct pns_task *o = &pns_tab->t[i]; if (o->used && o->htgid == self && o->htid != self) o->used = 0; }
     pns_unlock();
 }
 /* called by main(): the first pemu makes the session directory, an execve'd one (--pidns-dir) joins it */
@@ -209,9 +213,10 @@ static void pns_start(void) {
     pns_cleanup_hook = pns_cleanup;
     if (pns_dir[0]) {                                      /* the table exists only once a namespace was made */
         char p[PATH_MAX + 8]; struct stat st; snprintf(p, sizeof p, "%s/tab", pns_dir);
-        if (host_stat(p, &st) == 0 && pns_map() == 0) pns_load_self();
+        if (host_stat(p, &st) == 0 && pns_map() == 0) { pns_load_self(); pns_hide_hook = pns_hide; }
         return;
     }
+    pns_hide_hook = pns_hide;                              /* does nothing outside a namespace */
     if (ses_dir("pidns", pns_dir, sizeof pns_dir) == 0) pns_owner = host_getpid(); else pns_dir[0] = 0;
 }
 static void pns_cleanup(void) {                            /* from ph_cleanup(): only the launching pemu */
@@ -246,7 +251,7 @@ static long pns_fork_prepare(struct pns_fork *f, int newpid) {
     return 0;
 }
 static void pns_adopt(struct pns_fork *f, int pid) {       /* lock held; run by BOTH sides so neither has to wait for the other */
-    for (int i = 0; i < PNS_NTASK; i++) {                  /* the host reused the pid of an old entry */
+    for (int i = 0; i < pns_tab->hw; i++) {                  /* the host reused the pid of an old entry */
         struct pns_task *o = &pns_tab->t[i];
         if (o != f->t && o->used && o->htid == pid) o->used = 0;
     }
@@ -265,7 +270,7 @@ static void pns_fork_child(struct pns_fork *f) {
 /* the parent: what fork() returns to the guest */
 static long pns_fork_parent(struct pns_fork *f, long pid) {
     if (!f->t) {
-        if (pid > 0 && pns_tab) { pns_lock(); for (int i = 0; i < PNS_NTASK; i++) if (pns_tab->t[i].used && pns_tab->t[i].htid == (int) pid) pns_tab->t[i].used = 0; pns_unlock(); }
+        if (pid > 0 && pns_tab) { pns_lock(); for (int i = 0; i < pns_tab->hw; i++) if (pns_tab->t[i].used && pns_tab->t[i].htid == (int) pid) pns_tab->t[i].used = 0; pns_unlock(); }
         return pid < 0 ? pid : pns_h2v((int) pid);
     }
     pns_lock();
@@ -293,7 +298,7 @@ static void pns_thread_exit(void) {
     int tid = (int) host_syscall_e(HOP_gettid);
     if (tid == (int) host_getpid()) return;
     pns_lock();
-    for (int i = 0; i < PNS_NTASK; i++) if (pns_tab->t[i].used && pns_tab->t[i].htid == tid) pns_tab->t[i].used = 0;
+    for (int i = 0; i < pns_tab->hw; i++) if (pns_tab->t[i].used && pns_tab->t[i].htid == tid) pns_tab->t[i].used = 0;
     pns_unlock();
 }
 
@@ -306,7 +311,7 @@ static int pns_init_of(int pid) {                          /* the namespace `pid
 static int pns_kill_all(int ns) {
     int self = (int) host_getpid(), n = 0;
     pns_tab->ns[ns].dead = 1;
-    for (int i = 0; i < PNS_NTASK; i++) {
+    for (int i = 0; i < pns_tab->hw; i++) {
         struct pns_task *t = &pns_tab->t[i];
         if (!t->used || t->reaped || !t->htid || t->htgid == self || !pns_within(t->ns, ns)) continue;
         if (hs(HOP_kill, t->htgid, SIGKILL, 0, 0, 0, 0) == 0) n++;
@@ -331,7 +336,7 @@ static void pns_exit(void) {
         int left = 0, self = (int) host_getpid();
         pns_lock();
         pns_kill_all(ns);
-        for (int i = 0; i < PNS_NTASK && !left; i++) {
+        for (int i = 0; i < pns_tab->hw && !left; i++) {
             struct pns_task *t = &pns_tab->t[i];
             if (t->used && !t->reaped && t->htid && t->htgid != self && pns_within(t->ns, ns) && pns_running(t->htgid)) left = 1;
         }
@@ -353,6 +358,83 @@ static void pns_reaped(int hpid, int *status) {
     struct pns_task *t = pns_find(hpid);
     if (t) t->reaped = 1;
     pns_unlock();
+}
+
+/* ---- the session namespace of `pemu login` (--pid-ns)
+ * The calling process becomes init (number 1) of a new namespace and stays inside pemu: it only reaps orphans and forwards the
+ * monitor's signals. The guest command is its child, number 2. Host processes, the monitor included, have no number there. */
+static int pns_session_init_of(int h) { return pns_tab->ns[1].used && pns_tab->ns[1].init == h && pns_tab->ns[1].serial == 1; }   /* lock held */
+/* A host path below /proc/<pid> seen by the path walk: processes outside the namespace do not exist; what pemu's own init
+ * inherited from the host (environment, memory, descriptors, directories) stays closed. */
+static long pns_hide(const char *host) {
+    if (!pns_mylevel || strncmp(host, "/proc/", 6)) return 0;
+    const char *p = host + 6; long h = 0;
+    if (*p < '0' || *p > '9') return 0;
+    for (; *p >= '0' && *p <= '9' && h < 0x7fffffffL; p++) h = h * 10 + (*p - '0');
+    if (*p && *p != '/') return 0;
+    pns_lock();
+    struct pns_task *t = pns_find((int) h);
+    int seen = t && pns_nr_in(t, pns_me), init = pns_session_init_of((int) h);
+    pns_unlock();
+    if (!seen) return -ENOENT;
+    if (init && *p == '/') {
+        static const char *closed[] = { "environ", "mem", "fd", "fdinfo", "map_files", "maps", "root", "cwd", "exe", "task" };
+        for (unsigned i = 0; i < sizeof closed / sizeof *closed; i++) {
+            size_t n = strlen(closed[i]);
+            if (!strncmp(p + 1, closed[i], n) && (!p[1 + n] || p[1 + n] == '/')) return -EACCES;
+        }
+    }
+    return 0;
+}
+static volatile int pns_init_first;
+static void pns_init_fwd(int s, siginfo_t *si, void *uc) {     /* only the monitor's signals: a guest cannot make init pass them on */
+    (void) uc;
+    if (pns_init_first > 0 && si->si_pid == pns_session_init_parent) host_kill(pns_init_first, s);
+}
+/* Called by the first guest process. Returns 0 only in the new guest process (number 2); the caller of this stays behind as init. */
+static int pns_session(void) {
+    if (!pns_dir[0]) { core_err("pemu: PID namespace: no session directory (set PEMU_TMPDIR, or use --host-pids)\n"); return -1; }
+    long e = pns_map();
+    if (e < 0) { core_err("pemu: PID namespace: %s (or use --host-pids)\n", strerror((int) -e)); return -1; }
+    int self = (int) host_getpid();
+    pns_session_init_parent = (int) getppid();
+    pns_lock();
+    int ns = pns_new_ns(0);
+    struct pns_task *t = ns > 0 ? pns_reserve(ns, &e) : NULL;
+    if (t) { t->htid = t->htgid = self; pns_tab->ns[ns].init = self; }
+    pns_unlock();
+    if (!t) { core_err("pemu: PID namespace: cannot create it\n"); return -1; }
+    pns_me = ns; pns_mylevel = 1; pns_kids = -1;
+    hs(HOP_prctl, 36 /*PR_SET_CHILD_SUBREAPER*/, 1, 0, 0, 0, 0);
+    int mine = (int) getpgrp(), tpg = 0, tty = hs(HOP_ioctl, 0, 0x540F /*TIOCGPGRP*/, (long) &tpg, 0, 0, 0) == 0 && tpg == mine, fst = 0;
+    struct pns_fork f;
+    if ((e = pns_fork_prepare(&f, 0)) < 0) { core_err("pemu: PID namespace: %s\n", strerror((int) -e)); return -1; }
+    pid_t g = host_fork();
+    if (g < 0) { core_err("pemu: fork: %s\n", strerror(errno)); return -1; }
+    if (g == 0) {
+        pns_fork_child(&f);
+        core_top = host_getpid();
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != self) host_exit(1);
+        return 0;
+    }
+    pns_fork_parent(&f, g);
+    pns_init_first = g;
+    struct sigaction sa; memset(&sa, 0, sizeof sa); sigemptyset(&sa.sa_mask);
+    sa.sa_handler = SIG_IGN; sigaction(SIGINT, &sa, NULL); sigaction(SIGQUIT, &sa, NULL); sigaction(SIGTTOU, &sa, NULL);
+    sa.sa_sigaction = pns_init_fwd; sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL); sigaction(SIGUSR1, &sa, NULL); sigaction(SIGUSR2, &sa, NULL);
+    int st, done = 0; pid_t w;
+    for (;;) {
+        w = host_waitpid(-1, &st, 0);
+        if (w < 0) { if (errno == EINTR) continue; break; }
+        pns_reaped((int) w, &st);
+        if (w == g && !done) { done = 1; fst = st; pns_init_first = 0; if (killall) break; }
+    }
+    pns_exit();                                    /* --kill-on-exit: whatever is left in the namespace goes with init */
+    if (tty) hs(HOP_ioctl, 0, 0x5410 /*TIOCSPGRP*/, (long) &mine, 0, 0, 0);              /* a guest shell with job control cannot name our group: give the terminal back */
+    if (WIFSIGNALED(fst)) { signal(WTERMSIG(fst), SIG_DFL); host_raise(WTERMSIG(fst)); host_exit(128 + WTERMSIG(fst)); }
+    host_exit(WEXITSTATUS(fst));
 }
 
 /* ---- signals */

@@ -76,6 +76,7 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 | `--no-uring` | `io_uring` answers `ENOSYS`, so programs fall back to plain system calls |
 | `--host-uring` | pass `io_uring` to the host kernel when there is no rootfs (the old behaviour; inside a rootfs it still answers `ENOSYS`) |
 | `--kill-on-exit` | kill leftover processes when the main one exits |
+| `--host-pids` | no PID namespace of its own: the guest sees host PIDs and the host's process list (the old behaviour) |
 | `-k, --kernel-release R` | fake `uname -r` |
 | `--max-file-size SIZE` | no file of the image rootfs may reach SIZE (`20M`, `1G`, bytes; fails with `EFBIG`) |
 | `-v, --verbose N` | log level |
@@ -90,7 +91,7 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 - Guest `seccomp` (strict mode and classic BPF), so a program's own sandbox works. `TRACE` and `USER_NOTIF` return `ENOSYS`.
 - PID namespaces, emulated (needs fake root, as the default of `login`): `unshare`, `clone`/`clone3` and `setns` with `CLONE_NEWPID`, nesting, init (PID 1) with orphan adoption, signal protection and namespace teardown, `reboot` inside a namespace. PIDs are translated in system calls, `siginfo`, socket credentials and `/proc/<pid>` (`stat`, `status`, `ns/pid`, listings). See *PID namespaces*.
 - PID fence: inside a rootfs, signals, `sched_*`, `setpriority` and similar calls only reach processes of the same `pemu login` session (others give `ESRCH`).
-  Host PIDs stay visible. If the host hides other processes (`hidepid`, Android), the fence turns itself off with a warning. `PEMU_PID_FENCE=0` disables it.
+  Host PIDs stay visible with `--host-pids` and in `pemu -r`. If the host hides other processes (`hidepid`, Android), the fence turns itself off with a warning. `PEMU_PID_FENCE=0` disables it.
 - System V IPC and POSIX shared memory without host support: `/dev/shm` is a per-session directory, and `shm*`, `sem*`, `msg*` have their own key space per session. This works on hosts that block SysV IPC (Android), with or without a rootfs.
   Temporary files go to `$PEMU_TMPDIR`, else `~/.pemu/tmp`; on flash storage prefer a tmpfs.
 - FUSE servers inside the guest, including AppImage (see *FUSE and AppImage*).
@@ -98,16 +99,19 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 
 ## PID namespaces
 
+`pemu login` runs in a PID namespace of its own, emulated in userspace: host processes do not exist in the guest. Number 1 is a small init inside pemu (it reaps orphans and keeps the session until the last process is gone), the command is number 2. `--host-pids` turns this off. The whole session is inside a namespace, so the limits below apply to every program of a login session; `reboot` of the session itself is refused (`EPERM`).
+
     unshare -pf bash          # inside `pemu login`: $$ is 1, ps shows only the namespace
 
 There is no mount namespace, so `/proc` always shows the namespace of the process that reads it; `mount -t proc` succeeds and changes nothing, and `unshare --mount-proc` still fails (it needs `CLONE_NEWNS`). Other namespace types are refused as before.
 
 Limits:
 - if init is killed from outside pemu (host `kill`, OOM killer), the namespace is torn down only when init's parent waits for it;
-- not translated: `signalfd`, System V IPC PIDs, `pidfd_send_signal` (no init protection), `/proc/loadavg`, `NS_GET_*` ioctls;
-- priority-inheritance futexes answer `ENOSYS` inside a namespace, and robust mutexes do not detect a dead owner there;
+- not translated: `signalfd`, System V IPC PIDs, `pidfd_send_signal` (no init protection), `NS_GET_*` ioctls;
+- priority-inheritance futexes are served by pemu inside a namespace: locking works, but the owner's priority is not boosted;
+- robust mutexes are released by pemu on thread exit, process exit, `execve` and faults; a `SIGKILL`ed owner is noticed by a waiting lock, not by `pthread_mutex_trylock` of a non-PI mutex nobody waited for;
 - no per-namespace `ns_last_pid`, `pid_max` or `vm.memfd_noexec`;
-- at most 128 namespaces and 2048 tasks per session;
+- at most 128 namespaces and 32768 tasks per session;
 - like the rest of pemu, this is not a security boundary.
 
 ## Root filesystem images

@@ -95,6 +95,7 @@ static int core_reexec_opts(char **nv, int k) {
 #define RXOK(p) do { if (!(p)) return -1; } while (0)
     char *rt = malloc(PATH_MAX); RXOK(rt); root_get(rt);       /* a copy: chroot may rewrite core_root while this argv is being built */
     nv[k++] = "--reexec";
+    if (core_htmp[0]) { nv[k++] = "--host-tmp"; nv[k++] = core_htmp; }
     if (img_on) { char *ip = strdup(img_path); RXOK(ip); nv[k++] = "--img"; nv[k++] = ip; } else { nv[k++] = "-r"; nv[k++] = rt; }      /* an image is mounted again by the new image of pemu */
     nv[k++] = "--no-default-binds";
     k = sysv_reexec_opts(nv, k); RXOK(k >= 0);                  /* the System V session (shm.inc.h) */
@@ -138,4 +139,4 @@ static int core_reexec_opts(char **nv, int k) {
     return k;
 #undef RXOK
 }
-static int reexec_count(void) { return 46 + 2 * core_nb + 2 * nph; }
+static int reexec_count(void) { return 48 + 2 * core_nb + 2 * nph; }

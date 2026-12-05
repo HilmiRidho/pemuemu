@@ -50,6 +50,7 @@ static long canon(const char *base, const char *path, int follow, char *cur, uns
         if ((rf & PEMU_RS_NO_XDEV) && mnt_of(cand) != cm) return -EXDEV;
         if (!raw && fuse_on(host)) { long fe = fuse_pre(host); if (fe < 0) return fe; }   /* FUSE mount: the directory that holds this component is filled first (fuse.inc.h) */
         if (raw) {                       /* /proc, /sys, /dev: the host kernel resolves them */
+            if (pns_hide_hook) { long he = pns_hide_hook(host); if (he < 0) return he; }   /* a process outside the PID namespace */
             if (!strcmp(cur, "/proc") && !strcmp(name, "self")) snprintf(cand, sizeof cand, "/proc/%d", (int) host_getpid());
             else if (!strcmp(cur, "/proc") && !strcmp(name, "thread-self")) snprintf(cand, sizeof cand, "/proc/%d/task/%d", (int) host_getpid(), (int) host_syscall_e(HOP_gettid));
             strcpy(cur, cand); p = e; continue;

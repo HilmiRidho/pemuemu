@@ -24,6 +24,9 @@ static unsigned long core_ord;            /* last ord handed out */
 static int core_nb, core_on, fakeroot, nodefb;
 static int core_verbose;                  /* -v: <0 quiet, >0 print the configuration */
 static int execfd = -1;              /* hidden --exec-fd: the ELF to load is this inherited fd (execveat of a memfd / deleted file); closed once loaded */
+static int core_pidns;                    /* --pid-ns (login's default): the guest starts in its own PID namespace (pidns.inc.h) */
+static long (*pns_hide_hook)(const char *host);   /* path walk: -errno for a host /proc/<pid> path the guest must not see */
+static char core_htmp[PATH_MAX];           /* pemu's host temp directory, as `pemu login` decided it (--host-tmp) */
 static int core_reexec;                   /* 1: this is a re-exec'd pemu rebuilding a table that already exists */
 static char core_jcache[1024];            /* hidden --jit-cache: PEMU_JIT_CACHE as the FIRST pemu read it ("-" = off). A pemu started by execve takes it from here and never from the guest's environment */
 static int jcache_set;

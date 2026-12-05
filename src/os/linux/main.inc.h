@@ -22,6 +22,8 @@ int main(int argc, char**argv) {
         else return usage_error("pemu: unknown option %s", o);
     }
     if (a >= argc) return usage_brief();
+    { const char *ht = getenv(PEMU_HOST_TMP_ENV);        /* from `pemu login`: kept here, not in the environment the guest gets */
+      if (ht) { if (!core_htmp[0]) snprintf(core_htmp, sizeof core_htmp, "%s", ht); unsetenv(PEMU_HOST_TMP_ENV); } }
     if (core_finish() < 0) return 1;
     sysv_start();                                   /* System V IPC session (shm.inc.h): the launching pemu makes it, an execve'd one joins it; with or without a rootfs */
     pns_start();                                    /* PID namespaces: the session's table (pidns.inc.h) */
@@ -44,6 +46,12 @@ int main(int argc, char**argv) {
     } else {                                             /* no rootfs: guest and host paths are the same; /proc/self/exe must name the program, not the emulator */
         char rp[PATH_MAX];
         if (realpath(prog, rp)) { snprintf(core_exe, sizeof core_exe, "%s", rp); g_exe_ok = 1; }
+    }
+    if (core_pidns && !core_reexec && core_on) {         /* login: PID namespace; pns_session returns in the guest process only (PID 2) */
+        if (pns_session() < 0) return 1;
+        if (argv0) pav[0] = (char*) argv0;
+        long e = do_execve(prog, pav, environ);          /* a pemu image like any other exec'd one: its host command line and environment are the guest's */
+        core_err("pemu: %s: %s\n", prog, strerror((int) (e < 0 ? -e : errno))); return 127;
     }
     log_set_prog(prog);                                 /* .pemu/pemu.log: lines carry the guest program name */
     char*sete = getenv("PEMU_SET_ENV"); if (sete) { sete = strdup(sete); char*sp1; for (char*t = strtok_r(sete, ",", &sp1); t; t = strtok_r(NULL, ",", &sp1)) { char*eq = strchr(t, '='); if (eq) { *eq = 0; setenv(t, eq + 1, 1); } } }

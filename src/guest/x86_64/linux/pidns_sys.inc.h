@@ -3,6 +3,8 @@
  * rewritten to host PIDs for the call and put back afterwards. A process of the initial namespace only pays for the few calls that matter
  * to namespaces made by others. */
 static long gsys_raw(CPU*c, int*noset);
+static int pns_count(int *running);
+static long pns_loadfd(long hostflags);
 #define PNS_CLONE_NEWPID 0x20000000ULL
 
 static int pns_priv(void) { return PEMU_PRIV() || (!fakeroot && geteuid() == 0); }
@@ -34,7 +36,7 @@ static int pns_pg_v2h(int v) {
     if (!pns_mylevel || v <= 0) return v;
     int h = -1, lv;
     pns_lock(); lv = pns_tab->ns[pns_me].level;
-    for (int i = 0; i < PNS_NTASK; i++) {
+    for (int i = 0; i < pns_tab->hw; i++) {
         struct pns_task *t = &pns_tab->t[i];
         if (!t->used || !t->htid || !pns_within(t->ns, pns_me) || t->nr[lv] != v) continue;
         h = t->htid; if (!t->reaped) break;
@@ -162,6 +164,27 @@ static long pns_statfd(const char *path, int status, long hostflags) {
     }
     return bytes_fd("pemu-procstat", out, o, hostflags);
 }
+/* /proc/<pid>/cmdline of another process: the host's is the command line of pemu (host paths, internal options); serve the guest's.
+ * init is pemu's own; every other task is an image made by do_execve(): ... -0 ARGV0 PROGRAM ARGS (or a fork of one). */
+static long pns_cmdfd(int hpid, const char *path, long hostflags) {
+    pns_lock(); int init = pns_session_init_of(hpid); pns_unlock();
+    if (init) return bytes_fd("pemu-cmdline", "pemu-init", 10, hostflags);
+    size_t cap = 1 << 17, len = 0; ssize_t r;
+    int fd = host_open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return -errno;
+    char *b = malloc(cap + 1); if (!b) { host_close(fd); return -ENOMEM; }
+    while (len < cap && (r = host_read(fd, b + len, cap - len)) > 0) len += (size_t) r;
+    host_close(fd); b[len] = 0;
+    char *p = b, *end = b + len, *a0 = NULL;
+    for (; p < end; p += strlen(p) + 1) if (!strcmp(p, "-0")) { a0 = p + 3; break; }
+    long out;
+    if (a0 && a0 < end) {
+        char *prog = a0 + strlen(a0) + 1, *rest = prog < end ? prog + strlen(prog) + 1 : end;
+        size_t n0 = strlen(a0) + 1, nr = rest < end ? (size_t) (end - rest) : 0;
+        memmove(b, a0, n0); if (nr) memmove(b + n0, rest, nr);
+        out = bytes_fd("pemu-cmdline", b, n0 + nr, hostflags);
+    } else out = bytes_fd("pemu-cmdline", "", 0, hostflags);      /* a zombie, or not such an image: nothing rather than the host's */
+    free(b); return out;
+}
 /* getdents of /proc or of a task directory: only the tasks of this namespace, under its numbers */
 static long pns_getdents(CPU*c, int*noset, int legacy) {
     u64 buf = c->r[RSI], n = c->r[RAX]; int fd = (int) c->r[RDI];
@@ -233,7 +256,7 @@ static long pns_killmany(int pid, int sig) {
     if (sig < 0 || sig > 64) return -EINVAL;
     int self = (int) host_getpid(), pg = 0, hit = 0, own = 0;
     if (pid != -1) { pg = pid == 0 ? (int) getpgrp() : pns_pg_v2h(-pid); if (pg <= 0) return -ESRCH; }
-    for (int i = 0; i < PNS_NTASK; i++) {
+    for (int i = 0; i < pns_tab->hw; i++) {
         pns_lock();
         struct pns_task *t = &pns_tab->t[i];
         int h = t->used && !t->reaped && t->htid && t->htid == t->htgid && pns_within(t->ns, pns_me) ? t->htid : 0;
@@ -321,6 +344,70 @@ static long pns_outer(CPU*c, int*noset) {
     }
     return gsys_raw(c, noset);
 }
+/* tasks of the caller's namespace; *running: how many of them are runnable */
+static int pns_count(int *running) {
+    int n = 0, run = 0;
+    for (int i = 0; i < pns_tab->hw; i++) {
+        pns_lock();
+        struct pns_task *t = &pns_tab->t[i];
+        int h = t->used && !t->reaped && t->htid && pns_within(t->ns, pns_me) ? t->htid : 0;
+        pns_unlock();
+        if (!h) continue;
+        char p[40], b[512]; snprintf(p, sizeof p, "/proc/%d/stat", h);
+        int fd = host_open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) continue;
+        ssize_t k = host_read(fd, b, sizeof b - 1); host_close(fd); if (k <= 0) continue;
+        b[k] = 0; char *r = strrchr(b, ')');
+        if (!r || r[1] != ' ' || r[2] == 'Z' || r[2] == 'X') continue;
+        n++; run += r[2] == 'R';
+    }
+    if (running) *running = run;
+    return n;
+}
+/* /proc/loadavg: the host's load averages, task counts and last PID of this namespace */
+static long pns_loadfd(long hostflags) {
+    char in[128] = "", a[3][16] = { "0.00", "0.00", "0.00" }, out[128];
+    int fd = host_open("/proc/loadavg", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) { ssize_t k = host_read(fd, in, sizeof in - 1); host_close(fd); if (k > 0) { in[k] = 0; sscanf(in, "%15s %15s %15s", a[0], a[1], a[2]); } }
+    int run = 0, n = pns_count(&run);
+    pns_lock(); int last = pns_tab->ns[pns_me].next - 1; pns_unlock();
+    int len = snprintf(out, sizeof out, "%s %s %s %d/%d %d\n", a[0], a[1], a[2], run ? run : 1, n, last);
+    return bytes_fd("pemu-loadavg", out, (size_t) len, hostflags);
+}
+/* a futex wait that a signal interrupted is issued again after the handler (the kernel's ERESTARTNOINTR) */
+static long pns_restart(CPU*c, int*noset, long r) { if (r == -EINTR && *PENDP()) { c->rip -= 2; *noset = 1; } return r; }
+static int pns_deadline(u64 g, struct timespec *t) { return !g ? 0 : guest_copy(0, (void*) g, t, sizeof *t) < 0 ? -1 : 1; }
+static long pns_futex_wait(CPU*c, int*noset) {
+    int op = (int) c->r[RSI], rel = (op & 0x7f) == 0; struct timespec t;
+    int have = pns_deadline(c->r[10], &t); if (have < 0) return -EFAULT;
+    if (rel) {                                              /* FUTEX_WAIT: a relative timeout */
+        op &= ~256;
+        if (have) { struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now); t.tv_sec += now.tv_sec; t.tv_nsec += now.tv_nsec; if (t.tv_nsec >= 1000000000L) { t.tv_sec++; t.tv_nsec -= 1000000000L; } }
+    } else if (!(u32) c->r[9]) return -EINVAL;
+    return pns_restart(c, noset, pns_wait_robust(c->r[RDI], op, (u32) c->r[RDX], have ? &t : NULL));
+}
+static long pns_futex_pi(CPU*c, int*noset) {
+    int op = (int) c->r[RSI], cmd = op & 0x7f, vtid = pns_h2v((int) host_syscall_e(HOP_gettid));
+    u64 at = c->r[RDI], at2 = c->r[8]; struct timespec t; int have = 0; long r;
+    if (cmd == 7) return pns_unlock_pi(at, vtid);
+    if (cmd == 8) { r = pns_lock_pi(at, op, NULL, vtid, 1); return r; }
+    if (cmd == 12) {                                       /* CMP_REQUEUE_PI: wake them all, each takes the PI lock itself */
+        u32 v; if (!pns_word(at, &v)) return -EFAULT;
+        if (v != (u32) c->r[9]) return -EAGAIN;
+        r = hs(HOP_futex, (long) at, 1 | (op & 128), 0x7fffffffL, 0, 0, 0);
+        return r;
+    }
+    have = pns_deadline(c->r[10], &t); if (have < 0) return -EFAULT;
+    if (cmd == 6) return pns_restart(c, noset, pns_lock_pi(at, op | 256, have ? &t : NULL, vtid, 0));    /* LOCK_PI: the timeout is CLOCK_REALTIME */
+    if (cmd == 13) return pns_restart(c, noset, pns_lock_pi(at, op, have ? &t : NULL, vtid, 0));
+    for (;;) {                                             /* WAIT_REQUEUE_PI */
+        r = pns_slice(at, op, (u32) c->r[RDX], have ? &t : NULL);
+        if (r != 1) break;
+        if (*PENDP()) { r = -EINTR; break; }
+    }
+    if (r < 0) return pns_restart(c, noset, r);
+    do r = pns_lock_pi(at2, op, have ? &t : NULL, vtid, 0); while (r == -EINTR);    /* woken: the call must end holding the lock */
+    return r;
+}
 /* arguments of one call that are rewritten for a process inside a namespace */
 static long pns_inner(CPU*c, int*noset) {
     u64 n = c->r[RAX];
@@ -350,16 +437,25 @@ static long pns_inner(CPU*c, int*noset) {
     case 234: PNS_TID(RDI); PNS_TID(RSI); if (pns_gate(c, noset, RSI, (int) c->r[RDX], &r)) goto out; break;
     case 297: PNS_TID(RDI); PNS_TID(RSI); if (pns_gate(c, noset, RSI, (int) c->r[RDX], &r)) goto out; PNS_MEM(c->r[10] ? c->r[10] + 16 : 0, pns_v2h); break;
     case 434: case 142: case 143: case 144: case 145: case 148: case 203: case 204: case 314: case 315:
-    case 274: case 302: case 310: case 311: case 279: case 256: PNS_TID(RDI); break;
-    case 312: PNS_TID(RDI); PNS_TID(RSI); break;
-    case 298: PNS_TID(RSI); break;
+    case 274: case 302: PNS_TID(RDI); break;
+    case 310: case 311: case 279: case 256: if (!core_on) PNS_TID(RDI); break;   /* inside a rootfs these are refused anyway (deny.inc.h): EPERM, not ESRCH */
+    case 312: if (!core_on) { PNS_TID(RDI); PNS_TID(RSI); } break;
+    case 298: if (!core_on) PNS_TID(RSI); break;
     case 140: case 141: if ((int) c->r[RDI] == 0) PNS_TID(RSI); else if ((int) c->r[RDI] == 1) PNS_PG(RSI, -ESRCH); break;
     case 251: case 252: if ((int) c->r[RDI] == 1) PNS_TID(RSI); else if ((int) c->r[RDI] == 2) PNS_PG(RSI, -ESRCH); break;
     case 125: PNS_MEM(c->r[RDI] ? c->r[RDI] + 4 : 0, pns_v2h); break;
     case 222: { int how; u64 ev = c->r[RSI]; if (ev && guest_copy(0, (void*)(ev + 12), &how, 4) == 0 && how == 4 /*SIGEV_THREAD_ID*/) PNS_MEM(ev + 16, pns_v2h); break; }
-    case 202: { int op = (int) c->r[RSI] & 0x7f; if (op == 6 || op == 7 || op == 8 || op == 11 || op == 12 || op == 13) return -ENOSYS; break; }   /* PI futexes: the kernel would read a guest TID in the word as a host one */
+    case 202: { int op = (int) c->r[RSI], cmd = op & 0x7f;       /* PI and robust locks: the word holds a guest TID (pidns_futex.inc.h) */
+        if (cmd == 6 || cmd == 7 || cmd == 8 || cmd == 11 || cmd == 12 || cmd == 13) return pns_futex_pi(c, noset);
+        if ((cmd == 0 || cmd == 9) && pns_robust_pending(c->r[RDI])) return pns_futex_wait(c, noset);
+        break; }
+    case 273: if (c->r[RSI] == 24) pns_robust_set(c->r[RDI]); break;
+    case 99: r = gsys_raw(c, noset); if (r == 0) { u16 np = (u16) pns_count(NULL); guest_copy(1, (void*)(keep[0] + 80), &np, 2); } return r;
     case 128: r = gsys_raw(c, noset); if (r > 0 && keep[1]) pns_siginfo((void*) keep[1]); return r;
-    case 169: if ((u32) c->r[RDI] == 0xfee1deadu && pns_priv()) return pns_reboot((unsigned) c->r[RDX]); break;
+    case 169: if ((u32) c->r[RDI] == 0xfee1deadu && pns_priv()) {       /* the login session itself cannot be rebooted, as in a container without CAP_SYS_BOOT */
+            pns_lock(); int session = pns_session_init_of(pns_tab->ns[pns_me].init); pns_unlock();
+            return session ? -EPERM : pns_reboot((unsigned) c->r[RDX]); }
+        break;
     case 165: { char t[8]; if (c->r[RDX] && pns_str(c->r[RDX], t, sizeof t) && !strcmp(t, "proc")) return pns_priv() ? 0 : -EPERM; break; }   /* /proc already shows the caller's namespace */
     case 16: {
         u32 cmd = (u32) c->r[RSI]; u64 arg = c->r[RDX];
@@ -410,9 +506,11 @@ static long pns_inner(CPU*c, int*noset) {
                     else if (!*pp.leaf && !strcmp(pp.path, "/proc/thread-self")) tl = snprintf(t, sizeof t, "%d/task/%d", pns_h2v((int) host_getpid()), pns_h2v((int) host_syscall_e(HOP_gettid)));
                     if (tl) { if (tl > lsz) tl = (int) lsz; r = guest_copy(1, (void*) lbuf, t, (size_t) tl) < 0 ? -EFAULT : tl; goto out; }
                 }
+                if (opens && (hf & O_ACCMODE) == O_RDONLY && !strcmp(pp.path, "/proc/loadavg")) { r = pns_loadfd(hf); goto out; }
                 if (opens && (hf & O_ACCMODE) == O_RDONLY && pp.hpid > 0) {
                     int ns = pns_nsfile(&pp);
                     if (ns >= 0) { r = pns_nsfd(ns, hf); goto out; }
+                    if (!strcmp(pp.leaf, "cmdline") && pp.hpid != (int) host_getpid()) { r = pns_cmdfd(pp.hpid, pp.path, hf); goto out; }
                     if (!strcmp(pp.leaf, "stat") || !strcmp(pp.leaf, "status")) { r = pns_statfd(pp.path, pp.leaf[4] == 'u', hf); goto out; }
                 }
                 c->r[preg] = (u64)(uintptr_t) pp.path;           /* absolute: a dirfd is ignored */
@@ -438,7 +536,7 @@ static long gsys_body(CPU*c, int*noset) {
     u64 n = c->r[RAX];
     if (n == 272 && (c->r[RDI] & PNS_CLONE_NEWPID)) return pns_unshare(c, noset);
     if (n == 308) return pns_setns(c, noset);
-    if (n == 231 || (n == 60 && !g_is_thread)) pns_exit();
+    if (n == 231 || (n == 60 && !g_is_thread)) { pns_robust_exit(n == 231); pns_exit(); }
     if (n == 56 || n == 57 || n == 58 || n == 435 || n == 59 || n == 322 || n == 60 || n == 231) {
         if (!(pns_mylevel && (n == 59 || n == 322))) return gsys_raw(c, noset);          /* fork and exec: os/linux/thread.inc.h, execve.inc.h */
     }

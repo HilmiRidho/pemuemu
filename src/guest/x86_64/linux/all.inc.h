@@ -7,6 +7,7 @@
 #include "sigframe.inc.h"                         /* x86_64 signal frame (deliver_sig, rt_sigreturn) */
 #include "abi.inc.h"                              /* open flags, struct stat, MAP_32BIT; includes os/linux/brk.inc.h */
 #include "../../../os/linux/pidns.inc.h"           /* PID namespaces: table, numbering, init exit */
+#include "../../../os/linux/pidns_futex.inc.h"     /* PI and robust futexes inside a PID namespace */
 #include "../../../os/linux/execve.inc.h"
 #include "sysnum.inc.h"                           /* x86_64 syscall numbers that pass through */
 #include "../../../os/linux/thread.inc.h"

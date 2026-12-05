@@ -8,6 +8,7 @@ static void thread_exit(CPU*c) {
 #ifdef HAVE_JIT
     if (g_jit_on) jit_thread_exit();
 #endif
+    pns_robust_exit(0);
     if (g_clear_tid) {
         __atomic_store_n((u32*) g_clear_tid, 0, __ATOMIC_SEQ_CST);
         host_syscall_e(HOP_futex, g_clear_tid, FUTEX_WAKE, 1, NULL, NULL, 0);
