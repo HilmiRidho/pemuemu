@@ -70,6 +70,32 @@ static int core_fuse_sys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint
     default: *res = fuse_xattr(host, NULL, (void*) a1, (size_t) a2); return 1;                                         /* 194 195 196: (path|fd, list, size) */
     }
 }
+/* access (21) / faccessat (269) / faccessat2 (439) of something below a FUSE mount: ACCESS is asked of the server (fuse.inc.h: fuse_access).  The server's error is the
+ * answer; its OK (or no ACCESS at all) is 0 = not ours: the normal path runs and the mode bits of the cache file still apply, so a server cannot widen them. */
+static int core_fuse_access(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, long *res) {
+    if (!fuse_ever()) return 0;
+    long dirfd = AT_FDCWD; const char *p; uint32_t mode; int follow = 1;
+    if (n == 21) { p = (const char*) a0; mode = (uint32_t) a1; }
+    else { dirfd = (long) a0; p = (const char*) a1; mode = (uint32_t) a2; if (n == 439) { if (a3 & 0x1000 /* AT_EMPTY_PATH */) return 0; if (a3 & 0x100 /* AT_SYMLINK_NOFOLLOW */) follow = 0; } }
+    if (!p || (mode & ~7u)) return 0;                                   /* EINVAL, EFAULT: the normal path says it */
+    char host[PEMU_HP]; long r = core_path(dirfd, p, follow, host, sizeof host, NULL);
+    if (r < 0) { if (!fuse_on(host)) return 0; *res = r; return 1; }
+    if (r != 0 || !fuse_on(host)) return 0;
+    r = fuse_access(host, mode);
+    if (r == 0 || r == -ENOSYS) return 0;
+    *res = r; return 1;
+}
+/* lseek (8) with SEEK_DATA / SEEK_HOLE on an fd of a regular file below a FUSE mount: LSEEK is asked of the server (fuse.inc.h: fuse_lseek) and the position of the
+ * cache file's fd is set to the answer.  0 = not ours (another whence, not below a mount, a server without LSEEK): the host's lseek answers. */
+static int core_fuse_lseek(uint64_t a0, uint64_t a1, uint64_t a2, long *res) {
+    if (!fuse_ever() || ((uint32_t) a2 != 3 && (uint32_t) a2 != 4) || (int64_t) a1 < 0) return 0;
+    char host[PEMU_HP]; if (!fuse_fd_host((int) a0, host, sizeof host)) return 0;
+    size_t hl = strlen(host); if (hl > 10 && !strcmp(host + hl - 10, " (deleted)")) return 0;      /* evicted while open: the old file is not the node any more */
+    uint64_t o = 0; long r = fuse_lseek(host, a1, (uint32_t) a2, &o);
+    if (r == -ENOSYS) return 0;
+    if (r == 0) { long q = hs(HOP_lseek, (long) a0, (long) o, 0 /* SEEK_SET */, 0, 0, 0); r = q < 0 ? q : (long) o; }
+    *res = r; return 1;
+}
 /* the mount(2) entry of the guest: a "fuse" type is served here, anything else is a bind (or EPERM) */
 static long core_mount_any(const char *src, const char *tgt, const char *fstype, unsigned long flags, const char *data) {
     if (core_on && fstype && (!strcmp(fstype, "fuse") || !strncmp(fstype, "fuse.", 5))) return core_fuse_mount(src, tgt, fstype, flags, data);

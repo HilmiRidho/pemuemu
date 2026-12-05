@@ -63,6 +63,8 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     }
     const char *p0 = (const char*) a0, *p1 = (const char*) a1;
     if ((n == 137 || n == 138 || (n >= 191 && n <= 196)) && core_fuse_sys(n, a0, a1, a2, a3, res)) return 1;   /* statfs / xattr of a FUSE mount: asked of the server (mount.inc.h) */
+    if ((n == 21 || n == 269 || n == 439) && core_fuse_access(n, a0, a1, a2, a3, res)) return 1;                  /* access of a FUSE mount: ACCESS (mount.inc.h) */
+    if (n == 8 && core_fuse_lseek(a0, a1, a2, res)) return 1;                                                      /* SEEK_DATA / SEEK_HOLE of a FUSE file: LSEEK */
     switch (n) {
     case 217: RET(hs(HOP_getdents64, (long) a0, (long) a1, (long) a2, 0, 0, 0));
     case 2:   { long hf = fl_g2h((long) a1); if (is_cpuinfo(p0, hf)) return 0;

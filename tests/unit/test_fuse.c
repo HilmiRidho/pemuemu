@@ -8,6 +8,8 @@
  *     (and none for a mount the server was never asked anything on);
  *   - the cache budget: least recently used files go back to stubs, an fd open on an evicted file keeps its content, the next open fetches again, the file just
  *     fetched and files used within the grace period are spared;
+ *   - FORGET / BATCH_FORGET (queued, one message per exchange), FLUSH before RELEASE (and not after FOPEN_NOFLUSH or ENOSYS), ACCESS (the mask, the server's
+ *     error, ENOSYS remembered, none with default_permissions), LSEEK (SEEK_DATA / SEEK_HOLE, ENXIO from the server, ENOSYS remembered, not for directories);
  *   - cleanup: the cache directory is gone after teardown and after fuse_cleanup.
  * Built and run by tests/run.sh (nothing to register). */
 #define _GNU_SOURCE
@@ -51,8 +53,11 @@ static uint8_t pat(uint64_t i) { return (uint8_t) (i * 13 + (i >> 7)); }
 struct srv {
     int fd, plus;                                   /* plus: 0 = accept READDIRPLUS, 1 = advertise it but answer ENOSYS, 2 = do not advertise it */
     int noxattr;                                    /* 1: GETXATTR / LISTXATTR answer ENOSYS */
+    int noflush, noaccess, nolseek, noflush_flag;   /* 1: FLUSH / ACCESS / LSEEK answer ENOSYS; noflush_flag: OPEN says FOPEN_NOFLUSH */
     pthread_t th;
     volatile long init, plus_req, readdir_req, lookup_total, lookup_pl, read_[NN + 1], int_ok, destroy, statfs, xattr, forget;
+    volatile long batch_req, batch_n, flush, rel_after_flush, access, access_mask, lseek, lseek_fh;
+    volatile uint64_t flush_fh;
     volatile uint64_t hang_unique;
 };
 static void sreply(struct srv *s, uint64_t unique, int err, const void *p, uint64_t n) {
@@ -71,13 +76,23 @@ static void *server(void *arg) {
         case FUSE_INIT: { uint8_t o[64]; memset(o, 0, sizeof o); *(uint32_t*) o = 7; *(uint32_t*) (o + 4) = 31; *(uint32_t*) (o + 8) = 131072;
                           *(uint32_t*) (o + 12) = s->plus == 2 ? 0 : (FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO); *(uint32_t*) (o + 20) = 131072; s->init++; sreply(s, h->unique, 0, o, sizeof o); break; }
         case FUSE_FORGET: s->forget++; break;
+        case FUSE_BATCH_FORGET: { struct fuse_batch_forget_in_w *b = (struct fuse_batch_forget_in_w*) a; if (h->len == sizeof *h + sizeof *b + b->count * sizeof(struct fuse_forget_one_w)) s->batch_n += b->count; s->batch_req++; break; }
+        case FUSE_FLUSH: { struct fuse_flush_in_w *f = (struct fuse_flush_in_w*) a; s->flush++; s->flush_fh = f->fh; if (s->noflush) { sreply(s, h->unique, -ENOSYS, 0, 0); break; } sreply(s, h->unique, 0, 0, 0); break; }
+        case FUSE_ACCESS: { struct fuse_access_in_w *x = (struct fuse_access_in_w*) a; s->access++; s->access_mask = (long) x->mask;
+                            if (s->noaccess) { sreply(s, h->unique, -ENOSYS, 0, 0); break; }
+                            sreply(s, h->unique, h->nodeid == 4 && (x->mask & 2) ? -EACCES : 0, 0, 0); break; }      /* sub/x is not writable */
+        case FUSE_LSEEK: { struct fuse_lseek_in_w *l = (struct fuse_lseek_in_w*) a; s->lseek++; s->lseek_fh = (long) l->fh;
+                           if (s->nolseek) { sreply(s, h->unique, -ENOSYS, 0, 0); break; }
+                           uint64_t sz = nd[h->nodeid].size; struct fuse_lseek_out_w o; o.offset = l->whence == 4 ? sz : l->offset;       /* the file is all data: HOLE = the end */
+                           if (l->offset >= sz) { sreply(s, h->unique, -ENXIO, 0, 0); break; }
+                           sreply(s, h->unique, 0, &o, sizeof o); break; }
         case FUSE_LOOKUP: { int p = (int) h->nodeid, f = 0; for (int i = 2; i <= NN; i++) if (nd[i].parent == p && !strcmp(nd[i].name, (char*) a)) f = i;
                             if (!f) { sreply(s, h->unique, -ENOENT, 0, 0); break; }
                             s->lookup_total++; if (nd[f].parent == 6) s->lookup_pl++;
                             struct fuse_entry_w e; memset(&e, 0, sizeof e); e.nodeid = (uint64_t) f; e.generation = 1; fill_attr(&e.attr, f); sreply(s, h->unique, 0, &e, sizeof e); break; }
         case FUSE_OPENDIR: case FUSE_OPEN: { if (h->opcode == FUSE_OPEN && h->nodeid == 12) { s->hang_unique = h->unique; break; }       /* never answered */
-                            struct fuse_open_out_w o; memset(&o, 0, sizeof o); o.fh = 100 + h->nodeid; sreply(s, h->unique, 0, &o, sizeof o); break; }
-        case FUSE_RELEASE: case FUSE_RELEASEDIR: sreply(s, h->unique, 0, 0, 0); break;
+                            struct fuse_open_out_w o; memset(&o, 0, sizeof o); o.fh = 100 + h->nodeid; if (h->opcode == FUSE_OPEN && s->noflush_flag) o.open_flags = FUSE_FOPEN_NOFLUSH; sreply(s, h->unique, 0, &o, sizeof o); break; }
+        case FUSE_RELEASE: case FUSE_RELEASEDIR: if (h->opcode == FUSE_RELEASE && ((struct fuse_release_in_w*) a)->fh == s->flush_fh) s->rel_after_flush++; sreply(s, h->unique, 0, 0, 0); break;
         case FUSE_READLINK: sreply(s, h->unique, 0, nd[h->nodeid].link, strlen(nd[h->nodeid].link)); break;
         case FUSE_READDIR: case FUSE_READDIRPLUS: {
             int plus = h->opcode == FUSE_READDIRPLUS;
@@ -186,6 +201,7 @@ int main(void) {
       p(hp, sizeof hp, RA, "sub"); CHECK(lstat(hp, &st) == 0 && S_ISDIR(st.st_mode), "sub is a directory");
       p(hp, sizeof hp, RA, "ln"); char lt[64]; ssize_t ll = readlink(hp, lt, sizeof lt - 1); if (ll > 0) lt[ll] = 0; CHECK(ll == 9 && !strcmp(lt, "hello.txt"), "ln is a symlink to hello.txt");
       p(hp, sizeof hp, RA, "hello.txt"); CHECK(lstat(hp, &st) == 0 && st.st_mtime == 1700000002, "the mtime of the server is kept"); }
+    CHECK(wait_for(&A.batch_n, 8) && A.batch_req == 1 && A.forget == 0, "forgets: the 8 entries of the root leave in ONE BATCH_FORGET (requests %ld, nodes %ld, single %ld)", A.batch_req, A.batch_n, A.forget);
     { long pr = A.plus_req; CHECK(fuse_touch(RA) == 0 && A.plus_req == pr, "a directory that is filled is not listed again"); }
     /* the children of pl came with READDIRPLUS: listing pl must not LOOKUP them */
     p(hp, sizeof hp, RA, "pl/a"); CHECK(fuse_pre(hp) == 0, "fuse_pre fills the directory that holds pl/a");
@@ -194,6 +210,7 @@ int main(void) {
     p(hp, sizeof hp, RA, "hello.txt");
     { uint8_t b[32]; CHECK(fuse_touch(hp) == 0, "fetch hello.txt"); int n = read_all(hp, b, sizeof b); CHECK(n == 6 && !memcmp(b, "hello\n", 6), "hello.txt content (%d bytes)", n);
       CHECK(A.read_[2] == 1, "one READ"); CHECK(fuse_touch(hp) == 0 && A.read_[2] == 1, "a second open does not fetch again"); }
+    CHECK(wait_for(&A.forget, 1) && A.flush == 1 && A.flush_fh == 102 && A.rel_after_flush == 1, "FLUSH (fh of the OPEN) before RELEASE, once per fetch (flush %ld, fh %llu, release after flush %ld, single forgets %ld)", A.flush, (unsigned long long) A.flush_fh, A.rel_after_flush, A.forget);
     p(hp, sizeof hp, RA, "sub/x"); p(hp2, sizeof hp2, RA, "sub"); CHECK(fuse_touch(hp2) == 0, "open of sub fills it"); CHECK(fuse_touch(hp) == 0, "fetch sub/x");
     { struct stat st; CHECK(lstat(hp, &st) == 0 && (st.st_mode & 0777) == 0600, "mode 600 after the fetch"); }
     p(hp, sizeof hp, RA, "nothere"); { struct stat st; CHECK(fuse_touch(hp) == 0 && lstat(hp, &st) != 0, "a name the server does not have is the host's ENOENT"); }
@@ -219,6 +236,22 @@ int main(void) {
       p(hp2, sizeof hp2, RA, "ln"); CHECK(fuse_xattr(hp2, "user.k", b, sizeof b) == -ENODATA, "the link itself has none (the caller follows it for getxattr)");
       A.xattr = 0; A.noxattr = 1; CHECK(fuse_xattr(hp, "user.k", b, sizeof b) == -ENOTSUP, "ENOSYS from the server is ENOTSUP, as the kernel's"); A.noxattr = 0; }
     { char h2[PATH_MAX + 64]; snprintf(h2, sizeof h2, "/etc/passwd"); struct fuse_gstatfs g; CHECK(fuse_statfs(h2, &g) == -ENOTCONN, "statfs of a path that is not below a mount is refused here, not asked of a server"); }
+
+    /* ---- ACCESS and LSEEK (mount A answers both) */
+    p(hp, sizeof hp, RA, "hello.txt"); p(hp2, sizeof hp2, RA, "sub/x");
+    CHECK(fuse_access(hp, 4) == 0 && A.access == 1 && A.access_mask == 4, "access(R_OK): the server is asked with mask 4 (%ld)", A.access_mask);
+    CHECK(fuse_access(hp, 0x1f) == 0 && A.access_mask == 7, "only the rwx bits of the mask are sent (%ld)", A.access_mask);
+    CHECK(fuse_access(hp2, 4) == 0 && fuse_access(hp2, 2) == -EACCES && fuse_access(hp2, 6) == -EACCES, "the server's EACCES is the answer for W_OK, its OK for R_OK");
+    CHECK(fuse_access(RA, 1) == 0, "access of the mount point itself");
+    CHECK(fuse_access("/etc/passwd", 4) == -ENOTCONN, "access of a path that is not below a mount is not asked of a server");
+    { uint64_t o = 99; long l0 = A.lseek;
+      CHECK(fuse_lseek(hp, 2, 3, &o) == 0 && o == 2 && A.lseek == l0 + 1 && A.lseek_fh == 102, "SEEK_DATA 2 -> 2, LSEEK carries the fh of its own OPEN (%llu, fh %ld)", (unsigned long long) o, A.lseek_fh);
+      CHECK(fuse_lseek(hp, 0, 4, &o) == 0 && o == 6, "SEEK_HOLE 0 -> the end (%llu)", (unsigned long long) o);
+      CHECK(fuse_lseek(hp, 6, 3, &o) == -ENXIO, "SEEK_DATA at the end: ENXIO from the server");
+      CHECK(A.read_[2] == 1, "no fetch was needed for any of this");
+      p(hp2, sizeof hp2, RA, "sub"); l0 = A.lseek; CHECK(fuse_lseek(hp2, 0, 3, &o) == -ENOSYS && A.lseek == l0, "a directory: nobody is asked, the host answers");
+      CHECK(fuse_lseek(RA, 0, 3, &o) == -ENOSYS && A.lseek == l0, "the mount point: the same");
+      CHECK(A.flush >= 4 && A.rel_after_flush == A.flush, "every OPEN of a question is flushed and released (flush %ld, release after flush %ld)", A.flush, A.rel_after_flush); }
 
     /* ---- the cache budget */
     {   struct fuse_mnt m; char e1[PATH_MAX + 256], e2[PATH_MAX + 256]; struct stat st; uint8_t *b1 = malloc(100000), *b2 = malloc(100000);
@@ -272,12 +305,23 @@ int main(void) {
     { struct fuse_caps c; struct fuse_mnt m; fuse_parse(RB, &m); fuse_caps_get(&m, &c); CHECK((c.state & FUSE_ST_NO_PLUS) && (c.flags & FUSE_DO_READDIRPLUS), "the refusal is remembered in the marker for every process"); }
     p(hp, sizeof hp, RB, "sub"); CHECK(fuse_touch(hp) == 0, "list another directory"); CHECK(B.plus_req == 1, "READDIRPLUS was not tried again (%ld)", B.plus_req);
     p(hp, sizeof hp, RB, "pl"); CHECK(fuse_touch(hp) == 0, "and pl, with LOOKUPs now"); CHECK(B.lookup_pl >= 3, "pl's children were looked up one by one (%ld)", B.lookup_pl);
+    B.noflush = B.noaccess = B.nolseek = 1;
+    { uint64_t o; p(hp, sizeof hp, RB, "hello.txt"); p(hp2, sizeof hp2, RB, "sub/x");
+      CHECK(fuse_touch(hp) == 0 && fuse_touch(hp2) == 0 && B.flush == 1, "FLUSH answered ENOSYS: asked once, not again for the next fetch (%ld)", B.flush);
+      CHECK(fuse_access(hp, 4) == -ENOSYS && fuse_access(hp2, 4) == -ENOSYS && B.access == 1, "ACCESS answered ENOSYS: remembered, asked once (%ld)", B.access);
+      CHECK(fuse_lseek(hp, 0, 3, &o) == -ENOSYS && fuse_lseek(hp, 0, 3, &o) == -ENOSYS && B.lseek == 1, "LSEEK answered ENOSYS: remembered, asked once (%ld)", B.lseek);
+      struct fuse_caps c; struct fuse_mnt m; fuse_parse(RB, &m); fuse_caps_get(&m, &c);
+      CHECK((c.state & (FUSE_ST_NO_FLUSH | FUSE_ST_NO_ACCESS | FUSE_ST_NO_LSEEK)) == (FUSE_ST_NO_FLUSH | FUSE_ST_NO_ACCESS | FUSE_ST_NO_LSEEK) && (c.state & FUSE_ST_NO_PLUS) && (c.flags & FUSE_DO_READDIRPLUS), "the three bits are kept beside the others in the marker"); }
     fuse_teardown(RB); pthread_join(B.th, NULL); CHECK(B.destroy == 1, "DESTROY on B too"); { long r; fuse_sys(3, (uint64_t) B.fd, 0, 0, &r); close(B.fd); }
 
     /* ---- mount C: the server does not advertise READDIRPLUS at all */
     struct srv C; memset(&C, 0, sizeof C); C.plus = 2; char RC[PATH_MAX + 128];
     CHECK(start_mount(&C, RC, sizeof RC, 1) == 0, "mount C");
     CHECK(fuse_touch(RC) == 0 && C.plus_req == 0 && C.readdir_req >= 1, "no READDIRPLUS flag from the server: it is never sent (plus %ld readdir %ld)", C.plus_req, C.readdir_req);
+    { struct fuse_minfo mi; memset(&mi, 0, sizeof mi); snprintf(mi.fs, sizeof mi.fs, "fuse"); snprintf(mi.src, sizeof mi.src, "c"); mi.opts = FUSE_OPT_DEFAULT_PERMS; fuse_tab_add("/mnt/c", RC, &mi);
+      p(hp, sizeof hp, RC, "hello.txt");
+      CHECK(fuse_access(hp, 4) == -ENOSYS && C.access == 0, "default_permissions: the kernel checks the mode, ACCESS is never sent (%ld)", C.access);
+      C.noflush_flag = 1; CHECK(fuse_touch(hp) == 0 && C.flush == 0, "FOPEN_NOFLUSH from the server: no FLUSH (%ld)", C.flush); }
     fuse_teardown(RC); pthread_join(C.th, NULL); { long r; fuse_sys(3, (uint64_t) C.fd, 0, 0, &r); close(C.fd); }
 
     /* ---- mount D: never used, nobody reads requests: teardown must not wait for a DESTROY (INIT was never done) */

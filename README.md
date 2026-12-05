@@ -198,7 +198,8 @@ Limits:
 - FIFOs, sockets and devices of the served tree are left out;
 - the server must use `read`/`readv` and `write`/`writev` on the fd (libfuse does);
 - a request not answered within the timeout fails with `ETIMEDOUT`;
-- no `BATCH_FORGET`, `ACCESS`, `FLUSH`, `LSEEK`; at most 16 mounts per session;
+- `ACCESS` is sent for `access`/`faccessat`/`faccessat2` (not `chdir`, not with `default_permissions`): the server's error is the answer, its OK never widens the mode bits of the cache file; `LSEEK` for `SEEK_DATA`/`SEEK_HOLE`; `FLUSH` before each release of a fetched file (its result is not reported); forgets leave as `BATCH_FORGET`. A server that answers `ENOSYS` to one of them is not asked again;
+- at most 16 mounts per session;
 - not yet tested with a real AppImage runtime.
 
 ## Troubleshooting

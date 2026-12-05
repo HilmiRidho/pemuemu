@@ -54,7 +54,7 @@ static struct { const char *name; int parent; u32 mode; u64 size; const char *da
 };
 static u8 prog[1 << 20]; static u64 proglen;
 static u8 big(u64 i) { return (u8) (i * 7 + (i >> 8)); }
-static long cnt_read[N + 1], cnt_lookup[N + 1], cnt_init, cnt_plus, cnt_readdir_pl, cnt_int_ok, cnt_destroy, cnt_statfs, cnt_xattr; static u64 hang_unique;
+static long cnt_read[N + 1], cnt_lookup[N + 1], cnt_init, cnt_plus, cnt_readdir_pl, cnt_int_ok, cnt_destroy, cnt_statfs, cnt_xattr, cnt_flush, cnt_access, cnt_lseek, cnt_batch; static u64 hang_unique;
 
 static void reply(int fd, u64 unique, int err, const void *p, u64 n) {
     static u8 b[1 << 17]; struct out_h *o = (struct out_h*) b; o->len = sizeof *o + (u32) n; o->error = err; o->unique = unique;
@@ -71,6 +71,11 @@ static void server(int fd) {
         switch (h->opcode) {
         case 26: { u8 o[64]; memset(o, 0, sizeof o); *(u32*) o = 7; *(u32*) (o + 4) = 31; *(u32*) (o + 8) = 131072; *(u32*) (o + 12) = (1u << 13) | (1u << 14); *(u32*) (o + 20) = 131072; cnt_init++; reply(fd, h->unique, 0, o, sizeof o); break; }
         case 2: break;                                               /* FORGET: no answer */
+        case 42: cnt_batch++; break;                                 /* BATCH_FORGET: no answer either */
+        case 25: cnt_flush++; reply(fd, h->unique, 0, 0, 0); break;  /* FLUSH */
+        case 34: cnt_access++; reply(fd, h->unique, h->nodeid == 5 && (*(u32*) arg & 2) ? -13 /* EACCES */ : 0, 0, 0); break;     /* ACCESS: d/x is not writable */
+        case 46: { cnt_lseek++; u64 off = ((u64*) arg)[1]; u32 wh = *(u32*) (arg + 16); u64 sz = nd[h->nodeid].size;                  /* LSEEK: all data, the hole is at the end */
+                   u64 o = wh == 4 ? sz : off; if (off >= sz) reply(fd, h->unique, -6 /* ENXIO */, 0, 0); else reply(fd, h->unique, 0, &o, 8); break; }
         case 1: { int p = (int) h->nodeid, f = 0; for (int i = 2; i <= N; i++) if (nd[i].parent == p && seq(nd[i].name, (char*) arg)) f = i;
                   if (!f) { reply(fd, h->unique, -2, 0, 0); break; }
                   cnt_lookup[f]++; struct entry e; memset(&e, 0, sizeof e); e.nodeid = (u64) f; e.generation = 1; e.attr_valid = 1; e.entry_valid = 1; fill_attr(&e.a, f);
@@ -120,8 +125,8 @@ static void server(int fd) {
     long f = sc(2, (long) "/tmp/fuse.stats", 0101 | 01000, 0644, 0, 0, 0);
     if (f >= 0) {
         static char b[512]; u64 k = 0; const long v[] = { cnt_init, cnt_read[6], cnt_read[11], cnt_read[10], cnt_lookup[10], cnt_lookup[11], cnt_read[2], cnt_read[7],
-                                                          cnt_plus, cnt_lookup[18] + cnt_lookup[19] + cnt_lookup[20] + cnt_readdir_pl, cnt_int_ok, cnt_destroy, cnt_read[15], cnt_read[16], cnt_statfs, cnt_xattr };
-        for (int i = 0; i < 16; i++) { char t[24]; int j = 23; t[j] = 0; long x = v[i]; do { t[--j] = '0' + x % 10; x /= 10; } while (x); u64 l = slen(t + j); memcpy(b + k, t + j, l); k += l; b[k++] = '\n'; }
+                                                          cnt_plus, cnt_lookup[18] + cnt_lookup[19] + cnt_lookup[20] + cnt_readdir_pl, cnt_int_ok, cnt_destroy, cnt_read[15], cnt_read[16], cnt_statfs, cnt_xattr, cnt_flush, cnt_access, cnt_lseek, cnt_batch };
+        for (int i = 0; i < 20; i++) { char t[24]; int j = 23; t[j] = 0; long x = v[i]; do { t[--j] = '0' + x % 10; x /= 10; } while (x); u64 l = slen(t + j); memcpy(b + k, t + j, l); k += l; b[k++] = '\n'; }
         sc(1, f, (long) b, (long) k, 0, 0, 0); sc(3, f, 0, 0, 0, 0, 0);
     }
     sc(231, 0, 0, 0, 0, 0, 0);
@@ -214,6 +219,19 @@ int main(int argc, char **argv, char **envp) {
       r = sc(192, (long) "/mnt/f/ln", (long) "user.k", (long) xb, sizeof xb, 0, 0); checkn(r, -61, "lgetxattr asks about the link itself (it has none)");
       r = sc(191, (long) "/mnt/f/ln", (long) "user.k", (long) xb, sizeof xb, 0, 0); check(r == 3, "getxattr follows the link to hello.txt");
       if (fd >= 0) sc(3, fd, 0, 0, 0, 0, 0); }
+    /* ACCESS (access, faccessat, faccessat2) and LSEEK (SEEK_DATA / SEEK_HOLE): the server answers, the position of the fd follows */
+    r = sc(21, (long) "/mnt/f/hello.txt", 4, 0, 0, 0, 0); checkn(r, 0, "access(R_OK) of hello.txt");
+    r = sc(21, (long) "/mnt/f/d/x", 4, 0, 0, 0, 0); checkn(r, 0, "access(R_OK) of d/x: the server agrees");
+    r = sc(21, (long) "/mnt/f/d/x", 2, 0, 0, 0, 0); checkn(r, -13, "access(W_OK) of d/x: EACCES from the server's ACCESS");
+    r = sc(269, -100, (long) "/mnt/f/d/x", 2, 0, 0, 0); checkn(r, -13, "faccessat(W_OK): the same");
+    r = sc(439, -100, (long) "/mnt/f/d/x", 2, 0, 0, 0); checkn(r, -13, "faccessat2(W_OK): the same");
+    { long fd = sc(2, (long) "/mnt/f/hello.txt", 0, 0, 0, 0, 0);
+      r = fd >= 0 ? sc(8, fd, 3, 3 /* SEEK_DATA */, 0, 0, 0) : -1; checkn(r, 3, "lseek(SEEK_DATA, 3) answered by the server");
+      r = fd >= 0 ? sc(8, fd, 0, 1 /* SEEK_CUR */, 0, 0, 0) : -1; checkn(r, 3, "and the position of the fd is there");
+      r = fd >= 0 ? sc(8, fd, 0, 4 /* SEEK_HOLE */, 0, 0, 0) : -1; checkn(r, 11, "lseek(SEEK_HOLE, 0) = the end of the file");
+      r = fd >= 0 ? sc(8, fd, 11, 3, 0, 0, 0) : -1; checkn(r, -6, "lseek(SEEK_DATA) at the end: ENXIO from the server");
+      r = fd >= 0 ? sc(8, fd, 2, 0 /* SEEK_SET */, 0, 0, 0) : -1; checkn(r, 2, "SEEK_SET is the host's, not asked of the server");
+      if (fd >= 0) sc(3, fd, 0, 0, 0, 0, 0); }
     /* cache budget (PEMU_FUSE_CACHE_MAX=400k, PEMU_FUSE_EVICT_GRACE=0 in fuse.sh): ev1 + ev2 do not fit together.  An fd of ev1 that is open while ev2 pushes it out keeps its content;
      * ev1 is a stub again afterwards (same size, no blocks) and the next open fetches it a second time. */
     { static u8 e1[250000]; long fd1 = sc(2, (long) "/mnt/f/ev1", 0, 0, 0, 0, 0), t = 0, n; int good = fd1 >= 0;
@@ -261,7 +279,7 @@ int main(int argc, char **argv, char **envp) {
       if (r == 0) sc(166, (long) "/mnt/g", 0, 0, 0, 0, 0);
       if (d3 >= 0) sc(3, d3, 0, 0, 0, 0, 0); }
     char sb[512]; int k = rd_all("/tmp/fuse.stats", sb, sizeof sb - 1); sb[k > 0 ? k : 0] = 0;
-    long v[16], vi = 0, cur = 0; for (int i = 0; i < k && vi < 16; i++) { if (sb[i] == '\n') { v[vi++] = cur; cur = 0; } else cur = cur * 10 + (sb[i] - '0'); }
+    long v[20], vi = 0, cur = 0; for (int i = 0; i < k && vi < 20; i++) { if (sb[i] == '\n') { v[vi++] = cur; cur = 0; } else cur = cur * 10 + (sb[i] - '0'); }
     checkn(v[0], 1, "INIT was sent once");
     check(v[1] >= 4, "big needed several READ requests");
     checkn(v[2], 0, "lazy: unused (300000 bytes, never opened) was never read");
@@ -274,6 +292,10 @@ int main(int argc, char **argv, char **envp) {
     checkn(v[11], 1, "DESTROY was sent once, at umount");
     check(v[12] >= 8, "ev1 was read from the server twice (fetched, evicted, fetched again)");
     check(v[14] >= 3 && v[15] >= 8, "STATFS and xattr requests reached the server");
+    check(v[16] >= 4, "FLUSH was sent before the RELEASE of fetched files");
+    checkn(v[17], 5, "ACCESS: one request per access call that is not answered by the host (5)");
+    checkn(v[18], 3, "LSEEK: SEEK_DATA, SEEK_HOLE, SEEK_DATA (SEEK_SET and SEEK_CUR stay local)");
+    check(v[19] >= 1, "BATCH_FORGET: the entries of a listing were forgotten in one request");
     out(fails ? "fuse: FAILED\n" : "fuse: all ok\n");
     return fails ? 1 : 0;
 }

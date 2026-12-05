@@ -30,8 +30,15 @@
  *   <dir>/mk/D<hash>   directory <hash(relative path)> is filled,   <dir>/mk/F<hash>  file content is fetched,   <dir>/mk/INIT  INIT is done.
  * A re-exec'd pemu (guest execve) learns the cache base from the hidden option --fuse-dir; the mounts come back as -b entries and from the table.
  *
- * Requests sent: INIT (asks for READDIRPLUS), LOOKUP, FORGET, OPENDIR / READDIR / READDIRPLUS / RELEASEDIR, READLINK, OPEN / READ / RELEASE, STATFS, GETXATTR,
- * LISTXATTR, INTERRUPT (when a request times out), DESTROY (at umount, for a mount that was ever used).
+ * Requests sent: INIT (asks for READDIRPLUS), LOOKUP, FORGET / BATCH_FORGET, OPENDIR / READDIR / READDIRPLUS / RELEASEDIR, READLINK, OPEN / READ / FLUSH / RELEASE,
+ * STATFS, GETXATTR, LISTXATTR, ACCESS, LSEEK, INTERRUPT (when a request times out), DESTROY (at umount, for a mount that was ever used).
+ *   - forgets are queued (per thread) and leave in one BATCH_FORGET (a single one as FORGET, as the kernel does) when the exchange that made them ends (fuse_unlock) or
+ *     after 64 of them: a READDIRPLUS listing of a big directory costs a few messages, not one per name.
+ *   - FLUSH goes before every RELEASE of a file (the kernel's close()), unless the server said FOPEN_NOFLUSH in OPEN; ENOSYS is remembered (no_flush).
+ *   - access / faccessat / faccessat2 of a path below a mount ask ACCESS (not for a mount with default_permissions, where the kernel checks the mode itself).  The
+ *     server's error is the answer; its OK or ENOSYS (remembered: no_access) leaves the decision to the mode bits of the cache file, so it is never more permissive.
+ *   - lseek(SEEK_DATA / SEEK_HOLE) on an fd of a regular file below a mount asks LSEEK (OPEN + LSEEK + FLUSH + RELEASE on a handle of its own: no handle outlives the
+ *     fetch), then moves the position of the cache file's fd.  ENOSYS is remembered (no_lseek) and the host's lseek on the cache file answers.
  *   - READDIRPLUS is used when the server accepted it in INIT: the entries come with the listing, no LOOKUP per name.  A server that answers ENOSYS is asked
  *     READDIR + LOOKUP from then on (kept in the INIT marker, so for every process).
  *   - statfs / fstatfs and get / list xattr (path, l-, f- variants) on a path below a mount are asked of the server (core_fuse_sys in mount.inc.h); setxattr /
@@ -53,7 +60,7 @@
  *     dup / dup2 / dup3 and fcntl(F_DUPFD / F_DUPFD_CLOEXEC) of the fd are followed (up to 4 fds per /dev/fuse), close_range is not; closing the last fd of a /dev/fuse
  *     frees its slot and drops the listener (the clients then get ENOTCONN, as when the connection is aborted);
  *   - a server that does not answer within PEMU_FUSE_TIMEOUT seconds (default 60) makes that request fail with ETIMEDOUT (a real kernel waits for ever) and is
- *     sent an INTERRUPT; no BATCH_FORGET, ACCESS, FLUSH, LSEEK or notification is ever sent / handled;
+ *     sent an INTERRUPT; no notification is ever handled; chdir does not send ACCESS, and an error of FLUSH is not reported (nothing maps to the close() of a fetch);
  *   - the server must run as a separate process (or thread) from whoever first touches the mount: a server that touches its own mount before it reads
  *     requests would wait for itself, as it would on a real kernel;
  *   - at most FUSE_NTAB mounts at a time in a session; a server that dies without umount leaves its clients with ENOTCONN (their connection closes).
@@ -64,6 +71,11 @@
 /* ---- wire format (linux/fuse.h, protocol 7.x; little endian on both hosts) */
 #define FUSE_LOOKUP 1
 #define FUSE_FORGET 2
+#define FUSE_FLUSH 25
+#define FUSE_ACCESS 34
+#define FUSE_BATCH_FORGET 42
+#define FUSE_LSEEK 46
+#define FUSE_FOPEN_NOFLUSH (1u << 5)                    /* OPEN reply flag: no FLUSH at close */
 #define FUSE_READLINK 5
 #define FUSE_STATFS 17
 #define FUSE_OPEN 14
@@ -97,6 +109,14 @@ struct fuse_getxattr_in_w { uint32_t size, pad; };
 struct fuse_getxattr_out_w { uint32_t size, pad; };
 struct fuse_kstatfs_w { uint64_t blocks, bfree, bavail, files, ffree; uint32_t bsize, namelen, frsize, pad, spare[6]; };
 struct fuse_interrupt_in_w { uint64_t unique; };
+struct fuse_flush_in_w { uint64_t fh; uint32_t unused, pad; uint64_t lock_owner; };
+struct fuse_access_in_w { uint32_t mask, pad; };
+struct fuse_lseek_in_w { uint64_t fh, offset; uint32_t whence, pad; };
+struct fuse_lseek_out_w { uint64_t offset; };
+struct fuse_forget_one_w { uint64_t nodeid, nlookup; };
+struct fuse_batch_forget_in_w { uint32_t count, dummy; };
+typedef char fuse_chk_fl[sizeof(struct fuse_flush_in_w) == 24 ? 1 : -1];
+typedef char fuse_chk_ls[sizeof(struct fuse_lseek_in_w) == 24 ? 1 : -1];
 typedef char fuse_chk_in[sizeof(struct fuse_in_hdr) == 40 ? 1 : -1];
 typedef char fuse_chk_out[sizeof(struct fuse_out_hdr) == 16 ? 1 : -1];
 typedef char fuse_chk_attr[sizeof(struct fuse_attr_w) == 88 ? 1 : -1];
@@ -251,7 +271,9 @@ static long fuse_lock(struct fuse_mnt *m) {
     if (r < 0) { __sync_lock_release(&fuse_lk); return r; }
     return 0;
 }
+static void fuse_fq_flush(struct fuse_mnt *m);             /* below, with fuse_xchg */
 static void fuse_unlock(struct fuse_mnt *m) {
+    fuse_fq_flush(m);                                   /* queued forgets leave before the next process may talk to the server */
     struct img_flock fl = { 2 /* F_UNLCK */, 0, 0, 1, 0 };
     hs(HOP_fcntl, m->lockfd, 6 /* F_SETLK */, (long) &fl, 0, 0, 0);
     __sync_lock_release(&fuse_lk);
@@ -289,6 +311,9 @@ static void fuse_mark_f(const struct fuse_mnt *m, const char *rel, uint64_t size
 }
 /* what the server said in INIT, kept in the INIT marker for every process: { flags we asked and it accepted, state bits } */
 #define FUSE_ST_NO_PLUS 1u                                              /* READDIRPLUS answered ENOSYS: use READDIR + LOOKUP from now on */
+#define FUSE_ST_NO_FLUSH 2u                                             /* FLUSH / ACCESS / LSEEK answered ENOSYS: not asked again (the kernel's no_flush, no_access, no_lseek) */
+#define FUSE_ST_NO_ACCESS 4u
+#define FUSE_ST_NO_LSEEK 8u
 struct fuse_caps { uint32_t flags, state; };
 static void fuse_caps_get(const struct fuse_mnt *m, struct fuse_caps *c) {
     char mp[PATH_MAX + 40]; fuse_marker(m, 'I', "", mp, sizeof mp); memset(c, 0, sizeof *c);
@@ -312,7 +337,7 @@ static __thread int fuse_tmo_once;                      /* > 0: the timeout of t
 
 /* ---- one exchange with the server.  The caller holds fuse_lock(): one request in flight per mount.
  * The request goes over a connection to the server's process (fuse_srv_read hands it to the guest's read); the answer comes back the same way.
- * FORGET has no answer.  A reply that is not for this request (left by an exchange that was cut short) is dropped. */
+ * FORGET / BATCH_FORGET have no answer.  A reply that is not for this request (left by an exchange that was cut short) is dropped. */
 static long fuse_xchg(struct fuse_mnt *m, uint32_t op, uint64_t node, const void *in, size_t inl, void *out, size_t outcap, size_t *outl) {
     static __thread unsigned char rq[PATH_MAX + 128], rb[FUSE_CHUNK + 4096];
     if (inl > PATH_MAX) return -ENAMETOOLONG;
@@ -331,7 +356,7 @@ static long fuse_xchg(struct fuse_mnt *m, uint32_t op, uint64_t node, const void
         long w = hs(HOP_write, m->b, (long) rq, (long) h->len, 0, 0, 0);
         if (w < 0) { fuse_drop_conn(m); if (attempt == 0 && (w == -EPIPE || w == -ECONNRESET)) continue; return w == -EPIPE || w == -ECONNRESET ? -ENOTCONN : w; }
         if (w != (long) h->len) return -EIO;
-        if (op == FUSE_FORGET) return 0;
+        if (op == FUSE_FORGET || op == FUSE_BATCH_FORGET) return 0;
         struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
         for (;;) {
             struct fuse_pollfd pf = { m->b, FUSE_POLLIN, 0 };
@@ -364,7 +389,31 @@ static long fuse_xchg(struct fuse_mnt *m, uint32_t op, uint64_t node, const void
     }
     return -ENOTCONN;
 }
-static void fuse_forget(struct fuse_mnt *m, uint64_t node) { uint64_t one = 1; if (node > FUSE_ROOT_ID) fuse_xchg(m, FUSE_FORGET, node, &one, sizeof one, NULL, 0, NULL); }
+/* forgets: queued per thread, sent when the caller lets go of the mount (fuse_unlock: every caller holds the lock, so the queue is only ever of that mount) or at
+ * 64.  One node = FORGET, more = one BATCH_FORGET, as the kernel's fuse_read_forget does for a server of protocol >= 7.16. */
+#define FUSE_FQ 64
+static __thread struct { uint64_t n[FUSE_FQ]; unsigned cnt; } fuse_fq;
+static void fuse_fq_flush(struct fuse_mnt *m) {
+    unsigned c = fuse_fq.cnt; if (!c) return;
+    fuse_fq.cnt = 0;
+    if (c == 1) { uint64_t one = 1; fuse_xchg(m, FUSE_FORGET, fuse_fq.n[0], &one, sizeof one, NULL, 0, NULL); return; }
+    static __thread unsigned char b[sizeof(struct fuse_batch_forget_in_w) + FUSE_FQ * sizeof(struct fuse_forget_one_w)];
+    struct fuse_batch_forget_in_w bh = { c, 0 }; memcpy(b, &bh, sizeof bh);
+    for (unsigned i = 0; i < c; i++) { struct fuse_forget_one_w f = { fuse_fq.n[i], 1 }; memcpy(b + sizeof bh + i * sizeof f, &f, sizeof f); }
+    fuse_xchg(m, FUSE_BATCH_FORGET, 0, b, sizeof bh + c * sizeof(struct fuse_forget_one_w), NULL, 0, NULL);
+}
+static void fuse_forget(struct fuse_mnt *m, uint64_t node) {
+    if (node <= FUSE_ROOT_ID) return;
+    if (fuse_fq.cnt == FUSE_FQ) fuse_fq_flush(m);
+    fuse_fq.n[fuse_fq.cnt++] = node;
+}
+/* FLUSH before RELEASE (the kernel's close() of a file).  The reply of the server is not reported: nothing in the guest corresponds to the close of a fetch. */
+static void fuse_flush(struct fuse_mnt *m, uint64_t node, uint64_t fh, uint32_t oflags) {
+    if (oflags & FUSE_FOPEN_NOFLUSH) return;
+    struct fuse_caps c; fuse_caps_get(m, &c); if (c.state & FUSE_ST_NO_FLUSH) return;
+    struct fuse_flush_in_w f; memset(&f, 0, sizeof f); f.fh = fh; f.lock_owner = (uint64_t) host_getpid();
+    if (fuse_xchg(m, FUSE_FLUSH, node, &f, sizeof f, NULL, 0, NULL) == -ENOSYS) { c.state |= FUSE_ST_NO_FLUSH; fuse_caps_set(m, &c); }
+}
 
 static long fuse_session_init(struct fuse_mnt *m) {
     if (fuse_marked(m, 'I', "")) return 0;
@@ -493,9 +542,9 @@ static long fuse_fetch(struct fuse_mnt *m, const char *rel, uint64_t *fetched) {
     long depth = fuse_walk(m, rel, nodes, &at); if (depth <= 0) return depth < 0 ? depth : -EISDIR;
     uint64_t fn = nodes[depth];
     snprintf(hp, sizeof hp, "%s/root/%s", m->dir, rel);
-    long r; uint64_t fh = 0; int opened = 1; struct fuse_open_in_w oi = { O_RDONLY, 0 }; struct fuse_open_out_w oo; size_t ol = 0;
+    long r; uint64_t fh = 0; uint32_t of = 0; int opened = 1; struct fuse_open_in_w oi = { O_RDONLY, 0 }; struct fuse_open_out_w oo; size_t ol = 0;
     r = fuse_xchg(m, FUSE_OPEN, fn, &oi, sizeof oi, &oo, sizeof oo, &ol);
-    if (r == -ENOSYS) { opened = 0; r = 0; } else if (r == 0 && ol >= sizeof oo) fh = oo.fh;
+    if (r == -ENOSYS) { opened = 0; r = 0; } else if (r == 0 && ol >= sizeof oo) { fh = oo.fh; of = oo.open_flags; }
     if (r == 0) {
         int fd = host_open(hp, O_WRONLY | O_CLOEXEC);
         if (fd < 0) r = -errno;
@@ -515,7 +564,7 @@ static long fuse_fetch(struct fuse_mnt *m, const char *rel, uint64_t *fetched) {
             if (fetched) *fetched = off;
             host_close(fd);
         }
-        if (opened) { struct fuse_release_in_w rl; memset(&rl, 0, sizeof rl); rl.fh = fh; fuse_xchg(m, FUSE_RELEASE, fn, &rl, sizeof rl, NULL, 0, NULL); }
+        if (opened) { struct fuse_release_in_w rl; memset(&rl, 0, sizeof rl); rl.fh = fh; fuse_flush(m, fn, fh, of); fuse_xchg(m, FUSE_RELEASE, fn, &rl, sizeof rl, NULL, 0, NULL); }
     }
     for (long i = 1; i <= depth; i++) fuse_forget(m, nodes[i]);
     if (r == 0) { chmod(hp, (mode_t) (at.mode & 07777)); fuse_stamp(hp, &at); }
@@ -659,17 +708,22 @@ static long fuse_touch(const char *host) {
 static int fuse_minfo_get(const char *h, struct fuse_minfo *o);   /* below, with the table */
 /* ---- requests on one node of the cache that are not part of filling it: STATFS, GETXATTR, LISTXATTR (the guest's statfs / getxattr on a path or fd below a mount).
  * `host` is the host path of the node (below fuse_base).  0 or -errno. */
-static long fuse_node_call(const char *host, uint32_t op, const void *in, size_t inl, void *out, size_t outcap, size_t *outl, struct fuse_mnt *mo) {
+/* nobit != 0: the FUSE_ST_NO_* bit of an optional request (ACCESS): once the server answered ENOSYS it is not asked again, and not even looked up for */
+static long fuse_node_call2(const char *host, uint32_t op, const void *in, size_t inl, void *out, size_t outcap, size_t *outl, struct fuse_mnt *mo, uint32_t nobit) {
     struct fuse_mnt m; if (!fuse_parse(host, &m)) return -ENOTCONN;
     long r = fuse_lock(&m); if (r < 0) return r;
-    uint64_t nodes[FUSE_DEPTH]; struct fuse_attr_w at; long depth = -1;
+    uint64_t nodes[FUSE_DEPTH]; struct fuse_attr_w at; long depth = -1; struct fuse_caps cp; memset(&cp, 0, sizeof cp);
     r = fuse_session_init(&m);
+    if (r == 0 && nobit) { fuse_caps_get(&m, &cp); if (cp.state & nobit) r = -ENOSYS; }
     if (r == 0) { depth = fuse_walk(&m, m.rel, nodes, &at); if (depth < 0) r = depth; }
-    if (r == 0) r = fuse_xchg(&m, op, nodes[depth], in, inl, out, outcap, outl);
+    if (r == 0) { r = fuse_xchg(&m, op, nodes[depth], in, inl, out, outcap, outl); if (r == -ENOSYS && nobit) { cp.state |= nobit; fuse_caps_set(&m, &cp); } }
     for (long i = 1; i <= depth; i++) fuse_forget(&m, nodes[i]);
     fuse_unlock(&m);
     if (mo) *mo = m;
     return r == -ENOENT ? -EIO : r;
+}
+static long fuse_node_call(const char *host, uint32_t op, const void *in, size_t inl, void *out, size_t outcap, size_t *outl, struct fuse_mnt *mo) {
+    return fuse_node_call2(host, op, in, inl, out, outcap, outl, mo, 0);
 }
 /* the x86_64 `struct statfs` the guest sees, filled from the server's answer */
 struct fuse_gstatfs { uint64_t type, bsize, blocks, bfree, bavail, files, ffree; uint32_t fsid[2]; uint64_t namelen, frsize, flags, spare[4]; };
@@ -704,6 +758,42 @@ static long fuse_xattr(const char *host, const char *name, void *buf, size_t siz
         if (r == 0) r = (long) ol;
     }
     return r == -ENOSYS ? -ENOTSUP : r;
+}
+/* access(2) of a node: ACCESS, with the rwx bits of the mask (R_OK 4, W_OK 2, X_OK 1 are the kernel's MAY_READ / MAY_WRITE / MAY_EXEC).  0 = the server agrees,
+ * -ENOSYS = nobody was asked (the server has no ACCESS, or the mount has default_permissions: the kernel checks the mode itself), else the server's error. */
+static long fuse_access(const char *host, uint32_t mask) {
+    struct fuse_mnt m; if (!fuse_parse(host, &m)) return -ENOTCONN;
+    char rt[PATH_MAX + 8]; snprintf(rt, sizeof rt, "%s/root", m.dir);
+    struct fuse_minfo mi; memset(&mi, 0, sizeof mi);
+    if (fuse_minfo_get(rt, &mi) && (mi.opts & FUSE_OPT_DEFAULT_PERMS)) return -ENOSYS;
+    struct fuse_access_in_w a = { mask & 7u, 0 };
+    return fuse_node_call2(host, FUSE_ACCESS, &a, sizeof a, NULL, 0, NULL, NULL, FUSE_ST_NO_ACCESS);
+}
+/* lseek(SEEK_DATA = 3 / SEEK_HOLE = 4) of a regular file: the server's answer in *out.  The fetch closed its handle, so one is opened for the question (OPEN, LSEEK,
+ * FLUSH, RELEASE).  -ENOSYS = nobody was asked or the server has no LSEEK (remembered): the caller lets the host's lseek on the cache file answer.
+ * Any other error is the server's (ENXIO past the last data is a normal one). */
+static long fuse_lseek(const char *host, uint64_t offset, uint32_t whence, uint64_t *out) {
+    struct fuse_mnt m; if (!fuse_parse(host, &m) || !*m.rel) return -ENOSYS;
+    long r = fuse_lock(&m); if (r < 0) return r;
+    uint64_t nodes[FUSE_DEPTH]; struct fuse_attr_w at; long depth = -1; struct fuse_caps cp; memset(&cp, 0, sizeof cp);
+    r = fuse_session_init(&m);
+    if (r == 0) { fuse_caps_get(&m, &cp); if (cp.state & FUSE_ST_NO_LSEEK) r = -ENOSYS; }
+    if (r == 0) { depth = fuse_walk(&m, m.rel, nodes, &at); if (depth < 0) r = depth == -ENOENT ? -EIO : depth; else if (!S_ISREG(at.mode)) r = -ENOSYS; }
+    if (r == 0) {
+        uint64_t fn = nodes[depth], fh = 0; uint32_t of = 0; int opened = 1; struct fuse_open_in_w oi = { O_RDONLY, 0 }; struct fuse_open_out_w oo; size_t ol = 0;
+        r = fuse_xchg(&m, FUSE_OPEN, fn, &oi, sizeof oi, &oo, sizeof oo, &ol);
+        if (r == -ENOSYS) { opened = 0; r = 0; } else if (r == 0 && ol >= sizeof oo) { fh = oo.fh; of = oo.open_flags; }
+        if (r == 0) {
+            struct fuse_lseek_in_w li = { fh, offset, whence, 0 }; struct fuse_lseek_out_w lo; size_t lol = 0;
+            r = fuse_xchg(&m, FUSE_LSEEK, fn, &li, sizeof li, &lo, sizeof lo, &lol);
+            if (r == 0 && lol < sizeof lo) r = -EIO; else if (r == 0) *out = lo.offset;
+            if (r == -ENOSYS) { cp.state |= FUSE_ST_NO_LSEEK; fuse_caps_set(&m, &cp); }
+            if (opened) { struct fuse_release_in_w rl; memset(&rl, 0, sizeof rl); rl.fh = fh; fuse_flush(&m, fn, fh, of); fuse_xchg(&m, FUSE_RELEASE, fn, &rl, sizeof rl, NULL, 0, NULL); }
+        }
+    }
+    for (long i = 1; i <= depth; i++) fuse_forget(&m, nodes[i]);
+    fuse_unlock(&m);
+    return r;
 }
 /* the host path an fd of this process names, when it is below a FUSE mount: 1 = yes */
 static int fuse_fd_host(int fd, char *host, size_t sz) {
@@ -889,7 +979,7 @@ static long fuse_srv_read(struct fuse_srv *s, void *buf, size_t cap, int nb) {
                 if (f < 0) continue;
                 ia.unique = s->pend[f].su; memcpy(tmp + sizeof *h, &ia, sizeof ia);
                 h->unique |= 1;                                              /* never equal to a pending (even) unique: a reply to it finds nothing (libfuse ignores ENOENT) */
-            } else if (h->opcode != FUSE_FORGET) {                          /* the guest sees our unique; the reply is routed back by it */
+            } else if (h->opcode != FUSE_FORGET && h->opcode != FUSE_BATCH_FORGET) {   /* the guest sees our unique; the reply is routed back by it */
                 int f = -1; for (int k = 0; k < 64; k++) if (!s->pend[k].su) { f = k; break; }
                 if (f < 0) {                                                /* 64 requests in flight: tell the client, it must not wait for ever */
                     struct fuse_out_hdr oe = { (uint32_t) sizeof oe, -ENOMEM, h->unique }; hs(HOP_write, fd, (long) &oe, (long) sizeof oe, 0, 0, 0); continue;
