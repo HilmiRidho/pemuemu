@@ -1437,6 +1437,13 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         else if (m == 2) jx_direct(j->ip, next);
         else { u32 *bt = a_bcond_fwd(cc); jx_direct(j->ip, next); jpatch19(bt); jx_direct(j->ip, j->target); }
         return 1; }
+    case JO_JRCXZ: {                                     /* jrcxz / jecxz: no flag is read; both exits chain, the flags are written back for the code they lead to */
+        u64 next = j->ip + j->len;
+        fl_flush(1);
+        g_ld(0, RCX, j->a32 ? 4 : 8, 0);                 /* zero-extended, so a 64-bit cbz tests ecx too */
+        u32 *bt = a_cbz_fwd(0, 0);                       /* cbz x0, target */
+        jx_direct(j->ip, next); jpatch19(bt); jx_direct(j->ip, j->target);
+        return 1; }
     case JO_CALL:
         fl_flush(j->lvb);
         if (!j->cnt) { a_movia(0, j->imm); j_push(0); jx_direct(j->ip, j->target); return 1; }

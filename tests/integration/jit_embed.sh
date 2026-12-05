@@ -5,6 +5,7 @@
 # pin: guest r8..r15 pinned to host registers: ~9000 generated cases (tests/guests/jit_pin_gen.py, needs python3) with every register live and different, native vs interpreter vs JIT.
 # JIT tests for translations that have no AArch64 hardware in the loop: the 66 0F 38 instructions (tests/guests/jit_sse4_*.c), imul / rol / ror with live flags (tests/guests/jit_alu.c)
 # cvttss2si / cvttsd2si (tests/guests/jit_cvt.c) pmuludq (tests/guests/jit_pmul.c) and packed float arithmetic (tests/guests/jit_pfp.c).
+# jrcxz / jecxz in every flag state and as a loop head, rdrand / rdseed behind a branch never taken (tests/guests/jit_jrcxz.c).
 # fldcw / fnstcw m16 in every addressing form, with the effect on rounding and precision and a faulting access (tests/guests/jit_fcw.c).
 # Each guest is run natively, under the interpreter (-nojit) and under the AArch64 JIT, whose generated code is executed by the interpreter of tests/oracle/aarch64/ (-DPEMU_JIT_EMBED,
 # see tests/oracle/aarch64/embed_hook.inc.h). Interpreter and JIT must agree on every line; the native run only on the lines without a leading '~' (flags that the SDM calls undefined).
@@ -20,7 +21,7 @@ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_EMBED -c tests/oracle/aarch64/oracle.c -
 $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
 $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
 rc=0
-for g in sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr; do
+for g in sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz; do
     case $g in sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
     if [ $g = pin ]; then
         command -v python3 >/dev/null || { echo "jit_embed pin: python3 missing, skipping"; continue; }
@@ -87,6 +88,16 @@ if ! grep -q 'interpreter fallbacks executed' "$T/stats-seg"; then echo "jit_emb
 elif grep 'interpreter fallbacks executed' "$T/stats-seg" | grep -E ' (8c|8e) x' > /dev/null || [ "$(grep 'interpreter fallbacks executed' "$T/stats-seg" | grep -oE ' 8f x[0-9]+' | sed 's/.* x//' | head -1 | grep . || echo 0)" -gt 1 ]; then
     grep 'interpreter fallbacks executed' "$T/stats-seg"; echo "jit_embed: pop r/m64 / mov Sreg still fall back: FAILED"; rc=1
 else echo "jit_embed: pop r/m64 / mov r/m16,Sreg / mov Sreg,r/m16 no longer fall back: ok"; fi
+# jrcxz / jecxz (e3) are a cbz on the register with two chained exits: they used to end the block and run through the interpreter on every execution.
+# rdrand / rdseed are not advertised by cpuid, so code behind their feature test is never run, but the JIT decodes into it: that must not be logged as jit-fallback.
+if ! grep -q 'interpreter fallbacks executed' "$T/stats-jrcxz"; then echo "jit_embed: no fallback statistics for the jrcxz guest: FAILED"; rc=1
+elif grep 'interpreter fallbacks executed' "$T/stats-jrcxz" | grep -E ' e3 x' > /dev/null; then
+    grep 'interpreter fallbacks executed' "$T/stats-jrcxz"; echo "jit_embed: jrcxz / jecxz still fall back: FAILED"; rc=1
+else echo "jit_embed: jrcxz / jecxz no longer fall back: ok"; fi
+H=$T/home-jrcxz; mkdir -p "$H"; HOME=$H timeout 300 "$T/core_embed" "$T/g_jrcxz" > /dev/null 2>&1 || true
+if grep -E 'jit-fallback.*instruction \[(67 )?e3\]|jit-fallback.*0f c7' "$H/.pemu/pemu.log" > /dev/null 2>&1; then
+    grep jit-fallback "$H/.pemu/pemu.log"; echo "jit_embed: jrcxz / rdrand / rdseed are logged as jit-fallback: FAILED"; rc=1
+else echo "jit_embed: jrcxz / rdrand / rdseed are not logged as jit-fallback: ok"; fi
 # ldmxcsr / stmxcsr are a word load / store against the CPU struct (JO_FCW, t = 2 / 3): libm's sin / log / exp / floor save and restore mxcsr on every call, so they must not run through a C helper
 if ! grep -q 'run through a C helper' "$T/stats-mxcsr"; then echo "jit_embed: no helper statistics for the mxcsr guest: FAILED"; rc=1
 elif grep 'run through a C helper' "$T/stats-mxcsr" | grep -q '\[p0 c4 ae\]'; then

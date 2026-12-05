@@ -56,6 +56,64 @@ static void hsys(int s, siginfo_t*si, void*u) {
 #endif
 }
 static void hsig(int s, siginfo_t*si, void*u) { (void) u; if (si) pinfo[s] = *si; __atomic_or_fetch(PENDP(), 1ULL << s, __ATOMIC_SEQ_CST); }
+/* Where an address of the guest lives: the mapping that holds it, its file and the offset in that file, read from /proc/self/maps (the guest is mapped 1:1 into
+ * pemu's address space). Raw host calls only, no malloc and no stdio: a fatal fault may come with a lock held, and a hang would be worse than no detail. */
+static const char *fault_hex(const char *q, u64 *v) {
+    u64 x = 0; int n = 0;
+    for (;; q++, n++) { char c = *q; int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; if (d < 0) break; x = x << 4 | (u64) d; }
+    *v = x; return n ? q : NULL;
+}
+/* one line of /proc/self/maps ("lo-hi perms offset dev inode [path]"): when it holds a, write "<file> +0xoffset (perms)" or "anonymous (perms)" to out */
+static int fault_line(const char *ln, u64 a, char *out, size_t on, int *readable) {
+    u64 lo, hi, off; const char *q = fault_hex(ln, &lo);
+    if (!q || *q != '-' || !(q = fault_hex(q + 1, &hi)) || *q != ' ' || a < lo || a >= hi) return 0;
+    char pm[5] = { q[1], q[2], q[3], q[4], 0 }; q += 5;
+    if (!pm[3] || *q != ' ' || !(q = fault_hex(q + 1, &off))) return 0;
+    for (int k = 0; k < 2; k++) { while (*q == ' ') q++; while (*q && *q != ' ') q++; }     /* dev, inode */
+    while (*q == ' ') q++;
+    *readable = pm[0] == 'r';
+    if (*q) snprintf(out, on, "%s +%#llx (%s)", q, (unsigned long long)(off + (a - lo)), pm); else snprintf(out, on, "anonymous (%s)", pm);
+    return 1;
+}
+static int fault_map(u64 a, char *out, size_t on) {       /* returns 1 when the mapping that holds a is readable */
+    char buf[2048]; size_t have = 0; int rd = 0, fd = host_open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { snprintf(out, on, "unknown"); return 0; }
+    snprintf(out, on, "unmapped");
+    for (;;) {
+        ssize_t r = host_read(fd, buf + have, sizeof buf - 1 - have); int eof = r <= 0;
+        if (!eof) have += (size_t) r;
+        size_t pos = 0;
+        while (pos < have) {
+            char *nl = memchr(buf + pos, '\n', have - pos); if (!nl) break;
+            *nl = 0; if (fault_line(buf + pos, a, out, on, &rd)) { host_close(fd); return rd; }
+            pos = (size_t)(nl - buf) + 1;
+        }
+        if (eof) { if (pos < have) { buf[have] = 0; if (fault_line(buf + pos, a, out, on, &rd)) { host_close(fd); return rd; } } break; }
+        have -= pos; memmove(buf, buf + pos, have);
+        if (have >= sizeof buf - 1) have = 0;              /* a line longer than the buffer: drop it */
+    }
+    host_close(fd); return 0;
+}
+/* the fatal-fault detail, a few more lines in the log (what is where and the registers): a crash report then says which library and which instruction */
+static void fault_detail(siginfo_t *si, u64 pc) {
+    char w[190]; int rd = fault_map(pc, w, sizeof w);
+    log_ev("guest-fault", 0, "  pc in %s", w);
+    if (rd) {                                                  /* the code at pc, only from readable memory; the 8 bytes stop at a page end that is not readable */
+        char ins[3 * GUEST_INSN_MAX + 1]; int n = 0;
+        for (int i = 0; i < GUEST_INSN_MAX; i++) {
+            u64 a = pc + (u64) i; if (i && !(a & 0xfff)) { char t[16]; if (!fault_map(a, t, sizeof t)) break; }
+            n += snprintf(ins + n, sizeof ins - (size_t) n, "%s%02x", i ? " " : "", *(volatile u8*) a);
+        }
+        log_ev("guest-fault", 0, "  code at pc: %s", ins);
+    }
+    if (si && si->si_signo == SIGSEGV) {
+        u64 fa = (u64) si->si_addr; char m[190];
+        if (fa < 0x10000) snprintf(m, sizeof m, "null page"); else fault_map(fa, m, sizeof m);
+        log_ev("guest-fault", 0, "  fault address %#llx: %s", (unsigned long long) fa, m);
+    }
+    char rg[190]; guest_fault_regs(g_cur, rg, sizeof rg);
+    log_ev("guest-fault", 0, "  %s", rg);
+}
 static void hsegv(int s, siginfo_t*si, void*u) {
 #ifdef HAVE_JIT
     if (g_jit_on) jit_fault(u, g_cur);                                     /* fault inside translated code: recover the guest rip */
@@ -69,6 +127,7 @@ static void hsegv(int s, siginfo_t*si, void*u) {
     }
     if (gsa[s].handler > 1) { g_fwrite = fault_was_write(u); g_fault = s; g_faddr = (u64) si->si_addr; pinfo[s] = *si; siglongjmp(g_jb, 1); }
     log_ev("guest-fault", 0, "fatal signal %d (%s) at addr=%p rip=%#llx, no guest handler", s, strsignal(s), si->si_addr, (unsigned long long) GUEST_PC(g_cur));
+    fault_detail(si, GUEST_PC(g_cur));
     log_summary();
     core_tr("pemu: guest fault (signal %d) at addr=%p rip=%#llx\n", s, si->si_addr, (unsigned long long) GUEST_PC(g_cur));
     signal(s, SIG_DFL); host_raise(s);

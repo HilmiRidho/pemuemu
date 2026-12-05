@@ -21,6 +21,11 @@ static void guest_cpu_start(u64 sp, u64 entry) {                /* register stat
     cpu.r[RSP] = sp; cpu.rip = entry; cpu.rf = 0x202; cpu.mxcsr = 0x1f80; cpu.fcw = 0x37f; cpu.fsw = 0; cpu.top = 0;
 }
 #define GUEST_PC(c) ((c)->rip)                                  /* guest program counter, for the fault log */
+#define GUEST_INSN_MAX 8                                        /* bytes of code shown at the pc in the fault log */
+static void guest_fault_regs(const CPU *c, char *b, size_t n) {   /* registers for the fault log (the JIT has put the pinned ones back into the CPU struct) */
+    snprintf(b, n, "rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx rbp=%llx rsp=%llx", (unsigned long long) c->r[RAX], (unsigned long long) c->r[RBX], (unsigned long long) c->r[RCX],
+             (unsigned long long) c->r[RDX], (unsigned long long) c->r[RSI], (unsigned long long) c->r[RDI], (unsigned long long) c->r[RBP], (unsigned long long) c->r[RSP]);
+}
 static inline void guest_set_sp(CPU*c, u64 sp) { c->r[RSP] = sp; }        /* clone: stack of the child */
 static inline void guest_set_tls(CPU*c, u64 tls) { c->fs = tls; }         /* clone: CLONE_SETTLS */
 static inline void guest_set_retval(CPU*c, u64 v) { c->r[RAX] = v; }      /* clone: the child sees 0 */

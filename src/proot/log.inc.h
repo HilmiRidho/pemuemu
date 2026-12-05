@@ -7,7 +7,8 @@
  *   host-seccomp          the HOST's seccomp filter (Android, containers) blocked a syscall that pemu forwarded
  *   unsupported-insn      an instruction the interpreter does not implement (the guest gets SIGILL)
  *   jit-fallback          an instruction the JIT does not translate and hands to the interpreter (slower, but correct)
- *   guest-fault           a fatal fault or signal in the guest that no guest handler caught
+ *   guest-fault           a fatal fault or signal in the guest that no guest handler caught; a SIGSEGV is followed by indented lines: the mapping (file +offset)
+ *                         that holds the pc, the code bytes there, the fault address and the registers (signal.inc.h, fault_detail)
  *   error                 a startup / load / exec / rootfs error, and pemu's own warnings
  * It is always on: there is no switch, option or environment variable for it, and it never writes to the guest's stdout / stderr.
  *
