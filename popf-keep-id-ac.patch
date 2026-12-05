@@ -1,0 +1,22 @@
+--- a/src/guest/x86_64/cpu/interp.inc.h	2026-12-05 16:29:55.000000000 +0000
++++ b/src/guest/x86_64/cpu/interp.inc.h	2026-12-05 17:13:35.544142186 +0000
+@@ -231,7 +231,7 @@
+     case 0x99: if (opsz == 8) c->r[RDX] = (s64) c->r[RAX] < 0 ? ~0ULL : 0; else if (opsz == 4) c->r[RDX] = (s32) c->r[RAX] < 0 ? 0xffffffffULL : 0; else setr(c, RDX, 2, 0, (s16) c->r[RAX] < 0 ? 0xffff : 0); break;
+     case 0x9B: if (x_pend(c)) { g_os->exception(c, EXCP_MF); return; } break;      /* fwait: raises a pending unmasked x87 exception */
+     case 0x9C: push(c, RF(c) | 2); break;
+-    case 0x9D: { u64 v = pop(c); RF(c) = (v & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_)) | 0x202; break; }
++    case 0x9D: { u64 v = pop(c); RF(c) = (v & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_ | 0x40000 | 0x200000)) | 0x202; break; }   /* AC (18) and ID (21) are kept: HotSpot toggles ID to detect cpuid, and AC to tell a 486 from a 386; without them the JVM reports "SSE2 not supported" */
+     case 0x9E: { u64 ah = (c->r[RAX] >> 8) & 0xff; RF(c) = (RF(c) & ~(u64)(CF_ | PF_ | AF_ | ZF_ | SF_)) | (ah & (CF_ | PF_ | AF_ | ZF_ | SF_)); break; }
+     case 0x9F: setr(c, 4, 1, 0, (RF(c) & (CF_ | PF_ | AF_ | ZF_ | SF_)) | 2); break;
+     case 0xA0: case 0xA1: case 0xA2: case 0xA3: {                /* mov al/ax/eax/rax <-> [moffs]: the address is an immediate (4 bytes with a 0x67 prefix) */
+--- a/src/jit/x86_64-aarch64/codegen.inc.h	2026-12-05 16:29:55.000000000 +0000
++++ b/src/jit/x86_64-aarch64/codegen.inc.h	2026-12-05 17:13:35.544463933 +0000
+@@ -55,7 +55,7 @@
+ static u64 jh_ptf(CPU *c, u64 zf, u64 cf) { u64 *f = &RF(c); *f &= ~(u64)(CF_ | OF_ | AF_ | SF_ | PF_ | ZF_); if (zf) *f |= ZF_; if (cf) *f |= CF_; return cf ? 1 : 0; }   /* ptest: OF = SF = AF = PF = 0; returns CF for the host flags (LZ_CFX) */
+ static u64 jh_cof(CPU *c, u64 cf, u64 of) { u64 *f = &RF(c); *f &= ~(u64)(CF_ | OF_); if (cf) *f |= CF_; if (of) *f |= OF_; return cf ? 1 : 0; }   /* imul, rol, ror: only CF and OF change; returns CF for the host flags (LZ_CFX) */
+ static void jh_pushf(CPU *c, u64 unused) { (void) unused; push(c, RF(c) | 2); }                       /* same as the interpreter's 9C: the store comes first, a fault leaves rsp unchanged */
+-static void jh_popf(CPU *c, u64 unused) { (void) unused; u64 v = pop(c); RF(c) = (v & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_)) | 0x202; }   /* same as the interpreter's 9D */
++static void jh_popf(CPU *c, u64 unused) { (void) unused; u64 v = pop(c); RF(c) = (v & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_ | 0x40000 | 0x200000)) | 0x202; }   /* same as the interpreter's 9D (AC and ID kept) */
+ static u64 jh_cvttf(u64 bits, u64 fl) {                          /* cvttss2si / cvttsd2si: fl bit 0 = source is a double, bit 1 = 64-bit result */
+     double v; if (fl & 1) memcpy(&v, &bits, 8); else { u32 u = (u32) bits; float f; memcpy(&f, &u, 4); v = f; }
+     return cvt_i(v, (fl & 2) ? 8 : 4, 1);
