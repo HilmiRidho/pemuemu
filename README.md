@@ -112,7 +112,7 @@ There is no mount namespace, so `/proc` always shows the namespace of the proces
 Limits:
 - if init is killed from outside pemu (host `kill`, OOM killer), the namespace is torn down only when init's parent waits for it;
 - `clone3` `set_tid` cannot choose a number of the initial namespace (those are host PIDs): an array that reaches it fails with `EINVAL`;
-- not translated: `signalfd`, System V IPC PIDs, `pidfd_send_signal` (no init protection), `NS_GET_*` ioctls;
+- of the namespace ioctls, only those of PID namespace descriptors are emulated (`NS_GET_USERNS`, `_PARENT`, `_NSTYPE`, `_OWNER_UID`, `_{PID,TGID}_{FROM,IN}_PIDNS`);
 - priority-inheritance futexes are served by pemu inside a namespace: locking works, but the owner's priority is not boosted;
 - robust mutexes are released by pemu on thread exit, process exit, `execve` and faults; a `SIGKILL`ed owner is noticed by a waiting lock, not by `pthread_mutex_trylock` of a non-PI mutex nobody waited for;
 - no per-namespace `ns_last_pid`, `pid_max` or `vm.memfd_noexec`;

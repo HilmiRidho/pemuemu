@@ -357,6 +357,106 @@ static int pns_gate(CPU*c, int*noset, int reg, int sig, long *res) {
         *res = gsys_raw(c, noset); c->r[RSI] = keep; c->r[RDX] = keep2; return 1; }
     return 0;
 }
+/* the process (or thread) a pidfd or a /proc/<pid> descriptor refers to, as a host pid; 0 = unknown (the kernel then answers) */
+static int pns_pidfd_pid(int fd) {
+    char p[40], b[512];
+    snprintf(p, sizeof p, "/proc/self/fdinfo/%d", fd);
+    int f = host_open(p, O_RDONLY | O_CLOEXEC); if (f < 0) return 0;
+    ssize_t k = host_read(f, b, sizeof b - 1); host_close(f); if (k <= 0) return 0;
+    b[k] = 0;
+    char *l = strstr(b, "\nPid:");
+    if (l) { long v = strtol(l + 5, NULL, 10); return v > 0 ? (int) v : 0; }
+    if (!pns_fdlink(fd, b, sizeof b) || strncmp(b, "/proc/", 6)) return 0;
+    const char *q = b + 6; int v = pns_num(&q);
+    return v > 0 && !*q ? v : 0;
+}
+/* pidfd_send_signal(fd, sig, info, flags): a target outside the namespace is refused, init is protected, si_pid goes to the host's numbering */
+static long pns_pidfd_signal(CPU*c, int*noset) {
+    u64 sig = c->r[RSI], info = c->r[RDX];
+    int h = pns_pidfd_pid((int) c->r[RDI]), old = 0, nv = 0;
+    if (h > 0 && pns_mylevel && !pns_h2v(h)) return -EINVAL;
+    if (h > 0 && !(c->r[10] & 4 /*PIDFD_SIGNAL_PROCESS_GROUP*/) && pns_signal(h, (int) sig)) {
+        c->r[RSI] = 0; c->r[RDX] = 0;                    /* dropped, but the usual errors still apply: probe with signal 0 */
+        long r = gsys_raw(c, noset); c->r[RSI] = sig; c->r[RDX] = info; return r;
+    }
+    if (pns_mylevel && info && guest_copy(0, (void*)(info + 16), &old, 4) == 0 && old > 0 && (nv = pns_v2h(old)) > 0)
+        guest_copy(1, (void*)(info + 16), &nv, 4);
+    long r = gsys_raw(c, noset);
+    if (nv > 0) guest_copy(1, (void*)(info + 16), &old, 4);
+    return r;
+}
+/* n bytes at offset off of the buffers of an iovec array (guest memory), out of (write = 0) or into (1) p.  0 or -1 */
+static int pns_iov_copy(u64 iov, u32 cnt, u64 off, void *p, size_t n, int write) {
+    for (u32 i = 0; i < cnt && n; i++) {
+        u64 v[2];                                        /* base, len */
+        if (guest_copy(0, (void*)(iov + 16 * (u64) i), v, sizeof v) < 0) return -1;
+        if (off >= v[1]) { off -= v[1]; continue; }
+        size_t k = v[1] - off < n ? (size_t) (v[1] - off) : n;
+        if (guest_copy(write, (void*)(v[0] + off), p, k) < 0) return -1;
+        p = (char*) p + k; n -= k; off = 0;
+    }
+    return n ? -1 : 0;
+}
+/* records just read from a descriptor (io_uring reads come through here too): if it is a signalfd, ssi_pid as this namespace numbers the
+ * sender.  buf: the buffer, or with cnt > 0 an iovec array.  The first check keeps ordinary reads cheap: only data that starts like a
+ * signalfd_siginfo (signal 1..64, ssi_errno 0) costs a readlink. */
+static void pns_signalfd(int fd, u64 buf, u32 cnt, long len) {
+    u32 head[2]; char link[40];
+    if (len < 128 || len % 128) return;
+#define PNS_SFD(off, p, n, w) (cnt ? pns_iov_copy(buf, cnt, (u64) (off), (p), (n), (w)) : (int) guest_copy((w), (void*)(buf + (u64) (off)), (p), (n)))
+    if (PNS_SFD(0, head, sizeof head, 0) < 0 || head[0] < 1 || head[0] > 64 || head[1]) return;
+    if (!pns_fdlink(fd, link, sizeof link) || strcmp(link, "anon_inode:[signalfd]")) return;
+    for (long off = 0; off < len; off += 128) {
+        int pid;                                         /* ssi_pid; 0 for the signals that have no sender */
+        if (PNS_SFD(off + 12, &pid, 4, 0) < 0) return;
+        if (pid <= 0) continue;
+        pid = pns_h2v(pid); (void) PNS_SFD(off + 12, &pid, 4, 1);
+    }
+#undef PNS_SFD
+}
+/* the thread group of a host thread that is not in the table (a process of the initial namespace), 0 = no such thread */
+static int pns_host_tgid(int h) {
+    char p[40], b[1024]; snprintf(p, sizeof p, "/proc/%d/status", h);
+    int f = host_open(p, O_RDONLY | O_CLOEXEC); if (f < 0) return 0;
+    ssize_t k = host_read(f, b, sizeof b - 1); host_close(f); if (k <= 0) return 0;
+    b[k] = 0; char *l = strstr(b, "\nTgid:");
+    return l ? (int) strtol(l + 6, NULL, 10) : 0;
+}
+/* number `nr` of namespace `from` as namespace `to` numbers that thread (tgid: its thread group), -ESRCH = not there */
+static long pns_renumber(int from, int to, int nr, int tgid) {
+    if (nr <= 0) return -ESRCH;
+    pns_lock();
+    struct pns_task *t = from ? pns_by_nr(from, nr) : pns_find(nr);
+    if (t && t->reaped) t = NULL;
+    int h = t ? t->htid : from ? 0 : nr, known = t != NULL;
+    if (t && tgid) h = t->htgid;
+    pns_unlock();
+    if (!known && h) { int g = pns_host_tgid(h); h = !g ? 0 : tgid ? g : h; }
+    if (!h) return -ESRCH;
+    if (!to) return h;
+    pns_lock(); t = pns_find(h); int v = t && !t->reaped ? pns_nr_in(t, to) : 0; pns_unlock();
+    return v ? v : -ESRCH;
+}
+/* the nsfs ioctls (_IO(0xb7, n)) on a PID namespace descriptor.  1 = answered (*res), 0 = another descriptor or request */
+static int pns_nsioctl(int fd, u32 cmd, u64 arg, long *res) {
+    if (((cmd >> 8) & 0xff) != 0xb7 || !pns_exists()) return 0;
+    int ns = pns_fd_ns(fd);
+    if (ns < 0) return 0;
+    switch (cmd) {
+    case 0xb701: {                                       /* NS_GET_USERNS: pemu has the one user namespace */
+        long f = host_open("/proc/self/ns/user", O_RDONLY | O_CLOEXEC); *res = f < 0 ? -errno : f; return 1; }
+    case 0xb702: {                                       /* NS_GET_PARENT: only up to the caller's own namespace */
+        pns_lock(); int up = ns ? pns_tab->ns[ns].parent : -1, ok = up >= 0 && pns_within(up, pns_me); pns_unlock();
+        *res = ok ? pns_nsfd(up, O_CLOEXEC) : -EPERM; return 1; }
+    case 0xb703: *res = (long) PNS_CLONE_NEWPID; return 1;                                           /* NS_GET_NSTYPE */
+    case 0xb704: *res = -EINVAL; return 1;                                                           /* NS_GET_OWNER_UID: user namespaces only */
+    case 0x8004b706u: *res = pns_renumber(ns, pns_me, (int) arg, 0); return 1;                       /* NS_GET_PID_FROM_PIDNS */
+    case 0x8004b707u: *res = pns_renumber(ns, pns_me, (int) arg, 1); return 1;                       /* NS_GET_TGID_FROM_PIDNS */
+    case 0x8004b708u: *res = pns_renumber(pns_me, ns, (int) arg, 0); return 1;                       /* NS_GET_PID_IN_PIDNS */
+    case 0x8004b709u: *res = pns_renumber(pns_me, ns, (int) arg, 1); return 1;                       /* NS_GET_TGID_IN_PIDNS */
+    }
+    return 0;
+}
 /* a process of the initial namespace, when namespaces exist */
 static long pns_outer(CPU*c, int*noset) {
     u64 n = c->r[RAX]; long r;
@@ -441,6 +541,9 @@ static long pns_inner(CPU*c, int*noset) {
 #define PNS_MEM(addr, tr) do { int v_, h_; if ((addr) && guest_copy(0, (void*)(addr), &v_, 4) == 0 && v_ > 0) { h_ = tr(v_); if (h_ < 0) { r = -ESRCH; goto out; } \
         if (guest_copy(1, (void*)(addr), &h_, 4) == 0) { swapped = &swap_old; swap_old = v_; swap_at = (addr); } } } while (0)
     switch (n) {
+    case 0: r = gsys_raw(c, noset); if (r > 0) pns_signalfd((int) keep[0], keep[1], 0, r); return r;
+    case 19: case 327: r = gsys_raw(c, noset); if (r > 0) pns_signalfd((int) keep[0], keep[1], (u32) keep[2], r); return r;     /* readv, preadv2 */
+    case 424: return pns_pidfd_signal(c, noset);
     case 39: return pns_h2v((int) host_getpid());
     case 186: return pns_h2v((int) host_syscall_e(HOP_gettid));
     case 110: return pns_h2v((int) getppid());
@@ -481,6 +584,7 @@ static long pns_inner(CPU*c, int*noset) {
     case 165: { char t[8]; if (c->r[RDX] && pns_str(c->r[RDX], t, sizeof t) && !strcmp(t, "proc")) return pns_priv() ? 0 : -EPERM; break; }   /* /proc already shows the caller's namespace */
     case 16: {
         u32 cmd = (u32) c->r[RSI]; u64 arg = c->r[RDX];
+        if (pns_nsioctl((int) c->r[RDI], cmd, arg, &r)) return r;
         if (cmd == 0x540F /*TIOCGPGRP*/ || cmd == 0x5429 /*TIOCGSID*/) { r = gsys_raw(c, noset); int v; if (r == 0 && guest_copy(0, (void*) arg, &v, 4) == 0) { v = pns_h2v(v); guest_copy(1, (void*) arg, &v, 4); } return r; }
         if (cmd == 0x5410 /*TIOCSPGRP*/) PNS_MEM(arg, pns_pg_v2h);
         break; }
@@ -566,6 +670,8 @@ static long gsys_body(CPU*c, int*noset) {
     switch (n) {                                        /* the initial namespace: only what concerns namespaces made by others */
     case 61: return pns_wait4(c, noset);
     case 247: return pns_waitid(c, noset);
+    case 16: { long v; if (pns_nsioctl((int) c->r[RDI], (u32) c->r[RSI], c->r[RDX], &v)) return v; break; }
+    case 424: return pns_exists() ? pns_pidfd_signal(c, noset) : gsys_raw(c, noset);
     case 62: case 200: case 129: case 234: case 297: return pns_exists() ? pns_outer(c, noset) : gsys_raw(c, noset);
     case 257: case 267: case 2: case 89: case 262: case 4: case 332: {
         u64 pg = (n == 2 || n == 89 || n == 4) ? c->r[RDI] : c->r[RSI];

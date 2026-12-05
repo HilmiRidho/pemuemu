@@ -157,6 +157,9 @@ struct sysv_tab {
 };
 /* x86_64 guest ABI (asm-generic/ipcbuf.h, asm-generic/shmbuf.h): the layouts shmctl reads and writes */
 struct sv_perm { int32_t key; uint32_t uid, gid, cuid, cgid, mode; uint16_t seq, pad2; uint64_t u1, u2; };
+/* the table holds host PIDs (liveness checks); what IPC_STAT / GETPID report goes through this, set by os/linux/pidns.inc.h */
+static int (*sv_pid_view)(int);
+static int32_t sv_vpid(int32_t pid) { return sv_pid_view ? sv_pid_view(pid) : pid; }
 struct sv_ds { struct sv_perm perm; uint64_t segsz; int64_t atime, dtime, ctime; int32_t cpid, lpid; uint64_t nattch, u4, u5; };
 struct sv_info64 { uint64_t shmmax, shmmin, shmmni, shmseg, shmall, u[4]; };
 struct sv_shminfo { int32_t used_ids; int32_t pad; uint64_t tot, rss, swp, att, succ; };
@@ -526,7 +529,7 @@ static void sv_fill(struct sysv_tab *t, unsigned idx, struct sv_ds *o) {
     memset(o, 0, sizeof *o);
     o->perm.key = s->key; o->perm.uid = s->uid; o->perm.gid = s->gid; o->perm.cuid = s->cuid; o->perm.cgid = s->cgid;
     o->perm.mode = (s->mode & 0777u) | (s->dest ? SV_SHM_DEST : 0u); o->perm.seq = (uint16_t) s->seq;
-    o->segsz = s->size; o->atime = s->atime; o->dtime = s->dtime; o->ctime = s->ctime; o->cpid = s->cpid; o->lpid = s->lpid;
+    o->segsz = s->size; o->atime = s->atime; o->dtime = s->dtime; o->ctime = s->ctime; o->cpid = sv_vpid(s->cpid); o->lpid = sv_vpid(s->lpid);
     o->nattch = sv_nattch(t, sv_id(idx, s->seq));
 }
 static long sv_ctl(int32_t id, int cmd, void *buf) {

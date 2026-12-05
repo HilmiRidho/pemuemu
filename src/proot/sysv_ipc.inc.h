@@ -338,7 +338,7 @@ static long sv_semctl(int32_t id, int semnum, int cmd, uint64_t arg) {
             struct sysv_sem *m = &t->sem[s->first + (unsigned) semnum];
             if ((r = sv_permx(s->uid, s->gid, s->cuid, s->cgid, s->mode, cmd == SV_SETVAL ? 2u : 4u)) != 0) break;
             if (cmd == SV_GETVAL) r = m->val;
-            else if (cmd == SV_GETPID) r = m->pid;
+            else if (cmd == SV_GETPID) r = sv_vpid(m->pid);
             else if (cmd == SV_GETNCNT) r = (long) sv_semcnt(t, sid, (uint32_t) semnum, 1u);
             else if (cmd == SV_GETZCNT) r = (long) sv_semcnt(t, sid, (uint32_t) semnum, 2u);
             else {
@@ -487,7 +487,7 @@ static void sv_msqds_fill(const struct sysv_q *q, struct sv_msqds *o) {
     o->perm.key = q->key; o->perm.uid = q->uid; o->perm.gid = q->gid; o->perm.cuid = q->cuid; o->perm.cgid = q->cgid;
     o->perm.mode = q->mode & 0777u; o->perm.seq = (uint16_t) q->seq;
     o->stime = q->stime; o->rtime = q->rtime; o->ctime = q->ctime; o->cbytes = q->cbytes; o->qnum = q->qnum; o->qbytes = q->qbytes;
-    o->lspid = q->lspid; o->lrpid = q->lrpid;
+    o->lspid = sv_vpid(q->lspid); o->lrpid = sv_vpid(q->lrpid);
 }
 static long sv_msgctl(int32_t id, int cmd, uint64_t buf) {
     cmd &= ~0x100;
