@@ -1,0 +1,325 @@
+diff -u a/src/jit/x86_64-aarch64/codegen.inc.h b/src/jit/x86_64-aarch64/codegen.inc.h
+--- a/src/jit/x86_64-aarch64/codegen.inc.h	2026-12-05 13:23:16.073022786 +0700
++++ b/src/jit/x86_64-aarch64/codegen.inc.h	2026-12-05 13:23:16.077286688 +0700
+@@ -182,21 +182,45 @@
+     *cc = v; return 0;
+ }
+ 
+-static void j_ea(const JI *j, int *rb, int *roff) {   /* address = x[*rb] + *roff, *roff in -256..255; uses x12 and x16 (*rb is x12 or a pinned register) */
++/* The effective address of j as base register + immediate. ui: the access (of sz bytes) can take JEA_UI, an unsigned scaled immediate (single thread: m_ld / m_st only); otherwise
++ * *roff is in -256..255. Uses x12 and x16 (*rb is x12 or a pinned register). */
++/* A branch condition is either an A64 condition code (0..15) or, with JCB set, cbz / cbnz on a host register: JCB | 64 (64-bit) | 32 (cbnz) | register. */
++#define JCB 0x100
++static inline int jcond_inv(int cc) { return (cc & JCB) ? cc ^ 0x20 : cc ^ 1; }
++static u32 *a_jcond_fwd(int cc) {                               /* forward branch, patched with jpatch19 */
++    if (!(cc & JCB)) return a_bcond_fwd(cc);
++    E(((cc & 64) ? 0x80000000u : 0u) | ((cc & 32) ? 0x35000000u : 0x34000000u) | (u32)(cc & 31)); return jcur - 1;
++}
++static void a_jcond_to(int cc, u32 *target) {                   /* backward (or already known) target within +-1 MB */
++    if (!(cc & JCB)) { E(0x54000000u | ((u32)(target - jcur) & 0x7ffff) << 5 | (u32) cc); return; }
++    E(((cc & 64) ? 0x80000000u : 0u) | ((cc & 32) ? 0x35000000u : 0x34000000u) | ((u32)(target - jcur) & 0x7ffff) << 5 | (u32)(cc & 31));
++}
++static void j_ea_g(const JI *j, int sz, int ui, int *rb, int *roff) {
+     s64 d = j->disp;
++    int rbase = -1, ridx = -1, cur, lg = sz == 1 ? 0 : sz == 2 ? 1 : sz == 4 ? 2 : 3;
+     if (j->base < 0 && j->index < 0) {
+-        a_movia(12, (u64) d);
+-        if (j->seg) { c_ld(16, j->seg == 1 ? OFF_FS : OFF_GS); a_addsh(12, 12, 16, 0); }
+-        *rb = 12; *roff = 0; return;
++        if (!j->seg) {
++            u64 lo = (u64) d & 0xfff;
++            if (ui && d >= 0 && (lo < 256 || !(lo & (u64)(sz - 1)))) {      /* adrp of the page (1 instruction) and the low 12 bits ride in the access itself */
++                a_movia(12, (u64) d & ~0xfffULL); *rb = 12; *roff = lo < 256 ? (int) lo : (int)(JEA_UI | lo); return;
++            }
++            a_movia(12, (u64) d); *rb = 12; *roff = 0; return;
++        }
++        c_ld(12, j->seg == 1 ? OFF_FS : OFF_GS); cur = 12;                   /* fs:disp / gs:disp: the segment base, the displacement is added below */
++    } else {
++        if (j->base >= 0) { int h = pin(j->base); if (h >= 0) rbase = h; else { c_ld(12, OFF_R(j->base)); rbase = 12; } }
++        if (j->index >= 0) { int h = pin(j->index); if (h >= 0) ridx = h; else { c_ld(16, OFF_R(j->index)); ridx = 16; } }
++        if (rbase >= 0 && ridx >= 0) { a_addsh(12, rbase, ridx, j->scale); cur = 12; }
++        else if (rbase >= 0) cur = rbase;
++        else { a_lsl(1, 12, ridx, j->scale); cur = 12; }
++        if (j->seg) { c_ld(16, j->seg == 1 ? OFF_FS : OFF_GS); a_addsh(12, cur, 16, 0); cur = 12; }
+     }
+-    int rbase = -1, ridx = -1, cur;
+-    if (j->base >= 0) { int h = pin(j->base); if (h >= 0) rbase = h; else { c_ld(12, OFF_R(j->base)); rbase = 12; } }
+-    if (j->index >= 0) { int h = pin(j->index); if (h >= 0) ridx = h; else { c_ld(16, OFF_R(j->index)); ridx = 16; } }
+-    if (rbase >= 0 && ridx >= 0) { a_addsh(12, rbase, ridx, j->scale); cur = 12; }
+-    else if (rbase >= 0) cur = rbase;
+-    else { a_lsl(1, 12, ridx, j->scale); cur = 12; }
+-    if (j->seg) { c_ld(16, j->seg == 1 ? OFF_FS : OFF_GS); a_addsh(12, cur, 16, 0); cur = 12; }
+     if (d >= -256 && d <= 255) { *rb = cur; *roff = (int) d; return; }
++    if (ui && d > 0) {
++        s64 hi = d >> 12, lo = d & 0xfff;
++        if (d < ((s64) 4096 << lg) && !(d & (sz - 1))) { *rb = cur; *roff = (int)(JEA_UI | (u32) d); return; }
++        if (hi < 4096 && !(lo & (sz - 1))) { a_addi(0, 12, cur, (u32) hi, 1); *rb = 12; *roff = lo ? (int)(JEA_UI | (u32) lo) : 0; return; }
++    }
+     if (d > 0 && d < (1 << 24)) {
+         if (d & 0xfff) { a_addi(0, 12, cur, (u32) d & 0xfff, 0); cur = 12; }
+         if (d >> 12) { a_addi(0, 12, cur, (u32)(d >> 12), 1); cur = 12; }
+@@ -209,14 +233,16 @@
+     else { a_movi(16, (u64) d); a_addsh(12, cur, 16, 0); cur = 12; }
+     *rb = cur; *roff = 0;
+ }
+-/* j_ea for an integer access of sz bytes that goes through m_ld / m_st only: [base + index << scale] with both registers pinned, no displacement and a scale of 0 or log2(sz)
+- * comes back as a register-offset address (JEA_RO, see m_ld) and costs no instruction of its own. Everything else is j_ea. */
++static void j_ea(const JI *j, int *rb, int *roff) { j_ea_g(j, 1, 0, rb, roff); }   /* address = x[*rb] + *roff, *roff in -256..255; uses x12 and x16 (*rb is x12 or a pinned register) */
++/* j_ea for an access of sz bytes that goes through m_ld / m_st only: [base + index << scale] with both registers pinned, no displacement and a scale of 0 or log2(sz)
++ * comes back as a register-offset address (JEA_RO, see m_ld) and costs no instruction of its own; a displacement that fits an unsigned scaled immediate (JEA_UI) costs no add.
++ * Both only while the guest has one thread. Everything else is j_ea. */
+ static void j_ea_x(const JI *j, int sz, int *rb, int *roff) {
+     if (!g_jmt && !j->seg && !j->a32 && j->base >= 0 && j->index >= 0 && j->disp == 0) {
+         int b = pin(j->base), i = pin(j->index), lg = sz == 1 ? 0 : sz == 2 ? 1 : sz == 4 ? 2 : 3;
+         if (b >= 0 && i >= 0 && (j->scale == 0 || j->scale == lg)) { *rb = b; *roff = JEA_RO | i << 4 | (j->scale ? 1 : 0); return; }
+     }
+-    j_ea(j, rb, roff);
++    j_ea_g(j, sz, !g_jmt && !j->a32, rb, roff);
+ }
+ static inline u64 szmask(int sz) { return sz == 8 ? ~0ULL : (1ULL << (sz * 8)) - 1; }
+ static void j_opld(int rt, const JI *j, int which, int sz, int rb, int off) {
+@@ -241,6 +267,28 @@
+     c_ld(1, OFF_R(RSP)); m_ld(8, 0, 0, rv, 1, 0); a_addi(0, 1, 1, 8, 0); c_st(1, OFF_R(RSP));
+ }
+ 
++/* lea: the address is built straight into the destination, and for a 32-bit result (operand size 4: the low half of the sum, zero-extended) with w-form instructions, so that
++ * the "add; mov w, w" pair is one instruction. Segment overrides do not occur (the decoder drops them). Returns 0 only for a displacement it does not handle. */
++static void a_addsh32(int rd, int rn, int rm, int lsl) { E(0x0B000000u | (u32) rm << 16 | (u32) lsl << 10 | (u32) rn << 5 | (u32) rd); }     /* add wd, wn, wm, lsl #n */
++static void a_addi32s(int sub, int rd, int rn, u32 imm12, int sh12) { E(0x11000000u | (sub ? 0x40000000u : 0) | (u32) sh12 << 22 | (imm12 & 0xfff) << 10 | (u32) rn << 5 | (u32) rd); }
++static int j_lea_fast(const JI *j, int t) {
++    int w = j->sz == 4 || j->a32, rbase = -1, ridx = -1, cur;
++    s64 d = j->disp;
++    if (j->seg || (j->sz != 4 && j->sz != 8)) return 0;
++    if (j->base < 0 && j->index < 0) { a_movi(t, w ? (u64)(u32) d : (u64) d); return 1; }
++    if (j->base >= 0) { int h = pin(j->base); if (h >= 0) rbase = h; else { c_ld(12, OFF_R(j->base)); rbase = 12; } }
++    if (j->index >= 0) { int h = pin(j->index); if (h >= 0) ridx = h; else { c_ld(16, OFF_R(j->index)); ridx = 16; } }
++    if (rbase >= 0 && ridx >= 0) { if (w) a_addsh32(t, rbase, ridx, j->scale); else a_addsh(t, rbase, ridx, j->scale); cur = t; }
++    else if (rbase >= 0) cur = rbase;
++    else { a_lsl(!w, t, ridx, j->scale); cur = t; }
++    if (d == 0) { if (cur != t) { if (w) a_movw(t, cur); else a_mov(t, cur); } return 1; }
++    int neg = d < 0; u64 m = (u64)(neg ? -d : d);
++    if (m < 4096) { if (w) a_addi32s(neg, t, cur, (u32) m, 0); else a_addi(neg, t, cur, (u32) m, 0); return 1; }
++    if (!(m & 0xfff) && (m >> 12) < 4096) { if (w) a_addi32s(neg, t, cur, (u32)(m >> 12), 1); else a_addi(neg, t, cur, (u32)(m >> 12), 1); return 1; }
++    a_movi(17, (u64) d);                                          /* any other displacement: x17 is not used by the address code above */
++    if (w) a_addsub(0, 0, 0, t, cur, 17); else a_addsub(1, 0, 0, t, cur, 17);
++    return 1;
++}
+ static void j_poll(int rt) { c_ld(rt, OFF_PW); }      /* rt = the pending-event word of this thread (one load: the word is in the CPU struct) */
+ static void j_fb(const JI *j) {                       /* run one instruction through the interpreter */
+     a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU);
+@@ -555,6 +603,7 @@
+ }
+ static void j_alu_fused(const JI *j) {
+     int sz = j->sz, sf = sz == 8, rb = 0, off = 0, t = j->t, hm = j->at == OT_MEM || j->bt == OT_MEM;
++    if (j->cb) { fl_flush(j->lvb); fl.nz = 0; fl.fz = 0; jst_fused++; return; }          /* test r, r / cmp r, 0 before je / jne: the jcc is a cbz / cbnz on r, no flags at all */
+     int kind = jfuse_form(j);
+     fl_flush(j->lvb); fl.nz = 0; fl.fz = 0;                                              /* lvb is 0: the flags of an earlier producer are overwritten here */
+     if (hm) j_ea_x(j, sz, &rb, &off);
+@@ -672,6 +721,9 @@
+         if (j->at == OT_MEM && sp >= 0) {                         /* store a pinned register without copying it */
+             fl_flush(j->lvb); j_ea_x(j, sz, &rb, &off); m_st(sz, sp, rb, off); break;
+         }
++        if (j->at == OT_MEM && j->bt == OT_IMM && !(j->imm & szmask(sz))) {      /* mov [mem], 0: the zero register is stored, no constant is built */
++            fl_flush(j->lvb); j_ea_x(j, sz, &rb, &off); m_st(sz, 31, rb, off); break;
++        }
+         if (hm) { fl_flush(j->lvb); j_ea_x(j, sz, &rb, &off); }
+         j_opld(0, j, 1, sz, rb, off); j_opst(0, j, sz, rb, off); break; }
+     case JO_MOVX: {
+@@ -682,16 +734,19 @@
+         break; }
+     case JO_LEA: {
+         int dp = j_preg(j, 0, j->sz), t = dp >= 0 ? dp : 0;
++        if (j_lea_fast(j, t)) { if (dp < 0) g_st(0, j->ar, j->sz, j->rex); break; }
+         j_ea(j, &rb, &off);
+         if (!(off == 0 && rb == t && j->sz == 8 && !j->a32)) { if (off >= 0) a_addi(0, t, rb, (u32) off, 0); else a_addi(1, t, rb, (u32) -off, 0); }
+         if (j->sz == 4 || j->a32) a_movw(t, t);
+         if (dp < 0) g_st(0, j->ar, j->sz, j->rex);
+         break; }
+     case JO_PUSH:
++        if (j->pr == 2) break;                           /* done by the stp of the push before it */
+         fl_flush(j->lvb);
++        if (j->pr == 1) { int a = j_preg(j, 0, 8), b = j_preg(j + 1, 0, 8); E(0xA9800000u | (u32)(-2 & 0x7f) << 15 | (u32) a << 10 | (u32) pin(RSP) << 5 | (u32) b); break; }   /* push a; push b = stp b, a, [rsp, #-16]! (a faulting store does not write rsp back) */
+         if (j->at == OT_REG && j_preg(j, 0, 8) >= 0) { j_push(j_preg(j, 0, 8)); break; }      /* a pinned register is stored as it is */
+         if (j->at == OT_REG) g_ld(0, j->ar, 8, 0);
+-        else if (j->at == OT_MEM) { j_ea(j, &rb, &off); m_ld(8, 0, 0, 0, rb, off); }      /* push m64: the address is computed before rsp moves */
++        else if (j->at == OT_MEM) { j_ea_x(j, 8, &rb, &off); m_ld(8, 0, 0, 0, rb, off); }      /* push m64: the address is computed before rsp moves */
+         else a_movi(0, j->imm);
+         j_push(0); break;
+     case JO_XCHGA: g_ld(0, RAX, sz, 0); g_ld(1, j->ar, sz, 0); g_st(1, RAX, sz, 0); g_st(0, j->ar, sz, 0); break;
+@@ -702,11 +757,13 @@
+         if (j->bt == OT_MEM) { fl_flush(j->lvb); j_ea(j, &rb, &off); f_ldm(8, 0, rb, off); } else f_ldc(8, 0, OFF_X(j->br));
+         q_stc(0, OFF_X(j->ar)); break;
+     case JO_POP:
++        if (j->pr == 2) break;
+         fl_flush(j->lvb);
++        if (j->pr == 1) { E(0xA8C00000u | 2u << 15 | (u32) j_preg(j + 1, 0, 8) << 10 | (u32) pin(RSP) << 5 | (u32) j_preg(j, 0, 8)); break; }       /* pop a; pop b = ldp a, b, [rsp], #16 */
+         if (j->at == OT_MEM) {                           /* pop m64: load [rsp], store to the address, then move rsp (a fault in either access leaves rsp unchanged) */
+             int hs = pin(RSP);
+             if (hs >= 0) m_ld(8, 0, 0, 0, hs, 0); else { c_ld(1, OFF_R(RSP)); m_ld(8, 0, 0, 0, 1, 0); }
+-            j_ea(j, &rb, &off); m_st(8, 0, rb, off);
++            j_ea_x(j, 8, &rb, &off); m_st(8, 0, rb, off);
+             if (hs >= 0) a_addi(0, hs, hs, 8, 0); else { c_ld(1, OFF_R(RSP)); a_addi(0, 1, 1, 8, 0); c_st(1, OFF_R(RSP)); }
+             break;
+         }
+@@ -934,8 +991,10 @@
+         if (j->sx) a_movi(1, j->imm); else g_ld(1, j->ar, sz, 0);
+         a_mul(sf, 0, 0, 1); g_st(0, j->ar, sz, 0); break; }
+     case JO_SETCC: {
+-        fl_flush(j->lvb);
+         int cc = 0, m = fl.nz ? jmapcc(j->t, &cc) : -1;
++        /* A condition that the host flags express, stored to a register, can neither fault nor clobber NZCV / x9-x11: the lazy flag state simply stays pending (a following
++         * setcc / cmov / jcc reads it again, and whatever needs it exact in memory flushes it first). The old code wrote it out here every time (movz + 2 stp). */
++        if (m < 0 || j->at == OT_MEM) fl_flush(j->lvb);
+         if (m < 0 && !(g_jopt & JOPT_CC)) { j_fb(j); break; }
+         if (m < 0) {
+             fl_flush(1); j_cc_helper(j->t);
+@@ -946,8 +1005,8 @@
+         if (j->at == OT_MEM) { j_ea(j, &rb, &off); m_st(1, 0, rb, off); } else g_st(0, j->ar, 1, j->rex);
+         break; }
+     case JO_CMOV: {
+-        fl_flush(j->lvb);
+         int cc = 0, m = fl.nz ? jmapcc(j->t, &cc) : -1;
++        if (m < 0 || j->bt == OT_MEM) fl_flush(j->lvb);                          /* as for setcc: only a memory source (a load that may fault) or a helper needs the flags in memory */
+         if (m < 0 && !(g_jopt & JOPT_CC)) { j_fb(j); break; }
+         if (m < 0) {
+             fl_flush(1); j_cc_helper(j->t); a_mov(2, 0);                  /* x2 = condition; the source is read either way */
+@@ -1305,12 +1364,13 @@
+     case JO_JCC: {
+         int cc = 0, m = fl.nz ? jmapcc(j->t, &cc) : -1;
+         u64 next = j->ip + j->len;
++        if (j->cb) { m = 0; cc = JCB | (j->cbr & 128 ? 64 : 0) | (j->t == 5 ? 32 : 0) | (j->cbr & 31); }        /* see JI.cb */
+         if (j->cnt) {                                    /* superblock: the fall-through path continues, the taken path is an out-of-line side exit */
+             if (m < 0 && !(g_jopt & JOPT_CC)) { fl_flush(1); j_fb(j); c_ld(0, OFF_RIP); jx_indirect(); return 1; }
+             if (m < 0) { fl_flush(1); j_cc_helper(j->t); jstub_add(JS_SIDE, a_cbz_fwd(1, 0), NULL, j->ip, j->target, 1); break; }   /* flags in memory: helper decides, cbnz to the side exit */
+             if (m == 1) { fl_flush(1); jx_direct(j->ip, j->target); return 1; }
+             if (m == 2) break;
+-            jstub_add(JS_SIDE, a_bcond_fwd(cc), NULL, j->ip, j->target, !j->dt);       /* the stub is entered by the branch itself: x9-x11 still hold the lazy flags */
++            jstub_add(JS_SIDE, a_jcond_fwd(cc), NULL, j->ip, j->target, !j->dt);       /* the stub is entered by the branch itself: x9-x11 still hold the lazy flags */
+             if (fl.fz) { if (j->lva) { fl_mat(); fl.pend = 1; } fl.fz = 0; }            /* fall-through path: write the lazy fields only if something reads them */
+             break;
+         }
+@@ -1322,16 +1382,16 @@
+                  * the host flags alone), then ONE conditional branch back. 3 instructions per iteration instead of 4. A pending signal lands in the stub after the
+                  * not-taken exit, which tests the condition again (the flags are untouched) and leaves by the right exit. */
+                 j_poll(0); u32 *poll = a_cbz_fwd(1, 0);
+-                E(0x54000000u | ((u32)(ltc - jcur) & 0x7ffff) << 5 | (u32) cc);
++                a_jcond_to(cc, ltc);
+                 u32 *nt = jcur;
+                 if (fl.pend) { jst_xdead += !lt + !ln; }
+                 if (ln) { if (fl.fz) { fl_mat(); fl_spill(); } else if (fl.pend) fl_spill(); }
+                 jx_direct(j->ip, next);
+                 jpatch19(poll);
+-                E(0x54000000u | ((u32)(nt - jcur) & 0x7ffff) << 5 | (u32)(cc ^ 1));       /* not taken after all: back to the fall-through exit */
++                a_jcond_to(jcond_inv(cc), nt);       /* not taken after all: back to the fall-through exit */
+                 a_movi(0, j->target); c_st(0, OFF_RIP); a_b(jepi);
+             } else if (j->target <= j->ip) {             /* a loop: the taken path falls through (one taken branch per iteration) */
+-                u32 *bn = a_bcond_fwd(cc ^ 1);
++                u32 *bn = a_jcond_fwd(jcond_inv(cc));
+                 if (fl.pend) { jst_xdead += !lt + !ln; }
+                 if (lt) { if (fl.fz) { fl_mat(); fl_spill(); } else if (fl.pend) fl_spill(); }
+                 jx_direct(j->ip, j->target);
+@@ -1339,7 +1399,7 @@
+                 if (ln) { if (fl.fz) { fl_mat(); fl_spill(); } else if (fl.pend) fl_spill(); }
+                 jx_direct(j->ip, next);
+             } else {
+-                u32 *bt = a_bcond_fwd(cc);
++                u32 *bt = a_jcond_fwd(cc);
+                 if (fl.pend) { jst_xdead += !lt + !ln; }
+                 if (ln) { if (fl.fz) { fl_mat(); fl_spill(); } else if (fl.pend) fl_spill(); }
+                 jx_direct(j->ip, next);
+@@ -1382,7 +1442,7 @@
+         c_st(1, OFF_R(RSP)); jx_ret(); return 1;
+     case JO_JMPI: case JO_CALLI:
+         fl_flush(j->lvb);
+-        if (j->at == OT_MEM) { j_ea(j, &rb, &off); m_ld(8, 0, 0, 0, rb, off); } else g_ld(0, j->ar, 8, 0);
++        if (j->at == OT_MEM) { j_ea_x(j, 8, &rb, &off); m_ld(8, 0, 0, 0, rb, off); } else g_ld(0, j->ar, 8, 0);
+         if (j->op == JO_CALLI) { a_movia(4, j->imm); j_push(4); }      /* x4 stays the return address for the shadow stack push below */
+         if (!j->cnt) { jx_indirect(); return 1; }
+         {                                                /* indirect call: inline cache hit = blr, miss = leave through an out-of-line exit */
+diff -u a/src/jit/x86_64-aarch64/decode.inc.h b/src/jit/x86_64-aarch64/decode.inc.h
+--- a/src/jit/x86_64-aarch64/decode.inc.h	2026-12-05 13:23:16.073071091 +0700
++++ b/src/jit/x86_64-aarch64/decode.inc.h	2026-12-05 13:23:16.077334597 +0700
+@@ -7,6 +7,7 @@
+     u64 ip, imm, target; s64 disp;
+     u8 len, op, sz, sz2, t, fr, fw, at, bt, ar, br, rex, lva, lvb, scale, seg, sx, cnt, nost, incdec, mmx, lk, a32, hoff, hq;
+     u8 fn;                                /* fuse with an 8/16-bit cmp / test whose jcc reads only Z and C (e/ne/b/ae/be/a): zero-extended operands, no shift into the top bits (j_alu_fused) */
++    u8 cb, cbr, pr;                       /* cb: test r, r / cmp r, 0 folded into the jcc behind it as cbz / cbnz (cb on both; cbr = the host register on the jcc, bit 7 = 64-bit); pr: push / pop pair done by one stp / ldp (1 = does the work, 2 = emits nothing) */
+     u8 dt, dn, fuse;                      /* dt / dn: the flags are dead at the taken / fall-through exit (see jflags_dead); fuse: flag producer whose only reader is the next jcc (j_alu_fused) */
+     s8 base, index;
+ } JI;
+diff -u a/src/jit/x86_64-aarch64/guest_state.inc.h b/src/jit/x86_64-aarch64/guest_state.inc.h
+--- a/src/jit/x86_64-aarch64/guest_state.inc.h	2026-12-05 13:23:16.073121533 +0700
++++ b/src/jit/x86_64-aarch64/guest_state.inc.h	2026-12-05 13:23:16.077382942 +0700
+@@ -110,9 +110,14 @@
+  * j_ea_x (codegen) hands it over as an `off` of JEA_RO | index host register << 4 | shift flag, with rn = the base host register; m_ld / m_st recognise it. Only while the guest has one
+  * thread (g_jmt == 0): with x86 ordering barriers the address has to be in a single register. */
+ #define JEA_RO 0x10000
++/* Unsigned scaled immediate: [rn, #byte offset] with the offset a multiple of the access size below 4096 * size (single thread only, like JEA_RO). j_ea_x hands it over as
++ * an `off` of JEA_UI | byte offset, so a displacement beyond ldur's -256..255 (a field of a big struct, a local far from rsp, a global once its page is in a register) costs
++ * no add of its own. */
++#define JEA_UI 0x20000
+ static void a_ldst_ro(int size, int opc, int rt, int rn, int ri, int s) { E((u32) size << 30 | 0x38200800u | (u32) opc << 22 | (u32) ri << 16 | 3u << 13 | (u32) s << 12 | (u32) rn << 5 | (u32) rt); }
+ static void m_ld(int sz, int sgn, int sf, int rt, int rn, int off) {      /* guest memory, [rn + off], off in -256..255 (or JEA_RO ...) */
+     int size = sz == 1 ? 0 : sz == 2 ? 1 : sz == 4 ? 2 : 3, opc = !sgn ? 1 : (sf ? 2 : 3);
++    if (off >= JEA_UI) { a_ldst_u(size, (size == 3 || (size == 2 && opc == 3)) ? 1 : opc, rt, rn, (u32) off & 0xffff); return; }
+     if (off >= JEA_RO) { a_ldst_ro(size, (size == 3 || (size == 2 && opc == 3)) ? 1 : opc, rt, rn, (off >> 4) & 31, off & 1); return; }
+     if (j_rc_ok(rt, rn)) {
+         if (sz == 1) { a_rc_s(size, opc, rt, rn, off); return; }
+@@ -186,6 +191,7 @@
+ static void f_scvtf(int sz, int src64, int vd, int rn) { E(0x1E220000u | (src64 ? 0x80000000u : 0u) | (sz == 8 ? 1u << 22 : 0u) | (u32) rn << 5 | (u32) vd); }   /* scvtf dd/sd, xn/wn */
+ static void m_st(int sz, int rt, int rn, int off) {
+     int size = sz == 1 ? 0 : sz == 2 ? 1 : sz == 4 ? 2 : 3;
++    if (off >= JEA_UI) { a_ldst_u(size, 0, rt, rn, (u32) off & 0xffff); return; }
+     if (off >= JEA_RO) { a_ldst_ro(size, 0, rt, rn, (off >> 4) & 31, off & 1); return; }
+     if (j_rc_ok(rt, rn)) {
+         if (sz == 1) { a_rc_s(size, 0, rt, rn, off); return; }
+diff -u a/src/jit/x86_64-aarch64/translate.inc.h b/src/jit/x86_64-aarch64/translate.inc.h
+--- a/src/jit/x86_64-aarch64/translate.inc.h	2026-12-05 13:23:16.073271464 +0700
++++ b/src/jit/x86_64-aarch64/translate.inc.h	2026-12-05 13:23:16.077466036 +0700
+@@ -38,6 +38,15 @@
+ /* Can the flags of an instruction of this kind be left in the host flags and be read by this jcc alone? (the same table jmapcc uses) */
+ static int jmap_ok(int kind, int x86cc) { int sv = fl.kind, cc; fl.kind = kind; int m = jmapcc(x86cc, &cc); fl.kind = sv; return m == 0; }
+ 
++/* host register (bit 7: 64-bit) of the one operand of a test r, r / cmp r, 0 on a pinned register when the jcc behind it (x86 condition x86cc) is je / jne, else -1 */
++static int jcb_reg(const JI *p, int x86cc) {
++    if ((x86cc != 4 && x86cc != 5) || p->op != JO_ALU || p->sz < 4 || p->at != OT_REG || !p->nost) return -1;
++    int r = j_preg(p, 0, p->sz);
++    if (r < 0) return -1;
++    if (p->t == 4 && p->bt == OT_REG && p->br == p->ar) return r | (p->sz == 8 ? 128 : 0);
++    if (p->t == 7 && p->bt == OT_IMM && !(p->imm & szmask(p->sz))) return r | (p->sz == 8 ? 128 : 0);
++    return -1;
++}
+ static void jtranslate_one(u64 pc) {                      /* the caller is not active; the block is found with jfind() afterwards */
+     JI ji[JMAXI]; int n = 0; u64 ip = pc;
+     int sb = !!(g_jopt & JOPT_SB), rsb = !!(g_jopt & JOPT_RSB);
+@@ -104,15 +113,28 @@
+         ji[i].lvb = (u8) live;
+     }
+     for (int i = 0; i + 1 < n; i++) {                                 /* a flag producer read only by the jcc right after it, whose exits all find the flags dead */
+-        const JI *c = &ji[i + 1];
++        JI *c = &ji[i + 1];
+         if (c->op != JO_JCC || !(g_jopt & JOPT_FUSE)) continue;
+         int freeexit = c->cnt ? (!c->lva && c->dt) : (c->dt && c->dn);
+         int kind = jfuse_form(&ji[i]);
+         if (kind < 0 || !jmap_ok(kind, c->t)) continue;
+-        if (freeexit) ji[i].fuse = 1;
++        if (freeexit) {
++            ji[i].fuse = 1;
++            int cbr = jcb_reg(&ji[i], c->t);                              /* test r, r / cmp r, 0 + je / jne: cbz / cbnz */
++            if (cbr >= 0) { ji[i].cb = 1; c->cb = 1; c->cbr = (u8) cbr; }
++        }
+         else if (ji[i].sz >= 4) ji[i].fuse = 2;                       /* the exits that may read the flags rebuild them (fl_mat) */
+         if (ji[i].fuse == 1 && ji[i].sz < 4 && c->t >= 2 && c->t <= 7) ji[i].fn = 1;      /* b, ae, e, ne, be, a: Z and C only */
+     }
++    if (!g_jmt && pin(RSP) >= 0)                                      /* consecutive push / pop of pinned registers (function prologues and epilogues): one stp / ldp for two */
++        for (int i = 0; i + 1 < n; i++) {
++            JI *a = &ji[i], *b = &ji[i + 1];
++            if (a->op != b->op || (a->op != JO_PUSH && a->op != JO_POP) || a->at != OT_REG || b->at != OT_REG) continue;
++            int ra = j_preg(a, 0, 8), rb2 = j_preg(b, 0, 8);
++            if (ra < 0 || rb2 < 0 || a->ar == RSP || b->ar == RSP) continue;
++            if (a->op == JO_POP && ra == rb2) continue;                        /* ldp with the same destination twice is unpredictable */
++            a->pr = 1; b->pr = 2; i++;
++        }
+     if (g_jc_verify) jcur += jc_jitter();
+     u32 *start = jcur;
+     jt_start = start; jt_pc = pc; jnrel = 0; jpers_bad = 0;
