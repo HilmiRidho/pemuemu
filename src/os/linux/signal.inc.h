@@ -32,8 +32,10 @@ static int fault_was_write(void*u) {
 
 /* Android (and containers) kill a process with SIGSYS when it calls a syscall its seccomp filter does not allow.
  * The emulator forwards guest syscalls to the host, so turn such a kill into -ENOSYS: guests (glibc) then fall back. */
+static __thread int g_internal;                         /* a thread of pemu's own (io_uring service / worker): SIGSYS from tgkill only interrupts its system call */
 static void hsys(int s, siginfo_t*si, void*u) {
     ucontext_t*uc = u; (void) s;
+    if (g_internal && si && si->si_code == -6 /* SI_TKILL */) return;
 #ifdef si_syscall
     if (si) log_ev("host-seccomp", (unsigned long long) si->si_syscall + 1, "the host's seccomp filter blocked host syscall %d (forwarded for the guest), answered ENOSYS", (int) si->si_syscall);
 #else

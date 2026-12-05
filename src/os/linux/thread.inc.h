@@ -1,6 +1,7 @@
 /* src/os/linux/thread.inc.h - threads and clone / fork / clone3; shared by every guest. Needs guest_set_sp / guest_set_tls / guest_set_retval from guest/<arch>/linux/guest.inc.h. SPDX-License-Identifier: Apache-2.0 */
 /* ---- threads: every guest thread is one host pthread running its own interpreter loop ---- */
 static void run(CPU*c);
+static void ur_fork_prepare(void), ur_fork_done(int child);     /* the emulated io_uring of the guest layer: its threads and locks across fork() */
 typedef struct { CPU cpu; u64 flags, ptid, ctid; volatile int*tidout; struct sc_task sct; } ThArg;
 static CPU g_dead_cpu;                                  /* a host signal that arrives after the CPU of an exiting thread is freed lands here (PENDP() is g_cur->pw) */
 static void thread_exit(CPU*c) {
@@ -65,15 +66,18 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
 #endif
     int svlk = sysv_fork_prepare();                 /* System V IPC: the table stays locked until the child's records are in (shm.inc.h) */
     lk_fork_prepare();                              /* image rootfs: parent and child share the lock descriptors (image_lock.inc.h) */
+    ur_fork_prepare();                              /* io_uring: no ring is half-way through an operation */
     long pid = host_fork(); int fe = errno;
 #ifdef HAVE_JIT
     if (g_jit_on) jit_atfork(pid == 0 ? 2 : 1);
 #endif
     if (pid != 0) lk_fork_done();
+    if (pid != 0) ur_fork_done(0);
     if (pid != 0) sysv_fork_end(svlk, pid);         /* the parent: records for the child (or just the unlock when the fork failed) */
     if (pid < 0) return -fe;
     if (pid == 0) {
         atfork_child();                                                         /* a lock (or half-done table edit) of another thread at fork time would stay locked in the child */
+        ur_fork_done(1);
         if (isclone && stack) guest_set_sp(c, stack);
         if (isclone && (flags & 0x01000000)) *(u32*) ctid = (u32) host_getpid();      /* CHILD_SETTID */
         if (isclone && (flags & 0x00080000)) guest_set_tls(c, tls);                       /* SETTLS */

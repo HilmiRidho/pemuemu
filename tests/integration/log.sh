@@ -39,11 +39,11 @@ run() {   # target emulator
     rf=$T/rf-$2; mkdir -p "$rf/bin"; cp "$g" "$rf/bin/guest"
     tar -C "$rf" -cf "$T/rf-$2.tar" . || { echo "log $2: FAILED, tar"; rc=1; return; }
     HOME=$H TMPDIR=$T PEMU_ROOTFS_DIR=$T/img-$2 "$B/$2" install log "$T/rf-$2.tar" --size 32 > "$T/inst-$2" 2>&1 || { cat "$T/inst-$2"; echo "log $2: FAILED, install"; rc=1; return; }
-    HOME=$H PEMU_ROOTFS_DIR=$T/img-$2 timeout 60 "$B/$2" login log -w / /bin/guest > "$T/rfout-$2" 2>&1 || true
+    HOME=$H PEMU_ROOTFS_DIR=$T/img-$2 timeout 60 "$B/$2" login log -w / --no-uring /bin/guest > "$T/rfout-$2" 2>&1 || true
     [ ! -s "$T/rfout-$2" ] || { echo "log $2: FAILED, output inside the rootfs:"; cat "$T/rfout-$2"; rc=1; }
     [ -z "$(find "$T/img-$2" -name 'pemu.log*')" ] || { echo "log $2: FAILED, a log file next to the rootfs image"; rc=1; }
     [ "$(grep -c ' unsupported-syscall: syscall 1000' "$L")" = 2 ] || { echo "log $2: FAILED, the rootfs run did not add its line"; rc=1; }
-    chk "$L" ' enosys: syscall [0-9]* (io_uring_setup): ' "$2 enosys inside the rootfs"
+    chk "$L" ' enosys: syscall [0-9]* (io_uring_setup): ' "$2 enosys inside the rootfs (--no-uring: the ring is otherwise emulated)"
     if grep -q '(rseq)' "$L"; then echo "log $2: FAILED, rseq was written to the log (rootfs run)"; rc=1; fi
     # a guest that changes HOME (execve with another environment) cannot move the log: the re-exec'd pemu is told the first one's path
     HOME=$H timeout 60 "$B/$2" "$g" exec > "$T/xout-$2" 2>&1 || { echo "log $2: the execve run failed"; rc=1; }

@@ -12,19 +12,20 @@
  *     system call and calling gsys_body() with it.  Every translation pemu has - rootfs paths, binds, fake root, image rootfs fds, sockets, seccomp-free policy table -
  *     therefore applies to a ring operation exactly as to the plain system call.  (The guest's own seccomp filter is not consulted: the kernel does not either.)
  *   - Operations that could block (pipes, sockets, ttys: anything that is not a regular file) are first tested with poll(); when not ready they wait as a request of
- *     the ring (poll, timer or retry state) and run when io_uring_enter next looks, which it does on every call and in a wait loop (ppoll over all waiting fds,
- *     next timer, the caller's timeout, a signal -> EINTR).  Nothing runs behind the guest's back: there is no worker thread.
+ *     the ring (poll, timer or retry state) and run when io_uring_enter next looks (on every call and in a wait loop: ppoll over all waiting fds, next timer,
+ *     the caller's timeout, a signal -> EINTR) - or when the service thread sees them ready; an operation that has to block in a system call gets a worker
+ *     thread (both in uring_async.inc.h).
  *   - Links (IO_LINK / IO_HARDLINK), IO_DRAIN, CQE_SKIP_SUCCESS, LINK_TIMEOUT, multishot accept / recv / read / poll / timeout, ASYNC_CANCEL, timeouts with a completion
  *     count, provided buffers (legacy and ring), registered files and buffers, direct descriptors (file_index), eventfd, personalities, restrictions, probe,
- *     registered ring fds, EXT_ARG waits, SQE128 / CQE32, NO_MMAP, R_DISABLED, CQ overflow list (IORING_FEAT_NODROP) are implemented.
+ *     registered ring fds, EXT_ARG waits, SQE128 / CQE32, NO_MMAP, R_DISABLED, CQ overflow list (IORING_FEAT_NODROP) are implemented, as are SQPOLL, URING_CMD
+ *     on sockets, WAITID, FUTEX_WAIT / WAKE / WAITV, per-ring BPF filters and ring resizing (the last four in uring_ext.inc.h).
  *
  * Not implemented (answered like a kernel without the feature, and left out of IORING_REGISTER_PROBE so a program falls back):
- *   - SQPOLL (EPERM, as for an unprivileged process of an old kernel), SQ_AFF, REGISTERED_FD_ONLY, CQE_MIXED / SQE_MIXED / SQ_REWIND, IORING_OP_URING_CMD*, NOP128,
- *     zero-copy receive (RECV_ZC, zcrx), WAITID, FUTEX_*, READV_FIXED / WRITEV_FIXED, SEND_FD of MSG_RING, NAPI, BPF filters, resizing rings, memory regions.
- *   - Real asynchrony: an operation that cannot be tested for readiness and may block (open of a FIFO, a blocking connect to a silent host, a write larger than the room of
- *     a pipe) blocks io_uring_enter, where the kernel would hand it to a worker thread.  Completions of waiting operations appear when the program enters the ring (any
- *     io_uring_enter, with or without GETEVENTS) or waits in it, not while it only spins on the CQ ring in memory.
- *   - Polling the ring fd with poll / epoll (a memfd is always readable); the ring state after fork() is a snapshot (registered resources are per process).
+ *   - zero-copy receive (RECV_ZC, zcrx: it takes a hardware receive queue of a network card), URING_CMD on files other than sockets (NVMe passthrough) and
+ *     SOCKET_URING_OP_TX_TIMESTAMP, REGISTERED_FD_ONLY, CQE_MIXED / SQE_MIXED / SQ_REWIND, NOP128, EPOLL_WAIT, READV_FIXED / WRITEV_FIXED, SEND_FD of MSG_RING,
+ *     NAPI, memory regions, task-wide (fd -1) restrictions and BPF filters, a BPF payload for CONNECT.
+ *   - Polling the ring fd with poll / epoll (a memfd is always readable).  After fork() the child keeps the ring but not the requests in flight; registered
+ *     resources are per process.  A process that only received the ring fd (SCM_RIGHTS) can map the rings, not enter them.
  *
  * Switches: --no-uring answers ENOSYS (programs fall back to plain system calls), --host-uring keeps the old behaviour (pass through without a rootfs, ENOSYS inside one). */
 #ifndef PEMU_URING_H
@@ -62,7 +63,7 @@
 #define UR_SETUP_SQE_MIXED (1u << 19)
 #define UR_SETUP_SQ_REWIND (1u << 20)
 #define UR_SETUP_ALL ((1u << 21) - 1)
-#define UR_SETUP_UNSUPPORTED (UR_SETUP_SQPOLL | UR_SETUP_SQ_AFF | UR_SETUP_REGISTERED_FD_ONLY | UR_SETUP_CQE_MIXED | UR_SETUP_SQE_MIXED | UR_SETUP_SQ_REWIND)
+#define UR_SETUP_UNSUPPORTED (UR_SETUP_REGISTERED_FD_ONLY | UR_SETUP_CQE_MIXED | UR_SETUP_SQE_MIXED | UR_SETUP_SQ_REWIND)
 
 #define UR_FEAT_SINGLE_MMAP (1u << 0)
 #define UR_FEAT_NODROP (1u << 1)
@@ -223,6 +224,8 @@
 #define UR_UNREG_NAPI 28
 #define UR_REG_CLOCK 29
 #define UR_REG_CLONE_BUFFERS 30
+#define UR_REG_RESIZE_RINGS 33
+#define UR_REG_BPF_FILTER 37
 #define UR_REG_LAST 40
 #define UR_REG_USE_REGISTERED_RING (1u << 31)
 
@@ -252,7 +255,7 @@
 #define UR_MAXREGRING 16
 #define UR_RETRY_NS 2000000LL                        /* a request that cannot be armed on a descriptor is tried again at this pace */
 
-enum { URS_POLL = 1, URS_TIMER, URS_RETRY, URS_HOLD, URS_DEAD };   /* state of a request that has not completed: waits for fd events / a deadline / tries again / waits for its chain or a drain */
+enum { URS_POLL = 1, URS_TIMER, URS_RETRY, URS_HOLD, URS_DEAD, URS_WORK };   /* state of a request that has not completed: waits for fd events / a deadline / tries again / waits for its chain or a drain / is with a worker thread */
 
 /* a request: one SQE in flight.  sqe holds the snapshot of the 64 / 128 bytes the program wrote. */
 struct ur_req {
@@ -274,6 +277,8 @@ struct ur_req {
     u8 wake;                                          /* why it runs again (UR_WAKE_*) */
     u16 rev;                                          /* URS_POLL: the events that woke it */
     u32 svc;                                          /* POLL_ADD multishot: the io_uring_enter generation that last posted for it */
+    struct ur_job *job;                               /* URS_WORK: the worker (uring_async.inc.h) */
+    u64 how[8];                                       /* OPENAT2: struct open_how as it was at submission (ur_prep_how) */
     u8 sqe[128];
 };
 
@@ -286,6 +291,9 @@ struct ur_bg {                                        /* a buffer group: legacy 
 };
 struct ur_ovf { struct ur_ovf *next; u64 ud; s32 res; u32 fl; };
 struct ur_pbm { struct ur_pbm *next; u16 bgid; int fd; u8 *mem; size_t len; };   /* IORING_REGISTER_PBUF_RING with IOU_PBUF_RING_MMAP: the memfd the program maps (ur_mmap) */
+
+/* a pipe that wakes a thread sleeping in ppoll */
+struct ur_wake { int fd[2]; u64 dev, ino; };
 
 struct ur {
     int used; u64 dev, ino;                           /* identity of the ring fd (a memfd inode) */
@@ -313,12 +321,16 @@ struct ur {
     int clock;                                        /* IORING_REGISTER_CLOCK: CLOCK_MONOTONIC (1) or CLOCK_BOOTTIME (7) */
     CPU *cx;                                          /* scratch CPU the operations run on (only its registers are used) */
     u32 wake;                                         /* bumped by whoever posts a CQE */
-    volatile int waiters;                             /* threads blocked in io_uring_enter (ppoll on wfd) */
-    int wfd;                                          /* eventfd: wakes those waiters when something changes (a CQE, a new waiting request) */
+    volatile int waiters;                             /* threads blocked in io_uring_enter (ppoll on wk) */
+    struct ur_wake wk;                                /* wakes those waiters when something changes (a CQE, a new waiting request) */
     u32 gen;                                          /* io_uring_enter calls so far: multishot POLL_ADD posts once per call */
     u8 insubmit, in_rel;
-    u32 iowq[2];                                      /* IORING_REGISTER_IOWQ_MAX_WORKERS: bounded / unbounded (remembered, there are no workers) */
+    u32 iowq[2];                                      /* IORING_REGISTER_IOWQ_MAX_WORKERS: bounded / unbounded (remembered only: a worker is made per blocking operation, UR_MAXJOBS) */
     struct ur_pbm *pbm;                               /* rings of provided buffers that pemu allocated for the program */
+    u64 map_base;                                     /* where the current rings start in the memfd (IORING_REGISTER_RESIZE_RINGS appends new ones) */
+    s64 sq_idle, sq_idle_dl;                          /* SQPOLL: sq_thread_idle in ns, when the ring counts as idle */
+    u8 foreign;                                       /* SQPOLL ring inherited by fork(): the parent's thread consumes its SQ */
+    struct ur_bpf *bpf;                               /* IORING_REGISTER_BPF_FILTER (uring_ext.inc.h) */
 };
 
 static struct ur ur_t[UR_MAXRINGS];
@@ -351,6 +363,30 @@ static long ur_sys(struct ur *r, u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, 
     return gsys_body(c, &noset);
 }
 
+/* The program can close any descriptor (a daemon closes them all) and get the number back for a file of its own, so before pemu touches a wake-up pipe it
+ * makes sure the descriptor is still that pipe.  (A pipe, not an eventfd, because every pipe has an inode of its own.) */
+static int ur_hfd(int fd);
+static int ur_wake_ours(const struct ur_wake *w, int end) {
+    struct stat st;
+    return w->fd[end] >= 0 && hs(HOP_fstat, w->fd[end], (long) &st, 0, 0, 0, 0) >= 0 && (u64) st.st_ino == w->ino && (u64) st.st_dev == w->dev;
+}
+static int ur_wake_ok(const struct ur_wake *w) { return ur_wake_ours(w, 0) && ur_wake_ours(w, 1); }
+static void ur_wake_close(struct ur_wake *w) {              /* closing the write end also wakes a thread still polling the pipe */
+    for (int i = 1; i >= 0; i--) { if (ur_wake_ours(w, i)) hs(HOP_close, w->fd[i], 0, 0, 0, 0, 0); w->fd[i] = -1; }
+}
+static long ur_wake_make(struct ur_wake *w) {               /* 0: w is usable (made anew if need be) */
+    int p[2]; struct stat st; long e;
+    if (ur_wake_ok(w)) return 0;
+    ur_wake_close(w);
+    if ((e = hs(HOP_pipe2, (long) p, O_NONBLOCK | O_CLOEXEC, 0, 0, 0, 0)) < 0) return e;
+    p[0] = ur_hfd(p[0]); p[1] = ur_hfd(p[1]);
+    if ((e = hs(HOP_fstat, p[0], (long) &st, 0, 0, 0, 0)) < 0) { hs(HOP_close, p[0], 0, 0, 0, 0, 0); hs(HOP_close, p[1], 0, 0, 0, 0, 0); return e; }
+    w->dev = (u64) st.st_dev; w->ino = (u64) st.st_ino; w->fd[0] = p[0]; w->fd[1] = p[1];
+    return 0;
+}
+static void ur_wake_signal(const struct ur_wake *w) { if (ur_wake_ok(w)) { u8 one = 1; hs(HOP_write, w->fd[1], (long) &one, 1, 0, 0, 0); } }
+static void ur_wake_drain(const struct ur_wake *w) { if (ur_wake_ours(w, 0)) { u8 b[64]; hs(HOP_read, w->fd[0], (long) b, sizeof b, 0, 0, 0); } }
+
 /* ---- completion queue */
 static void ur_cqe_write(struct ur *r, u32 tail, u64 ud, s32 res, u32 fl) {
     u8 *e = r->rings + UR_RING_CQES + (size_t) (tail & r->cq_mask) * r->cqe_size;
@@ -369,7 +405,7 @@ static void ur_flush_ovf(struct ur *r) {                  /* what did not fit go
 }
 /* wake whoever sleeps in io_uring_enter on this ring (another guest thread): something changed that its poll set or its CQ count does not know yet */
 static void ur_poke(struct ur *r) {
-    if (r->wfd > 0 && __atomic_load_n(&r->waiters, __ATOMIC_SEQ_CST)) { u64 one = 1; hs(HOP_write, r->wfd, (long) &one, 8, 0, 0, 0); }
+    if (__atomic_load_n(&r->waiters, __ATOMIC_SEQ_CST)) ur_wake_signal(&r->wk);
 }
 static void ur_put(struct ur *r, u64 ud, s32 res, u32 fl) {
     ur_flush_ovf(r);
@@ -513,11 +549,13 @@ static int ur_trylock(struct ur *r) { return !__sync_lock_test_and_set(&r->lk, 1
 static void ur_reap_dead(struct ur *r) {
     while (r->dead) { struct ur_req *q = r->dead; r->dead = q->next; free(q); }
 }
+static void ur_svc_poke(void);
 static void ur_pend_add(struct ur *r, struct ur_req *q) {
     q->next = NULL;
     if (r->pend_tail) r->pend_tail->next = q; else r->pend = q;
     r->pend_tail = q;
     ur_poke(r);
+    ur_svc_poke();
 }
 static void ur_pend_del(struct ur *r, struct ur_req *q) {
     struct ur_req *p = NULL, *x = r->pend;
@@ -530,9 +568,13 @@ static void ur_pend_del(struct ur *r, struct ur_req *q) {
 
 /* ---- release everything a ring owns */
 static void ur_free_reqs(struct ur_req *q) { while (q) { struct ur_req *n = q->next; free(q); q = n; } }
+static void ur_job_orphan(struct ur_req *q);
+static void ur_bpf_free(struct ur *r);
 static void ur_destroy(struct ur *r) {
     if (!r->used) return;
     ur_lock(r);
+    for (struct ur_req *q = r->pend; q; q = q->next) if (q->job) ur_job_orphan(q);
+    ur_bpf_free(r);
     ur_free_reqs(r->pend); ur_free_reqs(r->hold); ur_free_reqs(r->dead);
     r->pend = r->pend_tail = r->hold = r->hold_tail = r->dead = NULL;
     while (r->ovf) { struct ur_ovf *o = r->ovf; r->ovf = o->next; free(o); }
@@ -541,9 +583,10 @@ static void ur_destroy(struct ur *r) {
     ur_bgs_free(r);
     while (r->pbm) { struct ur_pbm *m = r->pbm; r->pbm = m->next; if (m->mem) hs(HOP_munmap, (long) m->mem, (long) m->len, 0, 0, 0, 0); hs(HOP_close, m->fd, 0, 0, 0, 0, 0); free(m); }
     if (r->evfd >= 0) { ur_close_fd(r, r->evfd); r->evfd = -1; }
-    if (r->wfd >= 0) { hs(HOP_close, r->wfd, 0, 0, 0, 0, 0); r->wfd = -1; }
+    ur_wake_close(&r->wk);
     if (r->own_map && r->rings) hs(HOP_munmap, (long) r->rings, (long) (r->sqes_off + r->sqes_len), 0, 0, 0, 0);
     free(r->cx);
+    r->cx = NULL;
     for (int i = 0; i < UR_MAXREGRING; i++) if (ur_regring[i] == r) ur_regring[i] = NULL;
     r->rings = r->sqes = NULL; r->used = 0;
     ur_unlock(r);
@@ -592,13 +635,39 @@ static int ur_hfd(int fd) {
     return (int) h;
 }
 
+/* ---- the layout of the rings, and the offsets io_uring_params reports for it */
+struct ur_layout { size_t arr_off, rings_len, sqes_len; u32 sqe_sz, cqe_sz; };
+static struct ur_layout ur_layout(u32 flags, u32 sqn, u32 cqn) {
+    struct ur_layout l;
+    l.sqe_sz = (flags & UR_SETUP_SQE128) ? 128 : 64; l.cqe_sz = (flags & UR_SETUP_CQE32) ? 32 : 16;
+    l.arr_off = (UR_RING_CQES + (size_t) cqn * l.cqe_sz + 63) & ~(size_t) 63;
+    l.rings_len = ur_pg((flags & UR_SETUP_NO_SQARRAY) ? l.arr_off : l.arr_off + (size_t) sqn * 4);
+    l.sqes_len = ur_pg((size_t) sqn * l.sqe_sz);
+    return l;
+}
+static void ur_offsets(u8 *pp, u32 flags, size_t arr_off) {          /* io_sqring_offsets at 40, io_cqring_offsets at 80 */
+    u32 *so = (u32*) (pp + 40), *co = (u32*) (pp + 80);
+    so[0] = UR_RING_HEAD_SQ; so[1] = UR_RING_TAIL_SQ; so[2] = UR_RING_SQ_MASK; so[3] = UR_RING_SQ_ENTRIES; so[4] = UR_RING_SQ_FLAGS; so[5] = UR_RING_SQ_DROPPED;
+    so[6] = (flags & UR_SETUP_NO_SQARRAY) ? 0 : (u32) arr_off; so[7] = 0;
+    co[0] = UR_RING_HEAD_CQ; co[1] = UR_RING_TAIL_CQ; co[2] = UR_RING_CQ_MASK; co[3] = UR_RING_CQ_ENTRIES; co[4] = UR_RING_CQ_OVERFLOW; co[5] = UR_RING_CQES; co[6] = UR_RING_CQ_FLAGS; co[7] = 0;
+}
+/* a note in the memfd (a free part of the first ring page) with which a process that has no state of this ring can still map it (ur_mmap_foreign) */
+#define UR_NOTE_OFF 288
+#define UR_NOTE_MAGIC 0x31676e7272756d70ULL           /* "pmurrng1" */
+static void ur_note(long fd, u64 base, u64 rings_len, u64 sqes_len) {
+    u64 n[4] = { UR_NOTE_MAGIC, base, rings_len, sqes_len };
+    hs(HOP_pwrite64, fd, (long) n, sizeof n, UR_NOTE_OFF, 0, 0);
+}
+
 /* ---- io_uring_setup */
+static void ur_svc_kick(void);
 static long ur_setup(u32 entries, u8 *pp) {
     if (!pp) return -EFAULT;
     u8 pr[120]; memcpy(pr, pp, sizeof pr);
     u32 flags = *(u32*) (pr + 8);
     if (flags & ~UR_SETUP_ALL) return -EINVAL;
-    if (flags & UR_SETUP_SQPOLL) return -EPERM;                 /* an unprivileged process of an old kernel */
+    if ((flags & UR_SETUP_SQ_AFF) && !(flags & UR_SETUP_SQPOLL)) return -EINVAL;
+    if ((flags & UR_SETUP_SQPOLL) && (flags & (UR_SETUP_COOP_TASKRUN | UR_SETUP_TASKRUN_FLAG | UR_SETUP_DEFER_TASKRUN))) return -EINVAL;
     if (flags & UR_SETUP_UNSUPPORTED) return -EINVAL;
     if ((flags & UR_SETUP_DEFER_TASKRUN) && !(flags & UR_SETUP_SINGLE_ISSUER)) return -EINVAL;
     if (*(u32*) (pr + 28) || *(u32*) (pr + 32) || *(u32*) (pr + 36)) return -EINVAL;      /* resv */
@@ -612,10 +681,9 @@ static long ur_setup(u32 entries, u8 *pp) {
         cqn = ur_pow2(cqn);
         if (cqn < sqn) return -EINVAL;
     } else cqn = sqn * 2;
-    u32 sqe_sz = (flags & UR_SETUP_SQE128) ? 128 : 64, cqe_sz = (flags & UR_SETUP_CQE32) ? 32 : 16;
-    size_t cqes_off = UR_RING_CQES, arr_off = (cqes_off + (size_t) cqn * cqe_sz + 63) & ~(size_t) 63;
-    size_t ring_end = (flags & UR_SETUP_NO_SQARRAY) ? arr_off : arr_off + (size_t) sqn * 4;
-    size_t rings_len = ur_pg(ring_end), sqes_len = ur_pg((size_t) sqn * sqe_sz), total = rings_len + sqes_len;
+    struct ur_layout l = ur_layout(flags, sqn, cqn);
+    u32 sqe_sz = l.sqe_sz, cqe_sz = l.cqe_sz;
+    size_t arr_off = l.arr_off, rings_len = l.rings_len, sqes_len = l.sqes_len, total = rings_len + sqes_len;
     u64 nm_rings = *(u64*) (pr + 80 + 32), nm_sqes = *(u64*) (pr + 40 + 32);       /* cq_off.user_addr, sq_off.user_addr (NO_MMAP) */
     if ((flags & UR_SETUP_NO_MMAP) && (!nm_rings || !nm_sqes || (nm_rings | nm_sqes) & (UR_PAGE - 1))) return -EFAULT;
 
@@ -634,13 +702,14 @@ static long ur_setup(u32 entries, u8 *pp) {
     if (mfd < 0) { r->used = 0; return mfd; }
     size_t msz = (flags & UR_SETUP_NO_MMAP) ? UR_PAGE : total;
     if ((e = hs(HOP_ftruncate, mfd, (long) msz, 0, 0, 0, 0)) < 0) goto fail;
-    hs(HOP_fcntl, mfd, 1033 /* F_ADD_SEALS */, 2 | 4 | 1 /* SHRINK | GROW | SEAL */, 0, 0, 0);
+    hs(HOP_fcntl, mfd, 1033 /* F_ADD_SEALS */, 2 | 1 /* SHRINK | SEAL: growing is how a resize adds rings */, 0, 0, 0);
     struct stat st;
     if ((e = hs(HOP_fstat, mfd, (long) &st, 0, 0, 0, 0)) < 0) goto fail;
     r->cx = calloc(1, sizeof(CPU));
-    int wfd = (int) hs(HOP_eventfd2, 0, O_NONBLOCK | O_CLOEXEC, 0, 0, 0, 0);
-    if (!r->cx || wfd < 0) { e = r->cx ? wfd : -ENOMEM; goto fail; }
-    r->wfd = ur_hfd(wfd); r->evfd = -1; r->fd = (int) mfd;
+    r->wk.fd[0] = r->wk.fd[1] = -1;
+    e = r->cx ? ur_wake_make(&r->wk) : -ENOMEM;
+    if (e < 0) goto fail;
+    r->evfd = -1; r->fd = (int) mfd;
     if (flags & UR_SETUP_NO_MMAP) { r->rings = (u8*) nm_rings; r->sqes = (u8*) nm_sqes; r->own_map = 0; }
     else {
         long m = hs(HOP_mmap, 0, (long) total, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
@@ -651,7 +720,12 @@ static long ur_setup(u32 entries, u8 *pp) {
     r->flags = flags; r->sq_entries = sqn; r->cq_entries = cqn; r->sq_mask = sqn - 1; r->cq_mask = cqn - 1; r->sqe_size = sqe_sz; r->cqe_size = cqe_sz;
     r->no_sqarray = !!(flags & UR_SETUP_NO_SQARRAY);
     r->sq_array = r->no_sqarray ? NULL : (u32*) (r->rings + arr_off);
-    r->enabled = !(flags & UR_SETUP_R_DISABLED); r->clock = 1;
+    r->enabled = !(flags & UR_SETUP_R_DISABLED); r->clock = 1; r->gen = 1;
+    if (flags & UR_SETUP_SQPOLL) {
+        u32 idle = *(u32*) (pr + 16);
+        r->sq_idle = (idle ? idle : 1000) * 1000000LL; r->sq_idle_dl = ur_mono() + r->sq_idle;
+    }
+    if (!(flags & UR_SETUP_NO_MMAP)) ur_note(mfd, 0, rings_len, sqes_len);
     *ur_w(r, UR_RING_SQ_MASK) = sqn - 1; *ur_w(r, UR_RING_CQ_MASK) = cqn - 1;
     *ur_w(r, UR_RING_SQ_ENTRIES) = sqn; *ur_w(r, UR_RING_CQ_ENTRIES) = cqn;
     r->dev = (u64) st.st_dev; r->ino = (u64) st.st_ino;
@@ -662,18 +736,16 @@ static long ur_setup(u32 entries, u8 *pp) {
              | UR_FEAT_MIN_TIMEOUT | UR_FEAT_NO_IOWAIT;
     memset(pp, 0, 120);
     *(u32*) (pp + 0) = sqn; *(u32*) (pp + 4) = cqn; *(u32*) (pp + 8) = flags; *(u32*) (pp + 20) = feat;
-    u32 *so = (u32*) (pp + 40), *co = (u32*) (pp + 80);              /* io_sqring_offsets, io_cqring_offsets */
-    so[0] = UR_RING_HEAD_SQ; so[1] = UR_RING_TAIL_SQ; so[2] = UR_RING_SQ_MASK; so[3] = UR_RING_SQ_ENTRIES; so[4] = UR_RING_SQ_FLAGS; so[5] = UR_RING_SQ_DROPPED;
-    so[6] = r->no_sqarray ? 0 : (u32) arr_off; *(u64*) (pp + 40 + 32) = nm_sqes;
-    co[0] = UR_RING_HEAD_CQ; co[1] = UR_RING_TAIL_CQ; co[2] = UR_RING_CQ_MASK; co[3] = UR_RING_CQ_ENTRIES; co[4] = UR_RING_CQ_OVERFLOW; co[5] = UR_RING_CQES; co[6] = UR_RING_CQ_FLAGS;
-    *(u64*) (pp + 80 + 32) = nm_rings;
+    ur_offsets(pp, flags, arr_off);
+    *(u64*) (pp + 40 + 32) = nm_sqes; *(u64*) (pp + 80 + 32) = nm_rings;
     r->used = 1;
     ur_any = 1;                                                      /* from now on mmap(file) has to look whether the file is a ring (syscall.inc.h) */
     mt_barriers();                                                   /* the program and pemu now share memory: x86 ordering from here on */
+    if ((flags & UR_SETUP_SQPOLL) && r->enabled) ur_svc_kick();
     return mfd;
 fail:
     if (r->cx) free(r->cx);
-    if (r->wfd > 0) hs(HOP_close, r->wfd, 0, 0, 0, 0, 0);
+    ur_wake_close(&r->wk);
     if (r->own_map && r->rings) hs(HOP_munmap, (long) r->rings, (long) total, 0, 0, 0, 0);
     hs(HOP_close, mfd, 0, 0, 0, 0, 0);
     memset(r, 0, sizeof *r);
@@ -681,9 +753,23 @@ fail:
 }
 
 /* ---- mmap(ring_fd, ...): the program asks for IORING_OFF_SQ_RING / CQ_RING / SQES / PBUF_RING; they are parts of the memfd.  1 = answered (*res). */
+/* a ring this process has no state of (its descriptor came over SCM_RIGHTS): the note in the memfd says where the parts are.  Only mapping works. */
+static int ur_mmap_foreign(u64 a0, u64 a1, u64 a2, u64 a3, long fd, u64 o, long *res) {
+    if (o != UR_OFF_SQ_RING && o != UR_OFF_CQ_RING && o != UR_OFF_SQES) return 0;
+    if (fd < 0 || hs(HOP_fcntl, fd, 1034 /* F_GET_SEALS: memfd / shmem only */, 0, 0, 0, 0) < 0) return 0;
+    u64 n[4]; struct stat st;
+    if (hs(HOP_pread64, fd, (long) n, sizeof n, UR_NOTE_OFF, 0, 0) != sizeof n || n[0] != UR_NOTE_MAGIC) return 0;
+    if (hs(HOP_fstat, fd, (long) &st, 0, 0, 0, 0) < 0) return 0;
+    u64 size = (u64) st.st_size, off = n[1] + (o == UR_OFF_SQES ? n[2] : 0), lim = o == UR_OFF_SQES ? n[3] : n[2];
+    if (n[1] > size || n[2] > size || n[3] > size || off > size || lim > size - off) return 0;
+    if (!(a3 & 1 /* MAP_SHARED */) || !a1 || ur_pg((size_t) a1) > lim) { *res = -EINVAL; return 1; }
+    mt_barriers();
+    *res = hs(HOP_mmap, (long) a0, (long) a1, (long) a2, (long) (a3 & ~0x40UL), fd, (long) off);
+    return 1;
+}
 static int ur_mmap(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *res) {
-    struct ur *r = ur_find((long) (int) a4, 0);
-    if (!r) return 0;
+    struct ur *r = ur_any ? ur_find((long) (int) a4, 0) : NULL;
+    if (!r) return ur_mmap_foreign(a0, a1, a2, a3, (long) (int) a4, a5, res);
     if (!(a3 & 1 /* MAP_SHARED */)) { *res = -EINVAL; return 1; }
     long fd = (long) (int) a4; u64 off = 0, lim = 0;
     u64 o = a5;
@@ -697,6 +783,7 @@ static int ur_mmap(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *res) {
     } else { *res = -EINVAL; return 1; }
     if (!a1 || ur_pg((size_t) a1) > lim) { *res = -EINVAL; return 1; }
     if (r->flags & UR_SETUP_NO_MMAP) { *res = -EINVAL; return 1; }        /* the program owns that memory */
+    if ((o & UR_OFF_MMAP_MASK) != UR_OFF_PBUF_RING) off += r->map_base;
     *res = hs(HOP_mmap, (long) a0, (long) a1, (long) a2, (long) (a3 & ~0x40UL), fd, (long) off);
     return 1;
 }
@@ -710,6 +797,8 @@ static s64 ur_ts_ns(u64 p) {                                    /* struct __kern
 }
 
 
+#include "uring_async.inc.h"
+
 /* ================================================================ requests ================================================================ */
 #define SYS(n, a, b, c, d, e, f) ur_sys(r, (n), (u64) (long) (a), (u64) (long) (b), (u64) (long) (c), (u64) (long) (d), (u64) (long) (e), (u64) (long) (f))
 #define UR_WAKE_POLL 1                              /* q->wake: the descriptor reported events (q->rev) */
@@ -720,6 +809,8 @@ static s64 ur_ts_ns(u64 p) {                                    /* struct __kern
 static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl);
 static void ur_step(struct ur *r, struct ur_req *q);
 static void ur_release(struct ur *r);
+static long ur_job_result(struct ur_req *q, struct ur_job *j, long res);
+static void ur_svc_kick(void);
 
 static void ur_hold_del(struct ur *r, struct ur_req *q) {
     struct ur_req *p = NULL, *x = r->hold;
@@ -750,12 +841,38 @@ static void ur_arm_lto(struct ur *r, struct ur_req *q) {
 }
 static struct ur_req *ur_complete(struct ur *r, struct ur_req *q, s32 res, u32 fl);
 
-/* cancel a request that waits (poll, timer, retry, hold): it completes with res, its chain follows the usual rules */
-static void ur_cancel_q(struct ur *r, struct ur_req *q, s32 res) {
+/* cancel a request.  Waiting ones (poll, timer, retry, hold) complete with res and their chain follows the usual rules; a futex wait is taken off the
+ * kernel's queue; another worker is only interrupted (-EALREADY: it completes when its system call returns).  Returns what the kernel's cancel reports:
+ * 0, 1 for futex and waitid (the number removed), -EALREADY, or -ENOENT (the futex was woken first). */
+static int ur_cancel_q(struct ur *r, struct ur_req *q, s32 res) {
+    u8 op = QOP(q);
+    int ret = (op == UR_OP_WAITID || op == UR_OP_FUTEX_WAIT || op == UR_OP_FUTEX_WAITV) ? 1 : 0;
+    if (q->state == URS_WORK) {
+        struct ur_job *j = q->job;
+        if (!j->sync) { ur_job_abort(j); ur_svc_kick(); return -EALREADY; }
+        long x = ur_job_stop(j);
+        j->q = NULL; q->job = NULL;
+        if (x != -ECANCELED) { res = (s32) ur_job_result(q, j, x); ret = -ENOENT; }
+    }
     if (q->state == URS_HOLD) ur_hold_del(r, q); else if (q->armed) ur_pend_del(r, q);
     q->armed = 0;
     struct ur_req *nx = ur_complete(r, q, res, 0);
     if (nx) ur_step(r, nx);
+    return ret;
+}
+
+/* a worker has finished (with the ring locked) */
+static void ur_job_finish(struct ur *r, struct ur_job *j, long res) {
+    struct ur_req *q = j->q;
+    res = j->abort && res < 0 ? -ECANCELED : ur_job_result(q, j, res);
+    if (j->open && res >= 0 && QFIDX(q)) res = ur_slot_install(r, QFIDX(q), res);
+    j->q = NULL; q->job = NULL;
+    if (q->armed) { ur_pend_del(r, q); q->armed = 0; }
+    q->state = 0;
+    struct ur_req *nx = ur_complete(r, q, (s32) res, 0);
+    if (nx) ur_step(r, nx);
+    ur_reap_dead(r);
+    ur_evsignal(r);
 }
 
 /* chain members that will never run: -ECANCELED each (a failed request breaks its chain unless it was linked with IO_HARDLINK) */
@@ -787,19 +904,15 @@ static struct ur_req *ur_complete(struct ur *r, struct ur_req *q, s32 res, u32 f
     return nx;
 }
 
-/* the link timeout fired for o (still waiting): o is cancelled, the timeout reports -ETIME */
+/* the link timeout fired for o (still waiting): o is cancelled, the timeout reports -ETIME (what the cancel said when that is not plain success) */
 static void ur_lto_expire(struct ur *r, struct ur_req *l) {
     struct ur_req *o = l->owner;
     ur_pend_del(r, l); l->armed = 0;
     int live = o && o->lto == l && o->state != URS_DEAD && (o->armed || o->state == URS_HOLD);
     if (o) o->lto = NULL;
-    if (live) {
-        if (o->state == URS_HOLD) ur_hold_del(r, o); else ur_pend_del(r, o);
-        o->armed = 0;
-        struct ur_req *nx = ur_complete(r, o, -ECANCELED, 0);
-        ur_put(r, QUD(l), -ETIME, 0); r->ncompl++; ur_bury(r, l);
-        if (nx) ur_step(r, nx);
-    } else { ur_put(r, QUD(l), -ETIME, 0); r->ncompl++; ur_bury(r, l); }
+    u64 ud = QUD(l);
+    int x = live ? ur_cancel_q(r, o, -ECANCELED) : 0;
+    ur_put(r, ud, x ? x : -ETIME, 0); r->ncompl++; ur_bury(r, l);
 }
 
 /* run q and, as each one succeeds, the rest of its chain, until a request has to wait */
@@ -878,7 +991,7 @@ static int ur_needs_file(u8 op) {
     case UR_OP_READV: case UR_OP_WRITEV: case UR_OP_FSYNC: case UR_OP_READ_FIXED: case UR_OP_WRITE_FIXED: case UR_OP_POLL_ADD: case UR_OP_SYNC_FILE_RANGE:
     case UR_OP_SENDMSG: case UR_OP_RECVMSG: case UR_OP_ACCEPT: case UR_OP_CONNECT: case UR_OP_FALLOCATE: case UR_OP_READ: case UR_OP_WRITE: case UR_OP_FADVISE:
     case UR_OP_SEND: case UR_OP_RECV: case UR_OP_EPOLL_CTL: case UR_OP_SPLICE: case UR_OP_TEE: case UR_OP_SHUTDOWN: case UR_OP_MSG_RING: case UR_OP_FSETXATTR:
-    case UR_OP_FGETXATTR: case UR_OP_SEND_ZC: case UR_OP_SENDMSG_ZC: case UR_OP_READ_MULTISHOT: case UR_OP_FIXED_FD_INSTALL: case UR_OP_FTRUNCATE: case UR_OP_BIND: case UR_OP_LISTEN:
+    case UR_OP_FGETXATTR: case UR_OP_SEND_ZC: case UR_OP_SENDMSG_ZC: case UR_OP_READ_MULTISHOT: case UR_OP_URING_CMD: case UR_OP_FIXED_FD_INSTALL: case UR_OP_FTRUNCATE: case UR_OP_BIND: case UR_OP_LISTEN:
         return 1;
     }
     return 0;
@@ -899,16 +1012,17 @@ static int ur_cancel_match(struct ur *r, struct ur_req *q, u32 cf, u64 ud, long 
     if (cf & UR_ASYNC_CANCEL_OP) { if (QOP(q) != copcode) return 0; if (!(cf & UR_ASYNC_CANCEL_USERDATA)) return 1; }
     return QUD(q) == ud;
 }
-/* returns how many requests it cancelled, or -ENOENT */
+/* the result of an ASYNC_CANCEL: with ALL / ANY how many requests it found, else what cancelling the first one said; -ENOENT when there is none */
 static long ur_cancel_all(struct ur *r, u32 cf, u64 ud, long cfd, int copcode, struct ur_req *self) {
     long n = 0;
     for (int pass = 0; pass < 2; pass++) {
         for (;;) {
             struct ur_req *q = pass ? r->hold : r->pend, *hit = NULL;
-            for (; q; q = q->next) if (q != self && q->state != URS_DEAD && ur_cancel_match(r, q, cf, ud, cfd, copcode)) { hit = q; break; }
+            for (; q; q = q->next) if (q != self && q->state != URS_DEAD && !(q->job && q->job->abort) && ur_cancel_match(r, q, cf, ud, cfd, copcode)) { hit = q; break; }
             if (!hit) break;
-            ur_cancel_q(r, hit, -ECANCELED); n++;
-            if (!(cf & (UR_ASYNC_CANCEL_ALL | UR_ASYNC_CANCEL_ANY))) return n;
+            int x = ur_cancel_q(r, hit, -ECANCELED);
+            if (!(cf & (UR_ASYNC_CANCEL_ALL | UR_ASYNC_CANCEL_ANY))) return x;
+            n++;
         }
     }
     return n ? n : -ENOENT;
@@ -918,8 +1032,9 @@ static long ur_cancel_all(struct ur *r, u32 cf, u64 ud, long cfd, int copcode, s
 /* ================================================================ the operations ================================================================
  * ur_exec runs (or runs again) one request by building the guest system call.  Returns 0: finished (*res, *fl); 1: waits (q->state says for what);
  * 2: a multishot request has a result for now and goes on waiting. */
-#define RET(v) do { *res = (s32) (v); return 0; } while (0)
 struct ur_iov { u64 base, len; };
+#include "uring_ext.inc.h"
+#define RET(v) do { *res = (s32) (v); return 0; } while (0)
 
 static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
     u8 op = QOP(q); long fd = -1, x; u64 addr = QADDR(q), off = QOFF(q); u32 len = QLEN(q), xf = QXF(q);
@@ -958,7 +1073,21 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
             buf = a; l = ln; expect = ln;
         } else if (multi) RET(-EINVAL);
         u64 pos = off; int haspos = off != (u64) -1 && !stream;
-        if (vec) {
+        x = -EOPNOTSUPP;
+        if (isw && stream && !nb) {                                   /* poll() said writable, but not for how much: write what fits (RWF_NOWAIT), as the kernel does */
+            struct ur_iov one = { buf, l };
+            x = SYS(328, fd, vec ? (long) buf : (long) &one, vec ? l : 1, -1, 0, xf | 8 /* RWF_NOWAIT */);
+            if ((x == -EOPNOTSUPP || x == -ENOSYS) && expect > (long) UR_PAGE && !vec) {   /* this file cannot do it: a worker takes the write */
+                struct ur_job *j = ur_job_new(r, q, 0);
+                if (!j) RET(-EAGAIN);
+                j->nr = 1; j->a[0] = (u64) fd; j->a[1] = buf; j->a[2] = l;
+                long e = ur_job_go(q, j);
+                if (e < 0) RET(e);
+                return 1;
+            }
+        }
+        if (x != -EOPNOTSUPP && x != -ENOSYS) { }
+        else if (vec) {
             if (xf) x = SYS(isw ? 328 : 327, fd, buf, l, haspos ? pos : (u64) -1, 0, xf);
             else if (haspos) x = SYS(isw ? 296 : 295, fd, buf, l, pos, 0, 0);
             else x = SYS(isw ? 20 : 19, fd, buf, l, 0, 0, 0);
@@ -998,12 +1127,8 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
     }
 
     /* ---- files and directories */
-    case UR_OP_OPENAT: case UR_OP_OPENAT2: {
-        if (QFIDX(q) && (op == UR_OP_OPENAT ? (xf & 02000000 /* O_CLOEXEC */) : (*(u64*) off & 02000000))) RET(-EINVAL);
-        x = op == UR_OP_OPENAT ? SYS(257, QFD(q), addr, xf, len, 0, 0) : SYS(437, QFD(q), addr, off, len, 0, 0);
-        if (x >= 0 && QFIDX(q)) x = ur_slot_install(r, QFIDX(q), x);
-        RET(x);
-    }
+    case UR_OP_OPENAT: case UR_OP_OPENAT2:
+        return ur_open(r, q, res);
     case UR_OP_CLOSE:
         if (QFIDX(q)) {
             u32 i = QFIDX(q) - 1;
@@ -1070,6 +1195,7 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
         x = SYS(42, fd, addr, off, 0, 0, 0);
         if (!nb) SYS(72, fd, 4, f, 0, 0, 0);
         if (x == -EINPROGRESS && !nb) { q->connecting = 1; return ur_wait_poll(q, fd, 4 /* POLLOUT */); }
+        if (x == -EAGAIN && !nb) { x = ur_connect_job(r, q, fd); if (!x) return 1; }
         RET(x);
     }
     case UR_OP_SEND: case UR_OP_RECV: case UR_OP_SEND_ZC: case UR_OP_SENDMSG: case UR_OP_RECVMSG: case UR_OP_SENDMSG_ZC: {
@@ -1162,8 +1288,7 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
             cfd = QFD(q);
             if (cf & UR_ASYNC_CANCEL_FD_FIXED) { if ((u32) cfd >= r->nfiles || r->files[cfd] < 0) RET(-EBADF); cfd = r->files[cfd]; }
         }
-        long n = ur_cancel_all(r, cf, addr, cfd, (int) len, q);
-        RET((cf & (UR_ASYNC_CANCEL_ALL | UR_ASYNC_CANCEL_ANY)) ? n : (n > 0 ? 0 : n));
+        RET(ur_cancel_all(r, cf, addr, cfd, (int) len, q));
     }
     case UR_OP_MSG_RING: {
         if (addr != 0) RET(-EOPNOTSUPP);                              /* IORING_MSG_SEND_FD */
@@ -1177,6 +1302,10 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
         ur_evsignal(t); ur_unlock(t);
         RET(0);
     }
+
+    case UR_OP_WAITID: return ur_waitid(r, q, res);
+    case UR_OP_FUTEX_WAIT: case UR_OP_FUTEX_WAKE: case UR_OP_FUTEX_WAITV: return ur_futex(r, q, res);
+    case UR_OP_URING_CMD: RET(ur_sock_cmd(r, q, fd));
 
     /* ---- buffers */
     case UR_OP_PROVIDE_BUFFERS: {
@@ -1207,7 +1336,7 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
 /* which operations exist, for IORING_REGISTER_PROBE and for the check at submission */
 static int ur_op_ok(u32 op) {
     switch (op) {
-    case UR_OP_URING_CMD: case UR_OP_RECV_ZC: case UR_OP_WAITID: case UR_OP_FUTEX_WAIT: case UR_OP_FUTEX_WAKE: case UR_OP_FUTEX_WAITV: case UR_OP_EPOLL_WAIT:
+    case UR_OP_RECV_ZC: case UR_OP_EPOLL_WAIT:
     case UR_OP_READV_FIXED: case UR_OP_WRITEV_FIXED: case UR_OP_NOP128: case UR_OP_URING_CMD128: return 0;
     }
     return op < UR_OP_LAST;
@@ -1215,6 +1344,7 @@ static int ur_op_ok(u32 op) {
 
 
 /* ================================================================ submission, waiting, io_uring_enter ================================================================ */
+static long ur_prep_how(struct ur_req *q);
 static long ur_prep(struct ur *r, struct ur_req *q) {
     u8 op = QOP(q), fl = QFL(q);
     if (op >= UR_OP_LAST) return -EINVAL;
@@ -1246,7 +1376,8 @@ static long ur_prep(struct ur *r, struct ur_req *q) {
         if (QXF(q) || QFD(q) <= 0) return -EINVAL;
         break;
     }
-    return 0;
+    if (op == UR_OP_OPENAT2) { long e = ur_prep_how(q); if (e < 0) return e; }
+    return r->bpf ? ur_bpf_run(r, q) : 0;
 }
 
 static long ur_submit(struct ur *r, u32 nr) {
@@ -1379,7 +1510,8 @@ static long ur_wait(struct ur *r, u32 min, u32 flags, u64 argp, u64 argsz) {
             if (q->state == URS_POLL) { if (q->multi && QOP(q) == UR_OP_POLL_ADD && q->svc == r->gen) continue; pf[np].fd = q->pfd; pf[np].events = (short) q->pev; pf[np].revents = 0; np++; }
             else if ((q->state == URS_TIMER || q->state == URS_RETRY) && (dl < 0 || q->deadline < dl)) dl = q->deadline;
         }
-        pf[np].fd = r->wfd; pf[np].events = 1; pf[np].revents = 0;
+        ur_wake_make(&r->wk);
+        pf[np].fd = r->wk.fd[0]; pf[np].events = 1; pf[np].revents = 0;
         struct { s64 s, n; } ts, *tp = NULL;
         if (dl >= 0) { s64 d = dl - now; if (d < 0) d = 0; ts.s = d / 1000000000LL; ts.n = d % 1000000000LL; tp = &ts; }
         __atomic_add_fetch(&r->waiters, 1, __ATOMIC_SEQ_CST);
@@ -1389,7 +1521,7 @@ static long ur_wait(struct ur *r, u32 min, u32 flags, u64 argp, u64 argsz) {
         free(pf);
         ur_lock(r);
         __atomic_sub_fetch(&r->waiters, 1, __ATOMIC_SEQ_CST);
-        if (woke) { u64 v; hs(HOP_read, r->wfd, (long) &v, 8, 0, 0, 0); }
+        if (woke) ur_wake_drain(&r->wk);
         if (rc == -EINTR) return -EINTR;
         if (rc < 0 && rc != -EINTR) return rc;
     }
@@ -1403,18 +1535,38 @@ static long ur_enter(u64 fd, u64 to_submit, u64 min_complete, u64 flags, u64 arg
     if (!r->enabled) { ur_unlock(r); return -EBADFD; }
     r->gen++;
     long ret = 0;
-    if (to_submit) {
+    if (r->flags & UR_SETUP_SQPOLL) {                          /* the service thread submits; enter only wakes it and waits */
+        if (!r->foreign) {
+            if (flags & UR_ENTER_SQ_WAKEUP) { r->sq_idle_dl = ur_mono() + r->sq_idle; __atomic_and_fetch(ur_w(r, UR_RING_SQ_FLAGS), ~UR_SQ_NEED_WAKEUP, __ATOMIC_SEQ_CST); }
+            ur_svc_kick();
+            if (!ur_svc_on) ur_submit(r, ~0u);                  /* no thread could be made */
+        }
+        while ((flags & UR_ENTER_SQ_WAIT) && !r->foreign && ur_svc_on && ur_ld(r, UR_RING_TAIL_SQ) - r->sq_head >= r->sq_entries) { ur_unlock(r); sched_yield(); ur_lock(r); }
+        ret = (long) (u32) to_submit;
+    } else if (to_submit) {
         ret = ur_submit(r, (u32) to_submit);
-        if (ret != (long) (u32) to_submit) { ur_evsignal(r); ur_unlock(r); return ret; }
+        if (ret != (long) (u32) to_submit) goto out;
     }
     ur_pump(r);
     if (flags & UR_ENTER_GETEVENTS) {
         long w = ur_wait(r, (u32) min_complete, (u32) flags, argp, argsz);
         if (!ret) ret = w;
     }
+out:
     ur_evsignal(r);
+    if (r->pend && !(r->flags & UR_SETUP_DEFER_TASKRUN)) ur_svc_kick();   /* what still waits completes without another enter */
     ur_unlock(r);
     return ret;
+}
+
+/* after fork() in the child: the requests are the parent's (the CQ ring is shared, running them here would complete them twice) */
+static void ur_fork_child(struct ur *r) {
+    ur_free_reqs(r->pend); ur_free_reqs(r->hold); ur_free_reqs(r->dead);
+    r->pend = r->pend_tail = r->hold = r->hold_tail = r->dead = NULL;
+    while (r->ovf) { struct ur_ovf *o = r->ovf; r->ovf = o->next; free(o); }
+    r->ncompl = r->nsub; r->draining = 0; r->waiters = 0;
+    r->foreign = !!(r->flags & UR_SETUP_SQPOLL);
+    ur_wake_close(&r->wk); ur_wake_make(&r->wk);                  /* its own: the wake-ups of parent and child must not mix */
 }
 
 /* ================================================================ io_uring_register ================================================================
@@ -1617,6 +1769,70 @@ static long ur_reg_ringfds(u64 arg, u32 nr, int unreg) {
     return (long) i;
 }
 
+/* IORING_REGISTER_RESIZE_RINGS (DEFER_TASKRUN rings): new rings appended to the memfd, the entries in flight copied over; the program maps them again */
+static long ur_resize(struct ur *r, u64 arg, u32 nr) {
+    u8 p[120];
+    if (nr != 1) return -EINVAL;
+    if (!(r->flags & UR_SETUP_DEFER_TASKRUN)) return -EINVAL;
+    long e = ur_gin(p, arg, sizeof p); if (e < 0) return e;
+    u32 pfl = *(u32*) (p + 8);
+    if (pfl & ~(UR_SETUP_CQSIZE | UR_SETUP_CLAMP)) return -EINVAL;
+    u32 flags = pfl | (r->flags & (UR_SETUP_SQE128 | UR_SETUP_CQE32 | UR_SETUP_NO_SQARRAY));
+    u32 sqn = *(u32*) p, cqn = *(u32*) (p + 4);
+    if (!sqn) return -EINVAL;
+    if (sqn > UR_MAX_ENTRIES) { if (!(flags & UR_SETUP_CLAMP)) return -EINVAL; sqn = UR_MAX_ENTRIES; }
+    sqn = ur_pow2(sqn);
+    if (flags & UR_SETUP_CQSIZE) {
+        if (!cqn) return -EINVAL;
+        if (cqn > UR_MAX_CQ_ENTRIES) { if (!(flags & UR_SETUP_CLAMP)) return -EINVAL; cqn = UR_MAX_CQ_ENTRIES; }
+        cqn = ur_pow2(cqn);
+        if (cqn < sqn) return -EINVAL;
+    } else cqn = 2 * sqn;
+    struct ur_layout l = ur_layout(flags, sqn, cqn);
+    int fd = ur_ring_fd(r); if (fd < 0) return -EBADF;
+    struct stat st;
+    if ((e = hs(HOP_fstat, fd, (long) &st, 0, 0, 0, 0)) < 0) return e;
+    u64 base = ur_pg((size_t) st.st_size), total = l.rings_len + l.sqes_len;
+    if (base + total > (1ULL << 30)) return -ENOMEM;
+    if ((e = hs(HOP_ftruncate, fd, (long) (base + total), 0, 0, 0, 0)) < 0) return e;
+    long m = hs(HOP_mmap, 0, (long) total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (long) base);
+    if (m < 0 && m > -4096) return m;
+    u8 *nrings = (u8*) m, *nsqes = nrings + l.rings_len;
+#define UR_NW(o) (*(u32*) (nrings + (o)))
+    u32 sqh = r->sq_head, sqt = ur_ld(r, UR_RING_TAIL_SQ), cqh = ur_ld(r, UR_RING_HEAD_CQ), cqt = *ur_w(r, UR_RING_TAIL_CQ);
+    u32 *narr = (flags & UR_SETUP_NO_SQARRAY) ? NULL : (u32*) (nrings + l.arr_off);
+    if (sqt - sqh > sqn || cqt - cqh > cqn) { hs(HOP_munmap, m, (long) total, 0, 0, 0, 0); return -EOVERFLOW; }
+    for (u32 i = sqh; i != sqt; i++) {
+        u32 dst = i & (sqn - 1), src = i & r->sq_mask;
+        if (narr) {
+            src = r->sq_array[src];
+            if (src >= r->sq_entries) { narr[dst] = ~0u; continue; }
+            narr[dst] = dst;
+        }
+        memcpy(nsqes + (size_t) dst * l.sqe_sz, r->sqes + (size_t) src * r->sqe_size, r->sqe_size);
+    }
+    for (u32 i = cqh; i != cqt; i++)
+        memcpy(nrings + UR_RING_CQES + (size_t) (i & (cqn - 1)) * l.cqe_sz, r->rings + UR_RING_CQES + (size_t) (i & r->cq_mask) * r->cqe_size, r->cqe_size);
+    UR_NW(UR_RING_HEAD_SQ) = sqh; UR_NW(UR_RING_TAIL_SQ) = sqt; UR_NW(UR_RING_HEAD_CQ) = cqh; UR_NW(UR_RING_TAIL_CQ) = cqt;
+    UR_NW(UR_RING_SQ_MASK) = sqn - 1; UR_NW(UR_RING_CQ_MASK) = cqn - 1; UR_NW(UR_RING_SQ_ENTRIES) = sqn; UR_NW(UR_RING_CQ_ENTRIES) = cqn;
+    UR_NW(UR_RING_SQ_DROPPED) = ur_ld(r, UR_RING_SQ_DROPPED); UR_NW(UR_RING_CQ_FLAGS) = ur_ld(r, UR_RING_CQ_FLAGS); UR_NW(UR_RING_CQ_OVERFLOW) = ur_ld(r, UR_RING_CQ_OVERFLOW);
+    UR_NW(UR_RING_SQ_FLAGS) = ur_ld(r, UR_RING_SQ_FLAGS) | UR_SQ_TASKRUN | UR_SQ_NEED_WAKEUP;
+#undef UR_NW
+    u8 out[120]; memcpy(out, p, sizeof out);
+    *(u32*) out = sqn; *(u32*) (out + 4) = cqn; *(u32*) (out + 8) = flags;
+    ur_offsets(out, flags, l.arr_off);
+    *(u64*) (out + 40 + 32) = 0; *(u64*) (out + 80 + 32) = 0;
+    if ((e = ur_gout(arg, out, sizeof out)) < 0) { hs(HOP_munmap, m, (long) total, 0, 0, 0, 0); return e; }
+    if (r->own_map) hs(HOP_munmap, (long) r->rings, (long) (r->sqes_off + r->sqes_len), 0, 0, 0, 0);
+    r->rings = nrings; r->sqes = nsqes; r->own_map = 1; r->map_base = base;
+    r->rings_len = l.rings_len; r->sqes_len = l.sqes_len; r->sqes_off = l.rings_len;
+    r->flags = (r->flags & ~UR_SETUP_NO_MMAP) | (flags & (UR_SETUP_CQSIZE | UR_SETUP_CLAMP));
+    r->sq_entries = sqn; r->cq_entries = cqn; r->sq_mask = sqn - 1; r->cq_mask = cqn - 1; r->sq_array = narr;
+    ur_note(fd, base, l.rings_len, l.sqes_len);
+    ur_flush_ovf(r);
+    return 0;
+}
+
 static long ur_register_op(struct ur *r, u32 op, u64 arg, u32 nr) {
     long e;
     if (r->restricted && op != UR_REG_ENABLE_RINGS ? !(r->rs_reg[op >> 5] >> (op & 31) & 1) : 0) return -EACCES;
@@ -1673,8 +1889,12 @@ static long ur_register_op(struct ur *r, u32 op, u64 arg, u32 nr) {
     case UR_REG_ENABLE_RINGS:
         if (arg) return -EINVAL;
         if (!(r->flags & UR_SETUP_R_DISABLED) || r->enabled) return -EBADFD;
-        r->enabled = 1; return 0;
-    case UR_REG_IOWQ_AFF: return (!arg || !nr) ? -EINVAL : 0;           /* there are no workers: nothing to pin */
+        r->enabled = 1;
+        if (r->flags & UR_SETUP_SQPOLL) { r->sq_idle_dl = ur_mono() + r->sq_idle; ur_svc_kick(); }
+        return 0;
+    case UR_REG_RESIZE_RINGS: return ur_resize(r, arg, nr);
+    case UR_REG_BPF_FILTER: return ur_reg_bpf(r, arg, nr);
+    case UR_REG_IOWQ_AFF: return (!arg || !nr) ? -EINVAL : 0;           /* workers are short-lived: nothing to pin */
     case UR_UNREG_IOWQ_AFF: return (arg || nr) ? -EINVAL : 0;
     case UR_REG_IOWQ_MAX_WORKERS: {
         u32 w[2]; if (!arg || nr != 2) return -EINVAL;
@@ -1699,7 +1919,8 @@ static long ur_register_op(struct ur *r, u32 op, u64 arg, u32 nr) {
             if (cf & UR_ASYNC_CANCEL_FD_FIXED) { if (!r->files || (u32) sfd >= r->nfiles || r->files[sfd] < 0) return -EBADF; cfd = r->files[sfd]; }
         }
         long n = ur_cancel_all(r, cf, ud, cfd, opc, NULL);
-        return (cf & (UR_ASYNC_CANCEL_ALL | UR_ASYNC_CANCEL_ANY)) ? n : (n > 0 ? 0 : n); }
+        if (cf & (UR_ASYNC_CANCEL_ALL | UR_ASYNC_CANCEL_ANY)) return n;
+        return (n > 0 || n == -EALREADY) ? 0 : n; }
     case UR_REG_FILE_ALLOC_RANGE: {
         u8 u[16]; if (nr) return -EINVAL;
         if ((e = ur_gin(u, arg, sizeof u)) < 0) return e;
@@ -1714,7 +1935,7 @@ static long ur_register_op(struct ur *r, u32 op, u64 arg, u32 nr) {
         if (c[0] != 1 && c[0] != 7) return -EINVAL;                   /* CLOCK_MONOTONIC, CLOCK_BOOTTIME */
         r->clock = (int) c[0]; return 0; }
     }
-    return -EINVAL;                                                   /* NAPI, CLONE_BUFFERS, memory regions, resizing ... : an opcode this kernel does not have */
+    return -EINVAL;                                                   /* NAPI, CLONE_BUFFERS, memory regions, zcrx ... : an opcode this kernel does not have */
 }
 
 static long ur_register(u64 fd, u64 opcode, u64 arg, u64 nr) {

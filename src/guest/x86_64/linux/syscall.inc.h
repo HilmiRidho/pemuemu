@@ -320,7 +320,7 @@ static long gsys_body(CPU*c, int*noset) {
     case 59: return do_execve((const char*) a0, (char**) a1, (char**) a2);
     case 9:
         if (a3 & 0x40 /*MAP_32BIT*/ && !a0) return mmap32(a1, a2, a3 & ~0x40UL & ~(u64) MAP_FIXED, a4, a5);
-        if (ur_any && !(a3 & 0x20 /*MAP_ANONYMOUS*/) && ur_mmap(a0, a1, a2, a3, a4, a5, &r)) return r;          /* the rings of an emulated io_uring (uring.inc.h) */
+        if ((ur_any || !ur_mode) && !(a3 & 0x20 /*MAP_ANONYMOUS*/) && ur_mmap(a0, a1, a2, a3, a4, a5, &r)) return r;          /* the rings of an emulated io_uring (uring.inc.h) */
         r = hs(HOP_mmap, (long) a0, (long) a1, (long) a2, (long)(a3 & ~0x40UL), (long) a4, (long) a5);
         if (r >= 0 && (a3 & 0x10 /*MAP_FIXED*/) && sv_mine) sysv_unmapped((u64) r, a1);          /* it replaced what was there: System V attachments included (shm.inc.h) */
         return r;
@@ -383,6 +383,7 @@ static long gsys_body(CPU*c, int*noset) {
         if (n == 426) return ur_enter(a0, a1, a2, a3, a4, a5);
         return ur_register(a0, a1, a2, a3);
     default:
+        if (ur_any && (n == 105 || n == 106 || n == 113 || n == 114 || n == 116 || n == 117 || n == 119 || n == 122 || n == 123)) ur_creds_changed();   /* set*id */
         nr = pass_nr(n);
         if (nr >= 0) return hs(nr, (long) a0, (long) a1, (long) a2, (long) a3, (long) a4, (long) a5);
         log_unsupported(n, a0, a1);

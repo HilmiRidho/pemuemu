@@ -430,12 +430,12 @@
 #endif
 #endif
 
-#ifdef SYS_futex_waitv
 #ifdef PEMU_HOP_SCRAMBLE
 #define HOP_futex_waitv (PEMU_HOP_BASE + 52)
-#else
+#elif defined(SYS_futex_waitv)
 #define HOP_futex_waitv SYS_futex_waitv
-#endif
+#else
+#define HOP_futex_waitv 449      /* the host's headers predate it */
 #endif
 
 #ifdef SYS_futex_wake
@@ -2219,6 +2219,8 @@ static const int hop_tab[PEMU_HOP_N] = {
 #endif
 #ifdef SYS_futex_waitv
     [52] = SYS_futex_waitv,
+#else
+    [52] = 449,
 #endif
 #ifdef SYS_futex_wake
     [53] = SYS_futex_wake,
