@@ -37,6 +37,8 @@ static int auxv_check(void) {
 static int hwcap_check(void) {
     unsigned a = 1, b, c, d; __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
     if ((uint64_t) d != stack_auxv(AT_HWCAP)) { printf("hwcap: cpuid edx %#x, AT_HWCAP %#llx\n", d, (unsigned long long) stack_auxv(AT_HWCAP)); return 1; }
+    if (!(d >> 19 & 1)) { puts("hwcap: cpuid does not report CLFLUSH, which every x86-64 CPU has"); return 1; }
+    static char line[64]; __asm__ volatile("clflush %0" : "+m"(line[0]));
     puts("hwcap: ok"); return 0;
 }
 static void cpuid4(unsigned sub, unsigned *a, unsigned *b, unsigned *c, unsigned *d) { *a = 4; *c = sub; __asm__ volatile("cpuid" : "+a"(*a), "=b"(*b), "+c"(*c), "=d"(*d)); }

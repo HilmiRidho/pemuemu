@@ -1,7 +1,7 @@
 /* src/guest/x86_64/linux/procfake.inc.h - x86_64 /proc/cpuinfo, /proc/self/exe patching, legacy getdents. SPDX-License-Identifier: Apache-2.0 */
 /* /proc/cpuinfo as an x86 CPU. The host's file lists ARM flags (asimd, fp, ...), so a guest that decides what the CPU can do by
  * parsing it finds no sse3/pni and refuses to run. The text is consistent with cpuid (see cpuid()). */
-static const char cpuinfo_flags_a[] = "fpu tsc cx8 cmov mmx fxsr sse sse2", cpuinfo_flags_b[] = "syscall nx lm constant_tsc nopl pni ssse3 cx16 sse4_1 sse4_2 popcnt lahf_lm";   /* "ht" goes between them (bit 28), as in Linux */
+static const char cpuinfo_flags_a[] = "fpu tsc cx8 cmov clflush mmx fxsr sse sse2", cpuinfo_flags_b[] = "syscall nx lm constant_tsc nopl pni ssse3 cx16 sse4_1 sse4_2 popcnt lahf_lm";   /* "ht" goes between them (bit 28), as in Linux */
 static long cpuinfo_fd(long hostflags) {
     long n = (long) guest_ncpu();
     char flags[256]; snprintf(flags, sizeof flags, "%s%s %s", cpuinfo_flags_a, n > 1 ? " ht" : "", cpuinfo_flags_b);

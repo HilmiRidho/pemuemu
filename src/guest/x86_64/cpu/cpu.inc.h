@@ -140,7 +140,7 @@ static void jcache_flush(void);
 static u32 g_ncpu;
 static inline u32 pemu_ncpu(void) { return g_ncpu ? g_ncpu : 1; }
 #define PEMU_CPUID1_EDX_N(n) (PEMU_CPUID1_EDX | ((n) > 1 ? 1u << 28 : 0))                /* HTT: set on any multi-core package, as real CPUs do */
-#define PEMU_CPUID1_EDX ((1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26))   /* FPU TSC CX8 CMOV MMX FXSR SSE SSE2: the one value for cpuid(1).EDX and the guest's AT_HWCAP */
+#define PEMU_CPUID1_EDX ((1u << 0) | (1u << 4) | (1u << 8) | (1u << 15) | (1u << 19) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26))   /* FPU TSC CX8 CMOV CLFSH MMX FXSR SSE SSE2 (CLFSH: part of every x86-64 CPU, libpmem aborts without it): the one value for cpuid(1).EDX and the guest's AT_HWCAP */
 #define PEMU_BOGO_STR  "5333.33"                                              /* Linux prints about 2 x MHz */
 
 /* Exit-request words, polled by the JIT. They belong to the core; the OS layer sets them
