@@ -132,6 +132,23 @@ static int pns_levels(int htid, char *o, size_t sz) {
     if (!k) snprintf(o, sz, "0");
     return k;
 }
+/* "Uid:" / "Gid:" line of /proc/<pid>/status (real, effective, saved, fs): the ids the GUEST sees.  The host shows the host user's ids (on Android an app
+ * id such as 10123) while getuid() answers the fake ones (0 for fake root), so a tool that matches processes by user (procps `ps`, `pgrep`, `top`) found
+ * none of them: `ps` printed nothing.  hpid = the host pid the file belongs to.  Returns the length written, 0 = leave the line as the host wrote it. */
+static size_t pns_idsline(char *o, size_t sz, int gid, int hpid, const char *l) {
+    unsigned h[4]; int n = 0; const char *p = l + 4;                       /* past "Uid:" / "Gid:" */
+    if (!fakeroot) return 0;
+    for (; n < 4; n++) { char *e; unsigned long v = strtoul(p, &e, 10); if (e == p) break; h[n] = (unsigned) v; p = e; }
+    unsigned hid = gid ? hgid : huid;
+    if (n < 4 || h[0] != hid) return 0;                                    /* not the host user's own ids: nothing to translate */
+    unsigned v[4]; struct idslot s;
+    const unsigned *self = gid ? core_gid : core_uid;
+    if (hpid == (int) host_getpid()) { for (int i = 0; i < 4; i++) v[i] = self[i]; }        /* this process: its real, effective, saved and fs ids */
+    else if (idtab_lookup((pid_t) hpid, &s)) { v[0] = gid ? s.rg : s.ru; v[1] = v[2] = v[3] = gid ? s.eg : s.eu; }   /* a process of the session: what it wrote down */
+    else for (int i = 0; i < 4; i++) v[i] = gid ? PEMU_PGID(h[i]) : PEMU_PUID(h[i]);        /* unknown: the session's base ids */
+    int w = snprintf(o, sz, "%s\t%u\t%u\t%u\t%u", gid ? "Gid:" : "Uid:", v[0], v[1], v[2], v[3]);
+    return w > 0 && (size_t) w < sz ? (size_t) w : 0;
+}
 /* /proc/<pid>/stat and status with the numbers of the reader's namespace. -errno or an fd */
 static long pns_statfd(const char *path, int status, long hostflags) {
     char in[8192], out[10000];
@@ -146,11 +163,16 @@ static long pns_statfd(const char *path, int status, long hostflags) {
         o = (size_t) snprintf(out, sizeof out, "%d %.*s %c %d %d %d %d %d%s", pns_h2v(pid), (int) (close_ - open_ + 1), open_, st, pns_h2v(ppid), pns_h2v(pgrp), pns_h2v(sid), tty,
                               tpg > 0 ? pns_h2v(tpg) : tpg, close_ + 1 + used);
     } else {
+        int hpid = 0;                                    /* the host pid of this file, from its "Pid:" line (which comes before "Uid:") */
         for (char *l = in; *l && o + 600 < sizeof out; ) {
             char *e = strchr(l, '\n'); size_t ll = e ? (size_t) (e - l) : strlen(l);
             static const char *keys[] = { "Tgid:", "Pid:", "PPid:", "NStgid:", "NSpid:", "NSpgid:", "NSsid:" };
             int k = -1; for (int i = 0; i < 7; i++) if (!strncmp(l, keys[i], strlen(keys[i]))) k = i;
-            if (k < 0) { memcpy(out + o, l, ll); o += ll; }
+            if (k == 1) hpid = (int) strtol(l + 4, NULL, 10);
+            size_t iw = 0;
+            if (k < 0 && (!strncmp(l, "Uid:", 4) || !strncmp(l, "Gid:", 4)) && hpid > 0) iw = pns_idsline(out + o, sizeof out - o, l[0] == 'G', hpid, l);
+            if (iw) o += iw;
+            else if (k < 0) { memcpy(out + o, l, ll); o += ll; }
             else {
                 int h = (int) strtol(l + strlen(keys[k]), NULL, 10);   /* NS*: the first number is the host's */
                 char v[400];

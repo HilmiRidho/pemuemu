@@ -274,6 +274,18 @@ int main(void) {
         { char h[PEMU_HP]; int raw; CHECK(core_g2h("/mnt/h/sub", h, &raw) == 0 && !strcmp(h, "/tmp/pemu-test/hostdir/sub"), "-b binds still work after umount of another"); }
         struct stat fs;
         CHECK(fakeproc_stat("/proc/loadavg", &fs) == 0 && S_ISREG(fs.st_mode) && (fs.st_mode & 0777) == 0444, "fake proc stat");
+        CHECK(fs.st_ino != 0, "fake proc stat has an inode");
+        { struct stat f2; CHECK(fakeproc_stat("/proc/loadavg", &f2) == 0 && f2.st_ino == fs.st_ino, "fake proc inode is stable");
+          CHECK(fakeproc_stat("/proc/vmstat", &f2) == 0 && f2.st_ino != fs.st_ino, "fake proc inodes differ by file"); }
+        {   /* statx: GLib (Thunar scanning /proc) fails with ERANGE unless every field of STATX_BASIC_STATS is valid, MTIME included */
+            unsigned char sx[256]; memset(sx, 0, sizeof sx); fakeproc_statx(sx, &fs);
+            uint32_t mask = *(uint32_t*) sx;
+            CHECK(mask == 0x7ff, "fake statx mask is STATX_BASIC_STATS, got %#x", mask);
+            CHECK((mask & 0x40) && (mask & 0x20) && (mask & 0x80), "fake statx has atime, mtime and ctime");
+            CHECK((*(uint16_t*) (sx + 28) & 0170000) == S_IFREG && (*(uint16_t*) (sx + 28) & 0777) == 0444, "fake statx mode");
+            CHECK(*(uint64_t*) (sx + 32) == (uint64_t) fs.st_ino, "fake statx inode");
+            CHECK(*(int64_t*) (sx + 64) != 0 && *(int64_t*) (sx + 112) == *(int64_t*) (sx + 64), "fake statx times");
+        }
         CHECK(fakeproc_stat("/proc/nonexistent_xyz", &fs) != 0, "unknown /proc file is not faked");
         CHECK(fakeproc_stat("/etc/passwd", &fs) != 0, "non-/proc path is not faked");
     }

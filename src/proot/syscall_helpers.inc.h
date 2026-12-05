@@ -2,14 +2,32 @@
 /* ---- translated syscall helpers (nr = host syscall number) */
 /* nr(dfd, path, a2..a5) */
 static int fakeproc(const char *g, char *b, size_t sz);
+/* a stable, nonzero inode for a fake /proc file (FNV-1a of the name; the high bit keeps it clear of small real inodes) */
+static unsigned long fakeproc_ino(const char *g) {
+    unsigned long h = 1469598103934665603UL;
+    for (; *g; g++) h = (h ^ (unsigned char) *g) * 1099511628211UL;
+    return h | (1UL << 62);
+}
 /* stat of a fake /proc file whose real counterpart is hidden: 0 = *st filled in */
 static int fakeproc_stat(const char *g, struct stat *st) {
     char b[16384];       /* PEMU_FP */
     if (strncmp(g, "/proc/", 6) || fakeproc(g, b, sizeof b) < 0) return -1;
     memset(st, 0, sizeof *st);
     st->st_mode = S_IFREG | 0444; st->st_nlink = 1; st->st_uid = getuid(); st->st_gid = getgid(); st->st_blksize = 1024;
+    st->st_ino = fakeproc_ino(g);                       /* GLib (Thunar, GIO) wants a complete stat: a nonzero inode, not just a mode */
     st->st_atime = st->st_mtime = st->st_ctime = time(NULL);
     return 0;
+}
+/* struct statx (256 bytes at sx, already zeroed) for a fake /proc file.  stx_mask = STATX_BASIC_STATS (0x7ff) with every field of it filled in.
+ * The old mask was 0x7ff & ~0x40, which is not "without BTIME" (BTIME is 0x800, never in 0x7ff): it dropped STATX_MTIME, and GLib answers a statx
+ * that lacks the time it asked for with ERANGE ("Numerical result out of range": Thunar scanning /proc). */
+static void fakeproc_statx(unsigned char *sx, const struct stat *fs) {
+    *(uint32_t*) (sx + 0) = 0x7ff;
+    *(uint32_t*) (sx + 4) = (uint32_t) fs->st_blksize; *(uint32_t*) (sx + 16) = (uint32_t) fs->st_nlink;
+    *(uint32_t*) (sx + 20) = (uint32_t) fs->st_uid;    *(uint32_t*) (sx + 24) = (uint32_t) fs->st_gid;
+    *(uint16_t*) (sx + 28) = (uint16_t) fs->st_mode;
+    *(uint64_t*) (sx + 32) = (uint64_t) fs->st_ino;                          /* stx_ino; stx_size (40) and stx_blocks (48) stay 0, as for a real /proc file */
+    *(int64_t*) (sx + 64) = *(int64_t*) (sx + 96) = *(int64_t*) (sx + 112) = (int64_t) fs->st_mtime;   /* atime, ctime, mtime */
 }
 /* syscalls whose EPERM becomes success for a fake root (proot's fake_id0: mknod, chmod, chown, setxattr) */
 static int core_forced(long nr) {
@@ -64,11 +82,7 @@ static long callat_ov(long nr, long dfd, const char *p, int follow, long a2, lon
         if (core_path(dfd, p, follow, host, sizeof host, gc) == 0 && fakeproc_stat(gc, &fs) == 0) {
             if (nr == HOP_newfstatat) { *(struct stat*) a2 = fs; return 0; }
             unsigned char *sx = (unsigned char*) a4; memset(sx, 0, 256);             /* struct statx, a4 = buffer */
-            *(uint32_t*) (sx + 0) = 0x7ff & ~0x40u;                                   /* STATX_BASIC_STATS without BTIME */
-            *(uint32_t*) (sx + 4) = (uint32_t) fs.st_blksize; *(uint32_t*) (sx + 16) = (uint32_t) fs.st_nlink;
-            *(uint32_t*) (sx + 20) = (uint32_t) fs.st_uid;    *(uint32_t*) (sx + 24) = (uint32_t) fs.st_gid;
-            *(uint16_t*) (sx + 28) = (uint16_t) fs.st_mode;
-            *(int64_t*) (sx + 64) = *(int64_t*) (sx + 96) = *(int64_t*) (sx + 112) = (int64_t) fs.st_mtime;   /* atime, ctime, mtime */
+            fakeproc_statx(sx, &fs);
             return 0;
         }
     }
