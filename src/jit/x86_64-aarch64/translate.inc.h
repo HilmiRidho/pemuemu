@@ -20,7 +20,7 @@ static void jit_flush_req(void) {
  * add, ...). Returns 1 only when that is certain: instructions are decoded from pages this block has already read (so no new page is touched and the
  * pages are in jpg, which flushes the cache when they change), and anything unknown, indirect or flag-reading counts as "live". */
 static int jflags_dead(u64 ip, const JI *ji, int n) {
-    for (int k = 0; k < 12; k++) {
+    for (int k = 0; k < 24; k++) {
         if ((ip & 0xfff) > 4096 - 16) return 0;
         int seen = 0;
         for (int i = 0; i < n; i++) if ((ji[i].ip >> 12) == (ip >> 12)) { seen = 1; break; }

@@ -50,12 +50,12 @@ extern void embed_clear(void);
 #define JCACHE_SZ  (64u << 20)          /* must stay below 128 MB: blocks branch to each other with B imm26 */
 #define JTRAMP     64                   /* words reserved at the start of the cache (entry stub, epilogue) */
 #define JH_BITS    19                   /* flush at half full = 262k blocks; 18 flushed first on big programs, long before the 64 MB cache was full */
-#define JIC_BITS   13
+#define JIC_BITS   15
 #define JPG_BITS   15
-#define JMAXI      64                   /* guest instructions per block */
+#define JMAXI      128                  /* guest instructions per block */
 #define JMAP_CAP   (4u << 20)
 #define JRWX_MAX   64
-#define JBLOCK_MAX 8192                 /* words a block may need at most; the cache is flushed when less is left */
+#define JBLOCK_MAX 16384                /* words a block may need at most; the cache is flushed when less is left */
 
 #define RCPU  28
 #define RCF   5                         /* carry-in of adc / sbb / inc / dec (j_cf_x8) */
