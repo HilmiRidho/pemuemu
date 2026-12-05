@@ -1,0 +1,368 @@
+diff --git a/README.md b/README.md
+index fb19fb4..5ba6ec6 100644
+--- a/README.md
++++ b/README.md
+@@ -112,7 +112,7 @@ There is no mount namespace, so `/proc` always shows the namespace of the proces
+ Limits:
+ - if init is killed from outside pemu (host `kill`, OOM killer), the namespace is torn down only when init's parent waits for it;
+ - `clone3` `set_tid` cannot choose a number of the initial namespace (those are host PIDs): an array that reaches it fails with `EINVAL`;
+-- not translated: `signalfd`, System V IPC PIDs, `pidfd_send_signal` (no init protection), `NS_GET_*` ioctls;
++- of the namespace ioctls, only those of PID namespace descriptors are emulated (`NS_GET_USERNS`, `_PARENT`, `_NSTYPE`, `_OWNER_UID`, `_{PID,TGID}_{FROM,IN}_PIDNS`);
+ - priority-inheritance futexes are served by pemu inside a namespace: locking works, but the owner's priority is not boosted;
+ - robust mutexes are released by pemu on thread exit, process exit, `execve` and faults; a `SIGKILL`ed owner is noticed by a waiting lock, not by `pthread_mutex_trylock` of a non-PI mutex nobody waited for;
+ - no per-namespace `ns_last_pid`, `pid_max` or `vm.memfd_noexec`;
+diff --git a/src/guest/x86_64/linux/pidns_sys.inc.h b/src/guest/x86_64/linux/pidns_sys.inc.h
+index 228c225..bdab73a 100644
+--- a/src/guest/x86_64/linux/pidns_sys.inc.h
++++ b/src/guest/x86_64/linux/pidns_sys.inc.h
+@@ -357,6 +357,106 @@ static int pns_gate(CPU*c, int*noset, int reg, int sig, long *res) {
+         *res = gsys_raw(c, noset); c->r[RSI] = keep; c->r[RDX] = keep2; return 1; }
+     return 0;
+ }
++/* the process (or thread) a pidfd or a /proc/<pid> descriptor refers to, as a host pid; 0 = unknown (the kernel then answers) */
++static int pns_pidfd_pid(int fd) {
++    char p[40], b[512];
++    snprintf(p, sizeof p, "/proc/self/fdinfo/%d", fd);
++    int f = host_open(p, O_RDONLY | O_CLOEXEC); if (f < 0) return 0;
++    ssize_t k = host_read(f, b, sizeof b - 1); host_close(f); if (k <= 0) return 0;
++    b[k] = 0;
++    char *l = strstr(b, "\nPid:");
++    if (l) { long v = strtol(l + 5, NULL, 10); return v > 0 ? (int) v : 0; }
++    if (!pns_fdlink(fd, b, sizeof b) || strncmp(b, "/proc/", 6)) return 0;
++    const char *q = b + 6; int v = pns_num(&q);
++    return v > 0 && !*q ? v : 0;
++}
++/* pidfd_send_signal(fd, sig, info, flags): a target outside the namespace is refused, init is protected, si_pid goes to the host's numbering */
++static long pns_pidfd_signal(CPU*c, int*noset) {
++    u64 sig = c->r[RSI], info = c->r[RDX];
++    int h = pns_pidfd_pid((int) c->r[RDI]), old = 0, nv = 0;
++    if (h > 0 && pns_mylevel && !pns_h2v(h)) return -EINVAL;
++    if (h > 0 && !(c->r[10] & 4 /*PIDFD_SIGNAL_PROCESS_GROUP*/) && pns_signal(h, (int) sig)) {
++        c->r[RSI] = 0; c->r[RDX] = 0;                    /* dropped, but the usual errors still apply: probe with signal 0 */
++        long r = gsys_raw(c, noset); c->r[RSI] = sig; c->r[RDX] = info; return r;
++    }
++    if (pns_mylevel && info && guest_copy(0, (void*)(info + 16), &old, 4) == 0 && old > 0 && (nv = pns_v2h(old)) > 0)
++        guest_copy(1, (void*)(info + 16), &nv, 4);
++    long r = gsys_raw(c, noset);
++    if (nv > 0) guest_copy(1, (void*)(info + 16), &old, 4);
++    return r;
++}
++/* n bytes at offset off of the buffers of an iovec array (guest memory), out of (write = 0) or into (1) p.  0 or -1 */
++static int pns_iov_copy(u64 iov, u32 cnt, u64 off, void *p, size_t n, int write) {
++    for (u32 i = 0; i < cnt && n; i++) {
++        u64 v[2];                                        /* base, len */
++        if (guest_copy(0, (void*)(iov + 16 * (u64) i), v, sizeof v) < 0) return -1;
++        if (off >= v[1]) { off -= v[1]; continue; }
++        size_t k = v[1] - off < n ? (size_t) (v[1] - off) : n;
++        if (guest_copy(write, (void*)(v[0] + off), p, k) < 0) return -1;
++        p = (char*) p + k; n -= k; off = 0;
++    }
++    return n ? -1 : 0;
++}
++/* records just read from a descriptor (io_uring reads come through here too): if it is a signalfd, ssi_pid as this namespace numbers the
++ * sender.  buf: the buffer, or with cnt > 0 an iovec array.  The first check keeps ordinary reads cheap: only data that starts like a
++ * signalfd_siginfo (signal 1..64, ssi_errno 0) costs a readlink. */
++static void pns_signalfd(int fd, u64 buf, u32 cnt, long len) {
++    u32 head[2]; char link[40];
++    if (len < 128 || len % 128) return;
++#define PNS_SFD(off, p, n, w) (cnt ? pns_iov_copy(buf, cnt, (u64) (off), (p), (n), (w)) : (int) guest_copy((w), (void*)(buf + (u64) (off)), (p), (n)))
++    if (PNS_SFD(0, head, sizeof head, 0) < 0 || head[0] < 1 || head[0] > 64 || head[1]) return;
++    if (!pns_fdlink(fd, link, sizeof link) || strcmp(link, "anon_inode:[signalfd]")) return;
++    for (long off = 0; off < len; off += 128) {
++        int pid;                                         /* ssi_pid; 0 for the signals that have no sender */
++        if (PNS_SFD(off + 12, &pid, 4, 0) < 0) return;
++        if (pid <= 0) continue;
++        pid = pns_h2v(pid); (void) PNS_SFD(off + 12, &pid, 4, 1);
++    }
++#undef PNS_SFD
++}
++/* the thread group of a host thread that is not in the table (a process of the initial namespace), 0 = no such thread */
++static int pns_host_tgid(int h) {
++    char p[40], b[1024]; snprintf(p, sizeof p, "/proc/%d/status", h);
++    int f = host_open(p, O_RDONLY | O_CLOEXEC); if (f < 0) return 0;
++    ssize_t k = host_read(f, b, sizeof b - 1); host_close(f); if (k <= 0) return 0;
++    b[k] = 0; char *l = strstr(b, "\nTgid:");
++    return l ? (int) strtol(l + 6, NULL, 10) : 0;
++}
++/* number `nr` of namespace `from` as namespace `to` numbers that thread (tgid: its thread group), -ESRCH = not there */
++static long pns_renumber(int from, int to, int nr, int tgid) {
++    if (nr <= 0) return -ESRCH;
++    pns_lock();
++    struct pns_task *t = from ? pns_by_nr(from, nr) : pns_find(nr);
++    if (t && t->reaped) t = NULL;
++    int h = t ? t->htid : from ? 0 : nr, known = t != NULL;
++    if (t && tgid) h = t->htgid;
++    pns_unlock();
++    if (!known && h) { int g = pns_host_tgid(h); h = !g ? 0 : tgid ? g : h; }
++    if (!h) return -ESRCH;
++    if (!to) return h;
++    pns_lock(); t = pns_find(h); int v = t && !t->reaped ? pns_nr_in(t, to) : 0; pns_unlock();
++    return v ? v : -ESRCH;
++}
++/* the nsfs ioctls (_IO(0xb7, n)) on a PID namespace descriptor.  1 = answered (*res), 0 = another descriptor or request */
++static int pns_nsioctl(int fd, u32 cmd, u64 arg, long *res) {
++    if (((cmd >> 8) & 0xff) != 0xb7 || !pns_exists()) return 0;
++    int ns = pns_fd_ns(fd);
++    if (ns < 0) return 0;
++    switch (cmd) {
++    case 0xb701: {                                       /* NS_GET_USERNS: pemu has the one user namespace */
++        long f = host_open("/proc/self/ns/user", O_RDONLY | O_CLOEXEC); *res = f < 0 ? -errno : f; return 1; }
++    case 0xb702: {                                       /* NS_GET_PARENT: only up to the caller's own namespace */
++        pns_lock(); int up = ns ? pns_tab->ns[ns].parent : -1, ok = up >= 0 && pns_within(up, pns_me); pns_unlock();
++        *res = ok ? pns_nsfd(up, O_CLOEXEC) : -EPERM; return 1; }
++    case 0xb703: *res = (long) PNS_CLONE_NEWPID; return 1;                                           /* NS_GET_NSTYPE */
++    case 0xb704: *res = -EINVAL; return 1;                                                           /* NS_GET_OWNER_UID: user namespaces only */
++    case 0x8004b706u: *res = pns_renumber(ns, pns_me, (int) arg, 0); return 1;                       /* NS_GET_PID_FROM_PIDNS */
++    case 0x8004b707u: *res = pns_renumber(ns, pns_me, (int) arg, 1); return 1;                       /* NS_GET_TGID_FROM_PIDNS */
++    case 0x8004b708u: *res = pns_renumber(pns_me, ns, (int) arg, 0); return 1;                       /* NS_GET_PID_IN_PIDNS */
++    case 0x8004b709u: *res = pns_renumber(pns_me, ns, (int) arg, 1); return 1;                       /* NS_GET_TGID_IN_PIDNS */
++    }
++    return 0;
++}
+ /* a process of the initial namespace, when namespaces exist */
+ static long pns_outer(CPU*c, int*noset) {
+     u64 n = c->r[RAX]; long r;
+@@ -441,6 +541,9 @@ static long pns_inner(CPU*c, int*noset) {
+ #define PNS_MEM(addr, tr) do { int v_, h_; if ((addr) && guest_copy(0, (void*)(addr), &v_, 4) == 0 && v_ > 0) { h_ = tr(v_); if (h_ < 0) { r = -ESRCH; goto out; } \
+         if (guest_copy(1, (void*)(addr), &h_, 4) == 0) { swapped = &swap_old; swap_old = v_; swap_at = (addr); } } } while (0)
+     switch (n) {
++    case 0: r = gsys_raw(c, noset); if (r > 0) pns_signalfd((int) keep[0], keep[1], 0, r); return r;
++    case 19: case 327: r = gsys_raw(c, noset); if (r > 0) pns_signalfd((int) keep[0], keep[1], (u32) keep[2], r); return r;     /* readv, preadv2 */
++    case 424: return pns_pidfd_signal(c, noset);
+     case 39: return pns_h2v((int) host_getpid());
+     case 186: return pns_h2v((int) host_syscall_e(HOP_gettid));
+     case 110: return pns_h2v((int) getppid());
+@@ -481,6 +584,7 @@ static long pns_inner(CPU*c, int*noset) {
+     case 165: { char t[8]; if (c->r[RDX] && pns_str(c->r[RDX], t, sizeof t) && !strcmp(t, "proc")) return pns_priv() ? 0 : -EPERM; break; }   /* /proc already shows the caller's namespace */
+     case 16: {
+         u32 cmd = (u32) c->r[RSI]; u64 arg = c->r[RDX];
++        if (pns_nsioctl((int) c->r[RDI], cmd, arg, &r)) return r;
+         if (cmd == 0x540F /*TIOCGPGRP*/ || cmd == 0x5429 /*TIOCGSID*/) { r = gsys_raw(c, noset); int v; if (r == 0 && guest_copy(0, (void*) arg, &v, 4) == 0) { v = pns_h2v(v); guest_copy(1, (void*) arg, &v, 4); } return r; }
+         if (cmd == 0x5410 /*TIOCSPGRP*/) PNS_MEM(arg, pns_pg_v2h);
+         break; }
+@@ -566,6 +670,8 @@ static long gsys_body(CPU*c, int*noset) {
+     switch (n) {                                        /* the initial namespace: only what concerns namespaces made by others */
+     case 61: return pns_wait4(c, noset);
+     case 247: return pns_waitid(c, noset);
++    case 16: { long v; if (pns_nsioctl((int) c->r[RDI], (u32) c->r[RSI], c->r[RDX], &v)) return v; break; }
++    case 424: return pns_exists() ? pns_pidfd_signal(c, noset) : gsys_raw(c, noset);
+     case 62: case 200: case 129: case 234: case 297: return pns_exists() ? pns_outer(c, noset) : gsys_raw(c, noset);
+     case 257: case 267: case 2: case 89: case 262: case 4: case 332: {
+         u64 pg = (n == 2 || n == 89 || n == 4) ? c->r[RDI] : c->r[RSI];
+diff --git a/src/os/linux/pidns.inc.h b/src/os/linux/pidns.inc.h
+index b0005e3..8963c32 100644
+--- a/src/os/linux/pidns.inc.h
++++ b/src/os/linux/pidns.inc.h
+@@ -38,6 +38,7 @@ static int pns_kids = -1;                          /* pid_for_children after uns
+ 
+ static int pns_session_init_parent;
+ static long pns_hide(const char *host);
++static int pns_h2v(int h);
+ static void pns_set_dir(const char *d) { snprintf(pns_dir, sizeof pns_dir, "%s", d); }
+ 
+ static int pns_alive(int pid) { long r = hs(HOP_kill, pid, 0, 0, 0, 0, 0); return r == 0 || r == -EPERM; }
+@@ -65,6 +66,7 @@ static int pns_map(void) {
+     host_close(fd);
+     if (m == MAP_FAILED) return -ENOMEM;
+     pns_tab = m;
++    sv_pid_view = pns_h2v;                                       /* System V IPC reports PIDs as the caller numbers them */
+     return 0;
+ }
+ 
+diff --git a/src/proot/shm.inc.h b/src/proot/shm.inc.h
+index 1e5ff32..1a0fa54 100644
+--- a/src/proot/shm.inc.h
++++ b/src/proot/shm.inc.h
+@@ -157,6 +157,9 @@ struct sysv_tab {
+ };
+ /* x86_64 guest ABI (asm-generic/ipcbuf.h, asm-generic/shmbuf.h): the layouts shmctl reads and writes */
+ struct sv_perm { int32_t key; uint32_t uid, gid, cuid, cgid, mode; uint16_t seq, pad2; uint64_t u1, u2; };
++/* the table holds host PIDs (liveness checks); what IPC_STAT / GETPID report goes through this, set by os/linux/pidns.inc.h */
++static int (*sv_pid_view)(int);
++static int32_t sv_vpid(int32_t pid) { return sv_pid_view ? sv_pid_view(pid) : pid; }
+ struct sv_ds { struct sv_perm perm; uint64_t segsz; int64_t atime, dtime, ctime; int32_t cpid, lpid; uint64_t nattch, u4, u5; };
+ struct sv_info64 { uint64_t shmmax, shmmin, shmmni, shmseg, shmall, u[4]; };
+ struct sv_shminfo { int32_t used_ids; int32_t pad; uint64_t tot, rss, swp, att, succ; };
+@@ -526,7 +529,7 @@ static void sv_fill(struct sysv_tab *t, unsigned idx, struct sv_ds *o) {
+     memset(o, 0, sizeof *o);
+     o->perm.key = s->key; o->perm.uid = s->uid; o->perm.gid = s->gid; o->perm.cuid = s->cuid; o->perm.cgid = s->cgid;
+     o->perm.mode = (s->mode & 0777u) | (s->dest ? SV_SHM_DEST : 0u); o->perm.seq = (uint16_t) s->seq;
+-    o->segsz = s->size; o->atime = s->atime; o->dtime = s->dtime; o->ctime = s->ctime; o->cpid = s->cpid; o->lpid = s->lpid;
++    o->segsz = s->size; o->atime = s->atime; o->dtime = s->dtime; o->ctime = s->ctime; o->cpid = sv_vpid(s->cpid); o->lpid = sv_vpid(s->lpid);
+     o->nattch = sv_nattch(t, sv_id(idx, s->seq));
+ }
+ static long sv_ctl(int32_t id, int cmd, void *buf) {
+diff --git a/src/proot/sysv_ipc.inc.h b/src/proot/sysv_ipc.inc.h
+index a879bcb..c24512d 100644
+--- a/src/proot/sysv_ipc.inc.h
++++ b/src/proot/sysv_ipc.inc.h
+@@ -338,7 +338,7 @@ static long sv_semctl(int32_t id, int semnum, int cmd, uint64_t arg) {
+             struct sysv_sem *m = &t->sem[s->first + (unsigned) semnum];
+             if ((r = sv_permx(s->uid, s->gid, s->cuid, s->cgid, s->mode, cmd == SV_SETVAL ? 2u : 4u)) != 0) break;
+             if (cmd == SV_GETVAL) r = m->val;
+-            else if (cmd == SV_GETPID) r = m->pid;
++            else if (cmd == SV_GETPID) r = sv_vpid(m->pid);
+             else if (cmd == SV_GETNCNT) r = (long) sv_semcnt(t, sid, (uint32_t) semnum, 1u);
+             else if (cmd == SV_GETZCNT) r = (long) sv_semcnt(t, sid, (uint32_t) semnum, 2u);
+             else {
+@@ -487,7 +487,7 @@ static void sv_msqds_fill(const struct sysv_q *q, struct sv_msqds *o) {
+     o->perm.key = q->key; o->perm.uid = q->uid; o->perm.gid = q->gid; o->perm.cuid = q->cuid; o->perm.cgid = q->cgid;
+     o->perm.mode = q->mode & 0777u; o->perm.seq = (uint16_t) q->seq;
+     o->stime = q->stime; o->rtime = q->rtime; o->ctime = q->ctime; o->cbytes = q->cbytes; o->qnum = q->qnum; o->qbytes = q->qbytes;
+-    o->lspid = q->lspid; o->lrpid = q->lrpid;
++    o->lspid = sv_vpid(q->lspid); o->lrpid = sv_vpid(q->lrpid);
+ }
+ static long sv_msgctl(int32_t id, int cmd, uint64_t buf) {
+     cmd &= ~0x100;
+diff --git a/tests/guests/pidns4_guest.c b/tests/guests/pidns4_guest.c
+new file mode 100644
+index 0000000..a78dc72
+--- /dev/null
++++ b/tests/guests/pidns4_guest.c
+@@ -0,0 +1,120 @@
++/* PIDs reported by signalfd, System V IPC and used by pidfd_send_signal inside an emulated PID namespace (needs fake root: pemu --root-id).
++ * SPDX-License-Identifier: Apache-2.0
++ * Prints "ok NAME" / "FAIL NAME ..."; 20 ok lines expected. */
++#define _GNU_SOURCE
++#include <stdio.h>
++#include <string.h>
++#include <unistd.h>
++#include <errno.h>
++#include <sched.h>
++#include <signal.h>
++#include <sys/wait.h>
++#include <sys/syscall.h>
++#include <sys/signalfd.h>
++#include <sys/ipc.h>
++#include <sys/shm.h>
++#include <sys/msg.h>
++#include <sys/sem.h>
++#include <sys/uio.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <stdint.h>
++#include <fcntl.h>
++#include <linux/io_uring.h>
++
++#define CHECK(name, c) do { if (c) printf("ok %s\n", name); else { printf("FAIL %s (line %d, errno %s)\n", name, __LINE__, strerror(errno)); fails++; } } while (0)
++static int fails;
++static int code(pid_t p) { int st; if (waitpid(p, &st, 0) != p) return -1; return WIFEXITED(st) ? WEXITSTATUS(st) : 1000 + WTERMSIG(st); }
++
++/* one operation through a ring of its own; returns the CQE result */
++static int ring_read(int op, int fd, void *addr, unsigned len) {
++    struct io_uring_params p; memset(&p, 0, sizeof p);
++    int r = (int) syscall(SYS_io_uring_setup, 4, &p);
++    if (r < 0) return -errno;
++    char *sq = mmap(NULL, p.sq_off.array + p.sq_entries * 4, PROT_READ | PROT_WRITE, MAP_SHARED, r, IORING_OFF_SQ_RING);
++    char *cq = mmap(NULL, p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe), PROT_READ | PROT_WRITE, MAP_SHARED, r, IORING_OFF_CQ_RING);
++    struct io_uring_sqe *e = mmap(NULL, p.sq_entries * sizeof *e, PROT_READ | PROT_WRITE, MAP_SHARED, r, IORING_OFF_SQES);
++    if (sq == MAP_FAILED || cq == MAP_FAILED || e == MAP_FAILED) return -errno;
++    memset(e, 0, sizeof *e); e->opcode = (uint8_t) op; e->fd = fd; e->addr = (uint64_t) (uintptr_t) addr; e->len = len; e->off = (uint64_t) -1;
++    ((unsigned*) (sq + p.sq_off.array))[0] = 0;
++    __atomic_store_n((unsigned*) (sq + p.sq_off.tail), 1, __ATOMIC_RELEASE);
++    int res = syscall(SYS_io_uring_enter, r, 1, 1, IORING_ENTER_GETEVENTS, NULL, 0) < 0 ? -errno : ((struct io_uring_cqe*) (cq + p.cq_off.cqes))[0].res;
++    close(r);
++    return res;
++}
++/* the sender of the next SIGUSR1, read the given way (0 readv, 1 preadv2, 2 io_uring read, 3 io_uring readv): ssi_pid, -1 = failed */
++static int sender(int sfd, int how) {
++    struct signalfd_siginfo si; memset(&si, 0, sizeof si);
++    struct iovec v[2] = { { &si, 14 }, { (char*) &si + 14, sizeof si - 14 } };           /* ssi_pid straddles the two buffers */
++    pid_t me = getpid(), k = fork();
++    if (k == 0) _exit(kill(me, SIGUSR1) != 0);
++    if (code(k) != 0) return -1;
++    long n = how == 0 ? readv(sfd, v, 2) : how == 1 ? syscall(SYS_preadv2, sfd, v, 2, -1L, -1L, 0) :
++             how == 2 ? ring_read(IORING_OP_READ, sfd, &si, sizeof si) : ring_read(IORING_OP_READV, sfd, v, 2);
++    return n == sizeof si && si.ssi_pid == (unsigned) k ? 1 : -1;
++}
++/* namespace ioctls: in a nested namespace, whose init (number 1 there) is `k` here */
++static void ns_ioctls(void) {
++    int own = open("/proc/self/ns/pid", O_RDONLY);
++    CHECK("NS_GET_NSTYPE", ioctl(own, 0xb703) == CLONE_NEWPID);
++    CHECK("NS_GET_PARENT of the own namespace: EPERM", ioctl(own, 0xb702) < 0 && errno == EPERM);
++    int go[2];
++    if (unshare(CLONE_NEWPID) || pipe(go)) _exit(2);
++    pid_t k = fork();
++    if (k == 0) { char b; close(go[1]); if (read(go[0], &b, 1) < 0) _exit(3); _exit(0); }
++    char path[64]; snprintf(path, sizeof path, "/proc/%d/ns/pid", (int) k);
++    int sub = open(path, O_RDONLY);
++    int up = ioctl(sub, 0xb702);
++    CHECK("NS_GET_PARENT of a child namespace", up >= 0 && ioctl(up, 0xb703) == CLONE_NEWPID && ioctl(up, 0x8004b706, getpid()) == getpid());
++    CHECK("NS_GET_PID_FROM_PIDNS", ioctl(sub, 0x8004b706, 1) == k);
++    CHECK("NS_GET_TGID_FROM_PIDNS", ioctl(sub, 0x8004b707, 1) == k);
++    CHECK("NS_GET_PID_IN_PIDNS", ioctl(sub, 0x8004b708, k) == 1);
++    CHECK("NS_GET_TGID_IN_PIDNS of an outsider: ESRCH", ioctl(sub, 0x8004b709, getpid()) < 0 && errno == ESRCH);
++    close(go[1]); code(k);
++}
++
++static void in_namespace(void) {                 /* number 1 of a new namespace */
++    sigset_t m; sigemptyset(&m); sigaddset(&m, SIGUSR1); sigprocmask(SIG_BLOCK, &m, NULL);
++    int sfd = signalfd(-1, &m, 0);
++    int shm = shmget(IPC_PRIVATE, 4096, 0600), q = msgget(IPC_PRIVATE, 0600), sem = semget(IPC_PRIVATE, 1, 0600);
++    pid_t k = fork();
++    if (k == 0) {
++        struct { long type; char text[4]; } msg = { 1, "hi" };
++        struct sembuf up = { 0, 1, 0 };
++        if (shmat(shm, NULL, 0) == (void*) -1 || msgsnd(q, &msg, sizeof msg.text, 0) || semop(sem, &up, 1)) _exit(1);
++        int init = (int) syscall(SYS_pidfd_open, 1, 0);
++        if (init < 0) _exit(2);
++        if (syscall(SYS_pidfd_send_signal, init, SIGTERM, NULL, 0)) _exit(3);        /* init has no handler: dropped */
++        if (kill(1, SIGUSR1)) _exit(4);
++        _exit(0);
++    }
++    CHECK("the child is number 2", k == 2);
++    CHECK("init survives pidfd_send_signal without a handler", code(k) == 0);
++    struct signalfd_siginfo si; memset(&si, 0, sizeof si);
++    CHECK("signalfd: ssi_pid is the namespace number", read(sfd, &si, sizeof si) == sizeof si && si.ssi_signo == SIGUSR1 && si.ssi_pid == 2);
++    struct shmid_ds sd; struct msqid_ds qd;
++    CHECK("shm_cpid", shmctl(shm, IPC_STAT, &sd) == 0 && sd.shm_cpid == 1);
++    CHECK("shm_lpid", sd.shm_lpid == 2);
++    CHECK("msg_lspid", msgctl(q, IPC_STAT, &qd) == 0 && qd.msg_lspid == 2);
++    CHECK("sempid", semctl(sem, 0, GETPID) == 2);
++    CHECK("signalfd readv", sender(sfd, 0) == 1);
++    CHECK("signalfd preadv2", sender(sfd, 1) == 1);
++    CHECK("signalfd io_uring read", sender(sfd, 2) == 1);
++    CHECK("signalfd io_uring readv", sender(sfd, 3) == 1);
++    shmctl(shm, IPC_RMID, NULL); msgctl(q, IPC_RMID, NULL); semctl(sem, 0, IPC_RMID);
++    int go[2]; if (pipe(go)) _exit(2);
++    k = fork();
++    if (k == 0) { char b; close(go[1]); if (read(go[0], &b, 1) < 0) _exit(3); _exit(0); }
++    int pfd = (int) syscall(SYS_pidfd_open, k, 0);
++    CHECK("pidfd_send_signal reaches a child", pfd >= 0 && syscall(SYS_pidfd_send_signal, pfd, SIGKILL, NULL, 0) == 0);
++    CHECK("the child was killed", code(k) == 1000 + SIGKILL);
++    ns_ioctls();
++}
++
++int main(void) {
++    setvbuf(stdout, NULL, _IONBF, 0);
++    if (unshare(CLONE_NEWPID)) { printf("FAIL unshare(CLONE_NEWPID) %s\n", strerror(errno)); return 1; }
++    pid_t p = fork();
++    if (p == 0) { in_namespace(); _exit(fails != 0); }
++    return code(p) != 0;
++}
+diff --git a/tests/integration/pidns.sh b/tests/integration/pidns.sh
+index bb4ed1b..b1ec63e 100755
+--- a/tests/integration/pidns.sh
++++ b/tests/integration/pidns.sh
+@@ -6,7 +6,8 @@ B=${1:-build}
+ [ "$(uname -m)" = x86_64 ] || { echo "pidns: x86_64 host required, skipping"; exit 0; }
+ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+ mkdir -p "$T/rf"
+-gcc -O1 -static -pthread -DUNDER_PEMU -o "$T/rf/g1" tests/guests/pidns_guest.c 2>/dev/null && gcc -O1 -static -o "$T/rf/g2" tests/guests/pidns2_guest.c 2>/dev/null && gcc -O1 -static -o "$T/rf/g3" tests/guests/pidns3_guest.c 2>/dev/null ||
++gcc -O1 -static -pthread -DUNDER_PEMU -o "$T/rf/g1" tests/guests/pidns_guest.c 2>/dev/null && gcc -O1 -static -o "$T/rf/g2" tests/guests/pidns2_guest.c 2>/dev/null && gcc -O1 -static -o "$T/rf/g3" tests/guests/pidns3_guest.c 2>/dev/null &&
++    gcc -O1 -static -o "$T/rf/g4" tests/guests/pidns4_guest.c 2>/dev/null ||
+     { echo "pidns: cannot build a static guest, skipping"; exit 0; }
+ rc=0
+ check() {   # $1 label, $2 expected number of ok lines, rest: command
+@@ -19,9 +20,11 @@ check() {   # $1 label, $2 expected number of ok lines, rest: command
+ check "one namespace" 32 "$B/pemu" --root-id "$T/rf/g1"
+ check "clone, exec, setns" 8 "$B/pemu" --root-id "$T/rf/g2"
+ check "clone3 set_tid" 10 "$B/pemu" --root-id "$T/rf/g3"
++check "signalfd, SysV IPC, pidfd" 20 "$B/pemu" --root-id "$T/rf/g4"
+ check "one namespace in a rootfs" 32 "$B/pemu" -r "$T/rf" --root-id -b /proc /g1
+ check "clone, exec, setns in a rootfs" 8 "$B/pemu" -r "$T/rf" --root-id -b /proc /g2
+ check "clone3 set_tid in a rootfs" 10 "$B/pemu" -r "$T/rf" --root-id -b /proc /g3
++check "signalfd, SysV IPC, pidfd in a rootfs" 20 "$B/pemu" -r "$T/rf" --root-id -b /proc /g4
+ # without (fake) root it is refused, as for an unprivileged process
+ if [ "$(id -u)" != 0 ]; then
+     "$B/pemu" "$T/rf/g1" 2>&1 | grep -q '^FAIL unshare(CLONE_NEWPID).*Operation not permitted' || { echo "pidns: unshare without root must be EPERM"; rc=1; }
