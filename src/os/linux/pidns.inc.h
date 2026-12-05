@@ -131,7 +131,7 @@ static int pns_nr_taken(int ns, int nr) {
     return 0;
 }
 /* Reserve an entry and one number per level for a new task of namespace ns (htid is filled in later). NULL with *err set. */
-static struct pns_task *pns_reserve(int ns, long *err) {
+static struct pns_task *pns_reserve(int ns, long *err, const int *want, int nwant) {
     *err = -ENOMEM;
     for (int a = ns; a; a = pns_tab->ns[a].parent) if (pns_tab->ns[a].dead) return NULL;
     struct pns_task *t = pns_slot();
@@ -139,6 +139,15 @@ static struct pns_task *pns_reserve(int ns, long *err) {
     t->ns = ns;
     for (int a = ns; a; a = pns_tab->ns[a].parent) {
         struct pns_ns *p = &pns_tab->ns[a]; int nr = p->next, tries = 0;
+        int k = pns_tab->ns[ns].level - p->level;
+        if (k < nwant) {                               /* clone3 set_tid: this level's number is chosen by the caller (like alloc_pid) */
+            nr = want[k];
+            if (nr < 1 || nr >= PNS_PID_MAX) { t->used = 0; *err = -EINVAL; return NULL; }
+            if (nr != 1 && !p->init) { t->used = 0; *err = -EINVAL; return NULL; }      /* the first task of a namespace must be number 1 (EINVAL, as alloc_pid) */
+            if (pns_nr_taken(a, nr)) { t->used = 0; *err = -EEXIST; return NULL; }
+            t->nr[p->level] = nr;                      /* the cyclic counter does not move, as with idr_alloc of a fixed number */
+            continue;
+        }
         for (;;) {
             if (nr >= PNS_PID_MAX) nr = PNS_RESERVED;
             if (!pns_nr_taken(a, nr)) break;
@@ -233,16 +242,18 @@ static int pns_exists(void) {
 /* ---- fork */
 struct pns_fork { struct pns_task *t; int ns, first; };
 /* before host_fork(). newpid: CLONE_NEWPID. 0 or -errno */
-static long pns_fork_prepare(struct pns_fork *f, int newpid) {
+static long pns_fork_prepare(struct pns_fork *f, int newpid, const int *want, int nwant) {
     memset(f, 0, sizeof *f);
     int target = pns_child_target();
+    if (nwant && !newpid && !target) return PLOG_REFUSE(EINVAL, "clone3: set_tid in the initial PID namespace is not supported (its numbers are host PIDs) (EINVAL)");
     if (!newpid && !target) return 0;
     if (newpid && pns_kids >= 0 && pns_kids != pns_me) return -EINVAL;
     long e = pns_map(); if (e < 0) return e;
     pns_lock();
     if (newpid) { target = pns_new_ns(pns_me); if (target < 0) { pns_unlock(); return target; } }
     if (!pns_tab->ns[target].init) pns_tab->ns[target].next = 1;      /* the previous attempt to create init failed */
-    f->t = pns_reserve(target, &e);
+    if (nwant > pns_tab->ns[target].level) { if (newpid) pns_tab->ns[target].used = 0; pns_unlock(); return PLOG_REFUSE(EINVAL, "clone3: set_tid for the initial PID namespace is not supported (its numbers are host PIDs) (EINVAL)"); }
+    f->t = pns_reserve(target, &e, want, nwant);
     if (!f->t) { if (newpid) pns_tab->ns[target].used = 0; pns_unlock(); return e; }
     f->ns = target;
     f->first = f->t->nr[pns_tab->ns[target].level] == 1 && !pns_tab->ns[target].init;
@@ -286,10 +297,22 @@ static long pns_fork_parent(struct pns_fork *f, long pid) {
 }
 
 /* ---- threads: a thread of a task in a namespace has its own number */
-static void pns_thread_start(void) {                       /* in the new thread, before it runs guest code */
+/* clone3 set_tid for a thread: the numbers are taken by the creating thread, so that EEXIST / EINVAL reach clone3; the new thread then adopts the entry. */
+static long pns_thread_reserve(const int *want, int nwant, struct pns_task **out) {
+    *out = NULL;
+    if (!nwant) return 0;
+    if (!pns_mylevel || nwant > pns_mylevel) return PLOG_REFUSE(EINVAL, "clone3: set_tid for the initial PID namespace is not supported (its numbers are host PIDs) (EINVAL)");
+    long e; pns_lock();
+    *out = pns_reserve(pns_me, &e, want, nwant);
+    pns_unlock();
+    return e;
+}
+static void pns_thread_cancel(struct pns_task *t) { if (!t) return; pns_lock(); t->used = 0; pns_unlock(); }
+static void pns_thread_start(struct pns_task *rt) {        /* in the new thread, before it runs guest code; rt: the entry reserved by the creator (set_tid) or NULL */
     if (!pns_mylevel) return;
+    if (rt) { pns_lock(); rt->htid = (int) host_syscall_e(HOP_gettid); rt->htgid = (int) host_getpid(); pns_unlock(); return; }
     pns_lock();
-    long e; struct pns_task *t = pns_reserve(pns_me, &e);
+    long e; struct pns_task *t = pns_reserve(pns_me, &e, NULL, 0);
     if (t) { t->htid = (int) host_syscall_e(HOP_gettid); t->htgid = (int) host_getpid(); }
     pns_unlock();
 }
@@ -400,7 +423,7 @@ static int pns_session(void) {
     pns_session_init_parent = (int) getppid();
     pns_lock();
     int ns = pns_new_ns(0);
-    struct pns_task *t = ns > 0 ? pns_reserve(ns, &e) : NULL;
+    struct pns_task *t = ns > 0 ? pns_reserve(ns, &e, NULL, 0) : NULL;
     if (t) { t->htid = t->htgid = self; pns_tab->ns[ns].init = self; }
     pns_unlock();
     if (!t) { core_err("pemu: PID namespace: cannot create it\n"); return -1; }
@@ -408,7 +431,7 @@ static int pns_session(void) {
     hs(HOP_prctl, 36 /*PR_SET_CHILD_SUBREAPER*/, 1, 0, 0, 0, 0);
     int mine = (int) getpgrp(), tpg = 0, tty = hs(HOP_ioctl, 0, 0x540F /*TIOCGPGRP*/, (long) &tpg, 0, 0, 0) == 0 && tpg == mine, fst = 0;
     struct pns_fork f;
-    if ((e = pns_fork_prepare(&f, 0)) < 0) { core_err("pemu: PID namespace: %s\n", strerror((int) -e)); return -1; }
+    if ((e = pns_fork_prepare(&f, 0, NULL, 0)) < 0) { core_err("pemu: PID namespace: %s\n", strerror((int) -e)); return -1; }
     pid_t g = host_fork();
     if (g < 0) { core_err("pemu: fork: %s\n", strerror(errno)); return -1; }
     if (g == 0) {

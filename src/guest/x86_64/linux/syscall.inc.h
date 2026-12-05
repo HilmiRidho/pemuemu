@@ -315,8 +315,8 @@ static long gsys_raw(CPU*c, int*noset) {
         if (a3) { memset(&ev, 0, sizeof ev); ev.events = *(u32u*) a3; ev.data.u64 = *(u64u*)(a3 + 4); p = &ev; }
         return hs(HOP_epoll_ctl, (long) a0, (long) a1, (long) a2, (long) p, 0, 0); }
     case 284: return hs(HOP_eventfd2, (long) a0, 0, 0, 0, 0, 0);
-    case 56: return clone_common(c, 1, a0 & 0xffffffffULL, a1, a2, a3, a4, 0, noset);                                      /* clone */
-    case 57: case 58: return clone_common(c, 0, SIGCHLD, 0, 0, 0, 0, 0, noset);                            /* fork / vfork */
+    case 56: return clone_common(c, 1, a0 & 0xffffffffULL, a1, a2, a3, a4, 0, noset, NULL, 0);                                      /* clone */
+    case 57: case 58: return clone_common(c, 0, SIGCHLD, 0, 0, 0, 0, 0, noset, NULL, 0);                            /* fork / vfork */
     case 435: return do_clone3(c, (const u8*) a0, a1, noset);
     case 322: return do_execveat((int) a0, (const char*) a1, (char**) a2, (char**) a3, (long) a4);
     case 59: return do_execve((const char*) a0, (char**) a1, (char**) a2);

@@ -22,7 +22,7 @@
  *
  * Not implemented (answered like a kernel without the feature, and left out of IORING_REGISTER_PROBE so a program falls back):
  *   - zero-copy receive (RECV_ZC, zcrx: it takes a hardware receive queue of a network card), URING_CMD on files other than sockets (NVMe passthrough) and
- *     SOCKET_URING_OP_TX_TIMESTAMP, REGISTERED_FD_ONLY, CQE_MIXED / SQE_MIXED / SQ_REWIND, NOP128, EPOLL_WAIT, READV_FIXED / WRITEV_FIXED, SEND_FD of MSG_RING,
+ *     SOCKET_URING_OP_TX_TIMESTAMP, REGISTERED_FD_ONLY, CQE_MIXED / SQE_MIXED / SQ_REWIND, NOP128, SEND_FD of MSG_RING,
  *     NAPI, memory regions, task-wide (fd -1) restrictions and BPF filters, a BPF payload for CONNECT.
  *   - Polling the ring fd with poll / epoll (a memfd is always readable).  After fork() the child keeps the ring but not the requests in flight; registered
  *     resources are per process.  A process that only received the ring fd (SCM_RIGHTS) can map the rings, not enter them.
@@ -102,6 +102,7 @@
 #define UR_SQE_ALL 0x7fu
 
 #define UR_CQE_F_BUFFER (1u << 0)
+#define UR_CQE_F_BUF_MORE (1u << 4)                   /* IOU_PBUF_RING_INC: the buffer still has room */
 #define UR_CQE_F_MORE (1u << 1)
 #define UR_CQE_F_SOCK_NONEMPTY (1u << 2)
 #define UR_CQE_F_NOTIF (1u << 3)
@@ -285,7 +286,7 @@ struct ur_req {
 struct ur_buf { u64 base, len; };
 struct ur_pb { u64 addr; u32 len; u16 bid; };         /* one legacy provided buffer */
 struct ur_bg {                                        /* a buffer group: legacy list or a ring shared with the program */
-    u16 bgid; u8 used, ring;
+    u16 bgid; u8 used, ring, inc;                     /* inc: IOU_PBUF_RING_INC, a buffer is consumed piece by piece */
     struct ur_pb *pb; u32 n, cap;                     /* legacy: LIFO-free FIFO of buffers */
     u8 *ring_mem; u32 ring_entries; u16 head;         /* ring: io_uring_buf_ring in guest memory (tail at +14), head kept here */
 };
@@ -489,7 +490,11 @@ static u64 ur_buf_take(struct ur *r, u16 bgid, u32 *len, u16 *bid) {
         u16 tail = *(volatile u16*) (g->ring_mem + 14); __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (g->head == tail) return 0;
         u8 *e = g->ring_mem + (size_t) (g->head & (g->ring_entries - 1)) * 16;
-        u64 a = *(u64*) e; u32 l = *(u32*) (e + 8); *bid = *(u16*) (e + 12); g->head++;
+        u64 a = *(u64*) e; u32 l = *(u32*) (e + 8); *bid = *(u16*) (e + 12);
+        if (g->inc) {                                     /* the entry stays at the head until ur_buf_used has taken what the request transferred */
+            while (!l && g->head != tail) { g->head++; if (g->head == tail) return 0; e = g->ring_mem + (size_t) (g->head & (g->ring_entries - 1)) * 16; a = *(u64*) e; l = *(u32*) (e + 8); *bid = *(u16*) (e + 12); }
+            if (!l) return 0;
+        } else g->head++;
         if (*len == 0 || *len > l) *len = l;
         return a;
     }
@@ -500,9 +505,18 @@ static u64 ur_buf_take(struct ur *r, u16 bgid, u32 *len, u16 *bid) {
 }
 static void ur_buf_giveback(struct ur *r, u16 bgid, u64 addr, u32 len, u16 bid) {   /* the request did not use it (EAGAIN) */
     struct ur_bg *g = ur_bg_find(r, bgid, 0); if (!g) return;
-    if (g->ring) { g->head--; return; }
+    if (g->ring) { if (!g->inc) g->head--; return; }
     if (g->n == g->cap) { u32 nc = g->cap ? g->cap * 2 : 16; struct ur_pb *p = realloc(g->pb, sizeof *p * nc); if (!p) return; g->pb = p; g->cap = nc; }
     memmove(g->pb + 1, g->pb, sizeof *g->pb * g->n); g->pb[0].addr = addr; g->pb[0].len = len; g->pb[0].bid = bid; g->n++;
+}
+/* IOU_PBUF_RING_INC: n bytes went into the buffer at the head of the ring.  The entry in the program's ring shrinks (addr += n, len -= n), as in the kernel;
+ * it leaves the ring only when it is used up.  *fl gets BUF_MORE while the buffer still has room. */
+static void ur_buf_used(struct ur *r, u16 bgid, long n, u32 *fl) {
+    struct ur_bg *g = ur_bg_find(r, bgid, 0); if (!g || !g->ring || !g->inc || n <= 0) return;
+    u8 *e = g->ring_mem + (size_t) (g->head & (g->ring_entries - 1)) * 16;
+    u32 l = *(u32*) (e + 8), t = (u64) n < l ? (u32) n : l; l -= t;
+    if (l || !t) { *(u64*) e += t; *(u32*) (e + 8) = l; *fl |= UR_CQE_F_BUF_MORE; }
+    else { *(u32*) (e + 8) = 0; g->head++; }
 }
 static void ur_bgs_free(struct ur *r) { for (u32 i = 0; i < r->nbg; i++) free(r->bg[i].pb); free(r->bg); r->bg = NULL; r->nbg = 0; }
 
@@ -992,6 +1006,7 @@ static int ur_needs_file(u8 op) {
     case UR_OP_SENDMSG: case UR_OP_RECVMSG: case UR_OP_ACCEPT: case UR_OP_CONNECT: case UR_OP_FALLOCATE: case UR_OP_READ: case UR_OP_WRITE: case UR_OP_FADVISE:
     case UR_OP_SEND: case UR_OP_RECV: case UR_OP_EPOLL_CTL: case UR_OP_SPLICE: case UR_OP_TEE: case UR_OP_SHUTDOWN: case UR_OP_MSG_RING: case UR_OP_FSETXATTR:
     case UR_OP_FGETXATTR: case UR_OP_SEND_ZC: case UR_OP_SENDMSG_ZC: case UR_OP_READ_MULTISHOT: case UR_OP_URING_CMD: case UR_OP_FIXED_FD_INSTALL: case UR_OP_FTRUNCATE: case UR_OP_BIND: case UR_OP_LISTEN:
+    case UR_OP_EPOLL_WAIT: case UR_OP_READV_FIXED: case UR_OP_WRITEV_FIXED:
         return 1;
     }
     return 0;
@@ -1049,14 +1064,26 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
         RET(0);
 
     /* ---- reads and writes */
-    case UR_OP_READV: case UR_OP_WRITEV: case UR_OP_READ: case UR_OP_WRITE: case UR_OP_READ_FIXED: case UR_OP_WRITE_FIXED: case UR_OP_READ_MULTISHOT: {
-        int isw = op == UR_OP_WRITEV || op == UR_OP_WRITE || op == UR_OP_WRITE_FIXED, vec = op == UR_OP_READV || op == UR_OP_WRITEV, multi = op == UR_OP_READ_MULTISHOT;
+    case UR_OP_READV: case UR_OP_WRITEV: case UR_OP_READ: case UR_OP_WRITE: case UR_OP_READ_FIXED: case UR_OP_WRITE_FIXED: case UR_OP_READ_MULTISHOT:
+    case UR_OP_READV_FIXED: case UR_OP_WRITEV_FIXED: {
+        int isw = op == UR_OP_WRITEV || op == UR_OP_WRITE || op == UR_OP_WRITE_FIXED || op == UR_OP_WRITEV_FIXED;
+        int vec = op == UR_OP_READV || op == UR_OP_WRITEV || op == UR_OP_READV_FIXED || op == UR_OP_WRITEV_FIXED, multi = op == UR_OP_READ_MULTISHOT;
         int sel = !isw && (QFL(q) & UR_SQE_BUFFER_SELECT);
         if (op == UR_OP_READ_FIXED || op == UR_OP_WRITE_FIXED) {
             u16 bi = QBUF(q);
             if (bi >= r->nbufs) RET(-EFAULT);
             struct ur_buf *b = &r->bufs[bi];
             if (addr < b->base || addr + len < addr || addr + len > b->base + b->len) RET(-EFAULT);
+        } else if (op == UR_OP_READV_FIXED || op == UR_OP_WRITEV_FIXED) {   /* like the kernel: addr = iovec array, len = its length, every segment inside registered buffer buf_index */
+            u16 bi = QBUF(q);
+            if (sel || len > 1024 /* UIO_MAXIOV */) RET(-EINVAL);
+            if (bi >= r->nbufs) RET(-EFAULT);
+            struct ur_buf *b = &r->bufs[bi];
+            struct ur_iov *v = (struct ur_iov*) addr;
+            for (u32 i = 0; i < len; i++) {
+                u64 a = (u64) v[i].base, n = (u64) v[i].len;
+                if (a < b->base || a + n < a || a + n > b->base + b->len) RET(-EFAULT);
+            }
         }
         int stream = !ur_isreg(r, fd), nb = 0;
         u32 ev = isw ? 4 /* POLLOUT */ : 1 /* POLLIN */;
@@ -1097,7 +1124,7 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
         } else if (haspos) x = SYS(isw ? 18 : 17, fd, buf, l, pos, 0, 0);
         else x = SYS(isw ? 1 : 0, fd, buf, l, 0, 0, 0);
         if (sel) {
-            if (x > 0) { *fl = UR_CQE_F_BUFFER | ((u32) bid << UR_CQE_BUFFER_SHIFT); }
+            if (x > 0) { *fl = UR_CQE_F_BUFFER | ((u32) bid << UR_CQE_BUFFER_SHIFT); ur_buf_used(r, QBUF(q), x, fl); }
             else ur_buf_giveback(r, QBUF(q), buf, l, bid);
         }
         if (x == -EAGAIN && stream && !nb) return ur_wait_poll(q, fd, ev);
@@ -1106,6 +1133,11 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
         if (!multi && x >= 0 && x != expect) q->fs = 1;               /* a short transfer breaks a chain */
         RET(x);
     }
+    case UR_OP_EPOLL_WAIT:                                          /* addr = events, len = maxevents; nothing ready: wait for the epoll fd to become readable, then retry */
+        if (off || xf || QBUF(q) || QFIDX(q)) RET(-EINVAL);
+        x = SYS(281 /* epoll_pwait */, fd, addr, len, 0, 0, 8);
+        if (x == 0) return ur_wait_poll(q, fd, 1 /* POLLIN */);
+        RET(x);
     case UR_OP_FSYNC: RET(SYS((xf & 1) ? 75 : 74, fd, 0, 0, 0, 0, 0));
     case UR_OP_SYNC_FILE_RANGE: RET(SYS(277, fd, off, len, xf, 0, 0));
     case UR_OP_FALLOCATE: RET(SYS(285, fd, len, off, addr, 0, 0));
@@ -1210,7 +1242,7 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
         if (msg) x = SYS(isr ? 47 : 46, fd, addr, mf, 0, 0, 0);
         else if (isr) x = SYS(45, fd, buf, l, mf, 0, 0);
         else x = SYS(44, fd, buf, l, mf, off, QALEN(q));
-        if (sel) { if (x > 0) *fl = UR_CQE_F_BUFFER | ((u32) bid << UR_CQE_BUFFER_SHIFT); else ur_buf_giveback(r, QBUF(q), buf, l, bid); }
+        if (sel) { if (x > 0) { *fl = UR_CQE_F_BUFFER | ((u32) bid << UR_CQE_BUFFER_SHIFT); ur_buf_used(r, QBUF(q), x, fl); } else ur_buf_giveback(r, QBUF(q), buf, l, bid); }
         if (x == -EAGAIN && !ur_nb(r, fd)) return ur_wait_poll(q, fd, ev);
         if (x < 0) RET(x);
         if (multi && x > 0) { *res = (s32) x; ur_wait_poll(q, fd, ev); return 2; }
@@ -1336,8 +1368,7 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
 /* which operations exist, for IORING_REGISTER_PROBE and for the check at submission */
 static int ur_op_ok(u32 op) {
     switch (op) {
-    case UR_OP_RECV_ZC: case UR_OP_EPOLL_WAIT:
-    case UR_OP_READV_FIXED: case UR_OP_WRITEV_FIXED: case UR_OP_NOP128: case UR_OP_URING_CMD128: return 0;
+    case UR_OP_RECV_ZC: case UR_OP_NOP128: case UR_OP_URING_CMD128: return 0;
     }
     return op < UR_OP_LAST;
 }
@@ -1658,7 +1689,7 @@ static long ur_reg_pbuf(struct ur *r, u64 arg, u32 nr) {
     long e = ur_gin(g, arg, sizeof g); if (e < 0) return e;
     u64 addr = *(u64*) g; u32 ents = *(u32*) (g + 8); u16 bgid = *(u16*) (g + 12), fl = *(u16*) (g + 14);
     for (int i = 16; i < 40; i++) if (g[i]) return -EINVAL;
-    if (fl & ~1u /* IOU_PBUF_RING_MMAP */) return -EINVAL;                /* IOU_PBUF_RING_INC (incremental consumption) is not implemented */
+    if (fl & ~3u /* IOU_PBUF_RING_MMAP | IOU_PBUF_RING_INC */) return -EINVAL;
     if (!ents || (ents & (ents - 1)) || ents >= 65536) return -EINVAL;
     struct ur_bg *old = ur_bg_find(r, bgid, 0);
     if (old && (old->ring || old->n)) return -EEXIST;
@@ -1683,7 +1714,7 @@ static long ur_reg_pbuf(struct ur *r, u64 arg, u32 nr) {
     struct ur_bg *bg = old ? old : ur_bg_find(r, bgid, 1);            /* an empty legacy group is replaced */
     if (!bg) { if (m) ur_pbm_drop(r, bgid); return -ENOMEM; }
     free(bg->pb); memset(bg, 0, sizeof *bg);
-    bg->used = 1; bg->bgid = bgid; bg->ring = 1; bg->ring_mem = mem; bg->ring_entries = ents; bg->head = 0;
+    bg->used = 1; bg->bgid = bgid; bg->ring = 1; bg->inc = (fl & 2) != 0; bg->ring_mem = mem; bg->ring_entries = ents; bg->head = 0;
     return 0;
 }
 static long ur_unreg_pbuf(struct ur *r, u64 arg, u32 nr) {

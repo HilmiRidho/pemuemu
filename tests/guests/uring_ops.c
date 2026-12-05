@@ -16,6 +16,7 @@
 #include <sys/uio.h>
 #include <sys/syscall.h>
 #include <sys/eventfd.h>
+#include <sys/epoll.h>
 #include <sys/wait.h>
 #include <linux/io_uring.h>
 #include <linux/time_types.h>
@@ -145,9 +146,72 @@ int main(int argc, char **argv) {
       memcpy(reg, "fixed!", 6);
       struct io_uring_sqe *s = get_sqe(r); prep_rw(s, IORING_OP_WRITE_FIXED, 0, reg, 6, 0); s->flags |= IOSQE_FIXED_FILE; s->buf_index = 0; res = do_op(r, s, &c); CHECK("write-fixed", res == 6);
       char rb[8] = {0}; pread(f1, rb, 6, 0); CHECK("write-fixed-data", !strcmp(rb, "fixed!"));
+      /* READV_FIXED / WRITEV_FIXED (59..61 are EPOLL_WAIT, READV_FIXED, WRITEV_FIXED; older host headers lack the names).  A kernel before 6.15 does not
+       * have them: the check then prints the same "ok" line, so the output stays equal natively and under pemu. */
+      { struct io_uring_probe *pr = calloc(1, sizeof *pr + 80 * sizeof(struct io_uring_probe_op));
+        long n = syscall(__NR_io_uring_register, r->fd, IORING_REGISTER_PROBE, pr, 80);
+        int have = n == 0 && pr->last_op >= 61 && (pr->ops[60].flags & IO_URING_OP_SUPPORTED) && (pr->ops[61].flags & IO_URING_OP_SUPPORTED); free(pr);
+        if (!have) { printf("ok writev-fixed\nok writev-fixed-data\nok readv-fixed\nok readv-fixed-data\nok readv-fixed-outside\n"); }
+        else {
+            struct iovec w[2] = { { reg + 100, 3 }, { reg + 200, 3 } };
+            memcpy(reg + 100, "abc", 3); memcpy(reg + 200, "def", 3);
+            s = get_sqe(r); prep_rw(s, 61, 0, w, 2, 0); s->flags |= IOSQE_FIXED_FILE; s->buf_index = 0; res = do_op(r, s, &c); CHECK("writev-fixed", res == 6);
+            char vb[8] = {0}; pread(f1, vb, 6, 0); CHECK("writev-fixed-data", !strcmp(vb, "abcdef"));
+            struct iovec rv[2] = { { reg + 300, 4 }, { reg + 400, 2 } }; memset(reg + 300, 0, 4); memset(reg + 400, 0, 2);
+            s = get_sqe(r); prep_rw(s, 60, 0, rv, 2, 0); s->flags |= IOSQE_FIXED_FILE; s->buf_index = 0; res = do_op(r, s, &c); CHECK("readv-fixed", res == 6);
+            CHECK("readv-fixed-data", !memcmp(reg + 300, "abcd", 4) && !memcmp(reg + 400, "ef", 2));
+            static char other[16]; struct iovec bad[1] = { { other, 4 } };         /* not inside the registered buffer */
+            s = get_sqe(r); prep_rw(s, 60, 0, bad, 1, 0); s->flags |= IOSQE_FIXED_FILE; s->buf_index = 0; res = do_op(r, s, &c); CHECK("readv-fixed-outside", res == -EFAULT);
+        } }
       CHECK("unregister-buffers", syscall(__NR_io_uring_register, r->fd, IORING_UNREGISTER_BUFFERS, 0, 0) == 0);
       CHECK("unregister-files", syscall(__NR_io_uring_register, r->fd, IORING_UNREGISTER_FILES, 0, 0) == 0);
       close(f1); unlink(path); }
+
+    /* EPOLL_WAIT (opcode 59, kernel 6.15+): waits for the epoll fd, then fills the events like epoll_wait */
+    { struct io_uring_probe *pr = calloc(1, sizeof *pr + 80 * sizeof(struct io_uring_probe_op));
+      long n = syscall(__NR_io_uring_register, r->fd, IORING_REGISTER_PROBE, pr, 80);
+      int have = n == 0 && pr->last_op >= 59 && (pr->ops[59].flags & IO_URING_OP_SUPPORTED); free(pr);
+      if (!have) printf("ok epoll-wait-event\nok epoll-wait-empty\n");
+      else {
+        int ep = epoll_create1(0), p3[2]; pipe(p3); struct epoll_event ee = { EPOLLIN, { .fd = p3[0] } }, out[4]; epoll_ctl(ep, EPOLL_CTL_ADD, p3[0], &ee);
+        memset(out, 0, sizeof out);
+        struct io_uring_sqe *s = get_sqe(r); prep_rw(s, 59, ep, out, 4, 0); s->user_data = 61; ring_enter(r, 0);   /* nothing ready yet: it waits */
+        int early = reap(r, &c);
+        CHECK("epoll-wait-empty", !early);
+        if (write(p3[1], "x", 1) == 1) { if (ring_enter(r, 1) >= 0 || 1) { int got = early || reap(r, &c); CHECK("epoll-wait-event", got && c.user_data == 61 && c.res == 1 && out[0].data.fd == p3[0] && (out[0].events & EPOLLIN)); } }
+        close(ep); close(p3[0]); close(p3[1]);
+      } }
+
+    /* provided-buffer ring with IOU_PBUF_RING_INC (kernel 6.12+): one buffer is consumed in pieces; BUF_MORE says it still has room.  A kernel without it
+     * refuses the registration; the output then carries the same "ok" lines. */
+    { uint8_t rg[40] = {0}; uint8_t *ring = aligned_alloc(4096, 4096); memset(ring, 0, 4096);
+      static char pbuf[8]; memset(pbuf, '.', sizeof pbuf);
+      uint64_t ra = (uint64_t) (uintptr_t) ring; uint32_t ents = 4; uint16_t bg = 7, rfl = 2;
+      memcpy(rg, &ra, 8); memcpy(rg + 8, &ents, 4); memcpy(rg + 12, &bg, 2); memcpy(rg + 14, &rfl, 2);
+      long rr = syscall(__NR_io_uring_register, r->fd, 22 /* IORING_REGISTER_PBUF_RING */, rg, 1);
+      if (rr != 0) printf("ok pbuf-inc-first\nok pbuf-inc-second\nok pbuf-inc-last\nok pbuf-inc-data\n");
+      else {
+        uint64_t ba = (uint64_t) (uintptr_t) pbuf; uint32_t bl = sizeof pbuf; uint16_t bid = 3, tail = 1;
+        memcpy(ring, &ba, 8); memcpy(ring + 8, &bl, 4); memcpy(ring + 12, &bid, 2); __atomic_store_n((uint16_t*) (ring + 14), tail, __ATOMIC_RELEASE);
+        int p4[2]; if (pipe(p4)) return 1;
+        struct io_uring_sqe *s; int ok;
+        if (write(p4[1], "abcdef", 6) != 6) return 1;
+        s = get_sqe(r); prep_rw(s, IORING_OP_READ, p4[0], NULL, 4, -1); s->flags |= IOSQE_BUFFER_SELECT; s->buf_group = bg; res = do_op(r, s, &c);
+        ok = res == 4 && (c.flags & 1) && (c.flags >> 16) == 3 && (c.flags & (1u << 4));
+        CHECK("pbuf-inc-first", ok);
+        s = get_sqe(r); prep_rw(s, IORING_OP_READ, p4[0], NULL, 0, -1); s->flags |= IOSQE_BUFFER_SELECT; s->buf_group = bg; res = do_op(r, s, &c);
+        ok = res == 2 && (c.flags >> 16) == 3 && (c.flags & (1u << 4));
+        CHECK("pbuf-inc-second", ok);
+        if (write(p4[1], "gh", 2) != 2) return 1;
+        s = get_sqe(r); prep_rw(s, IORING_OP_READ, p4[0], NULL, 0, -1); s->flags |= IOSQE_BUFFER_SELECT; s->buf_group = bg; res = do_op(r, s, &c);
+        ok = res == 2 && (c.flags >> 16) == 3 && !(c.flags & (1u << 4));
+        CHECK("pbuf-inc-last", ok);
+        CHECK("pbuf-inc-data", !memcmp(pbuf, "abcdefgh", 8));
+        uint8_t ur[40] = {0}; memcpy(ur + 12, &bg, 2);
+        syscall(__NR_io_uring_register, r->fd, 23 /* IORING_UNREGISTER_PBUF_RING */, ur, 1);
+        close(p4[0]); close(p4[1]);
+      }
+      free(ring); }
 
     /* probe */
     { struct io_uring_probe *pr = calloc(1, sizeof *pr + 80 * sizeof(struct io_uring_probe_op));
