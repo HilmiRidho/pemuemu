@@ -1,0 +1,1753 @@
+diff -ruN a/README.md b/README.md
+--- a/README.md	2026-12-05 03:21:40.000000000 +0700
++++ b/README.md	2026-12-05 10:09:15.827839331 +0700
+@@ -93,7 +93,7 @@
+ - System V IPC and POSIX shared memory without host support: `/dev/shm` is a per-session directory, and `shm*`, `sem*`, `msg*` have their own key space per session. This works on hosts that block SysV IPC (Android), with or without a rootfs.
+   Temporary files go to `$PEMU_TMPDIR`, else `~/.pemu/tmp`; on flash storage prefer a tmpfs.
+ - FUSE servers inside the guest, including AppImage (see *FUSE and AppImage*).
+-- `io_uring`, emulated by pemu (`src/guest/x86_64/linux/uring.inc.h`): the host kernel is never asked for a ring, so it works inside a rootfs (an `OPENAT`, `STATX`, `UNLINKAT` ... of the ring resolves its paths through the rootfs like the plain system call, bind mounts and fake root included) and on hosts that block it (Android). Implemented: files, sockets and path operations, `poll`, timeouts and link timeouts, links / `IO_DRAIN` / `CQE_SKIP_SUCCESS`, multishot accept / recv / read / poll / timeout, cancel, provided buffers, registered files and buffers, direct descriptors, eventfd, personalities, restrictions, probe, `EXT_ARG` waits, `SQE128` / `CQE32`, `NO_MMAP`, the CQ overflow list. Not implemented (reported like a kernel without the feature, absent from the probe): `SQPOLL`, `URING_CMD`, zero-copy receive, `WAITID`, futex operations, BPF filters, ring resizing. There is no worker thread: an operation that cannot be tested for readiness and may block (opening a FIFO, a `connect` to a silent host) blocks `io_uring_enter`, and waiting requests complete when the program enters the ring, not while it only spins on the CQ ring in memory.
++- `io_uring`, emulated by pemu (`src/guest/x86_64/linux/uring.inc.h`): the host kernel is never asked for a ring, so it works inside a rootfs (an `OPENAT`, `STATX`, `UNLINKAT` ... of the ring resolves its paths through the rootfs like the plain system call, bind mounts and fake root included) and on hosts that block it (Android). Implemented: files, sockets and path operations, `poll`, timeouts and link timeouts, links / `IO_DRAIN` / `CQE_SKIP_SUCCESS`, multishot accept / recv / read / poll / timeout, cancel, provided buffers, registered files and buffers, direct descriptors, eventfd, personalities, restrictions, probe, `EXT_ARG` waits, `SQE128` / `CQE32`, `NO_MMAP`, the CQ overflow list, `SQPOLL`, `URING_CMD` on sockets (`SIOCINQ` / `SIOCOUTQ`, `getsockopt`, `setsockopt`, `getsockname`), `WAITID`, `FUTEX_WAIT` / `WAKE` / `WAITV`, per-ring BPF filters and ring resizing. Waiting requests complete without the program entering the ring (a service thread of pemu runs them; `DEFER_TASKRUN` rings complete in `io_uring_enter`, as on Linux), and an operation that has to block (an `IOSQE_ASYNC` open of a FIFO, a connect to a full backlog, a futex wait) gets a worker thread, so `io_uring_enter` does not block on it. These threads show up in `/proc/<pid>/task`. Not implemented (reported like a kernel without the feature): zero-copy receive (it takes a hardware receive queue of a network card), `URING_CMD` on other files (NVMe passthrough) and socket TX timestamps, task-wide BPF filters, `EPOLL_WAIT`, `READV_FIXED` / `WRITEV_FIXED`, `MSG_RING` descriptor passing, NAPI, `CQE_MIXED` / `SQE_MIXED`. A process that only received a ring descriptor (`SCM_RIGHTS`, which recent kernels refuse for rings) can map the rings but not enter them.
+ 
+ ## Root filesystem images
+ 
+diff -ruN a/docs/ARCHITECTURE.md b/docs/ARCHITECTURE.md
+--- a/docs/ARCHITECTURE.md	2026-12-05 03:21:40.000000000 +0700
++++ b/docs/ARCHITECTURE.md	2026-12-05 10:09:15.827999596 +0700
+@@ -81,7 +81,7 @@
+ - Host call: `hs(HOP_<name>, ...)` (or `core_call*`, `host_syscall_e`), named after the Linux syscall, never `SYS_<name>` or a number. Run `python3 tools/gen_hop.py` to register it (`build.sh` fails when stale). A syscall missing from old libc headers and with one number on all architectures goes into `FALLBACK` in `tools/gen_hop.py`.
+ - Arch-neutral behaviour (paths, rootfs, ids, sockets): `src/proot/`. Refusals: `src/proot/deny.inc.h`.
+ - Guest numbers and argument conventions: `src/guest/x86_64/linux/syscall.inc.h`; regenerate `sysnames.inc.h` with `python3 tools/gen_sysnames.py`.
+-- io_uring (`src/guest/x86_64/linux/uring.inc.h`): emulated in userspace, the host kernel is never asked for a ring. The ring is a memfd with the kernel's layout that pemu and the guest map (`mmap` of the ring fd is redirected to `IORING_OFF_*` parts of it, `ur_mmap`); `io_uring_enter` copies each SQE and runs it by building the equivalent guest system call and calling `gsys_body()`, so rootfs path translation, binds, fake root and image fds apply to a ring operation exactly as to the plain call. Operations that could block are tested with `poll` first and wait as requests of the ring (poll / timer / retry), run again at the next `io_uring_enter`; there is no worker thread. `--no-uring` answers `ENOSYS`, `--host-uring` keeps the old pass-through (no rootfs only). Tests: `tests/integration/uring.sh` (`tests/guests/uring_guest.c`, `uring_ops.c`).
++- io_uring (`src/guest/x86_64/linux/uring.inc.h`): emulated in userspace, the host kernel is never asked for a ring. The ring is a memfd with the kernel's layout that pemu and the guest map (`mmap` of the ring fd is redirected to `IORING_OFF_*` parts of it, `ur_mmap`); `io_uring_enter` copies each SQE and runs it by building the equivalent guest system call and calling `gsys_body()`, so rootfs path translation, binds, fake root and image fds apply to a ring operation exactly as to the plain call. Operations that could block are tested with `poll` first and wait as requests of the ring (poll / timer / retry), run again at the next `io_uring_enter` or by the service thread. Threads (`uring_async.inc.h`), made only when needed, with guest signals blocked: one service thread per process runs ready requests of rings that are not `DEFER_TASKRUN` and consumes `SQPOLL` submission queues; one worker per operation that has to block in a system call, interrupted with `SIGSYS` to cancel. Every access to a ring holds its lock; `fork` takes all of them (`ur_fork_prepare`), and the child drops the requests in flight. The wake-up pipes are checked by inode before use, since the guest may close any descriptor. Futex, `waitid`, socket commands, BPF filters and ring resizing are in `uring_ext.inc.h`. `--no-uring` answers `ENOSYS`, `--host-uring` keeps the old pass-through (no rootfs only). Tests: `tests/integration/uring.sh` (`tests/guests/uring_guest.c`, `uring_ops.c`, `uring_async.c`).
+ - Image rootfs (`NAME.img`, ext2): arch-neutral code is `extfs`, `image_vfs`, `tar`, `image_rootfs`, `image_notify`; guest syscalls on image paths/fds and `mmap` are `src/guest/x86_64/linux/image_syscalls.inc.h` (called first by `core_sys`). The sub-commands are in `subcmd.inc.h`.
+ - `pemu resize` = `img_resize` in `extfs.inc.h`, under the session lock and journaled (`img_jr_*`); design notes are in the header comments of `extfs.inc.h`. Tests: `tests/unit/test_extfs_resize.c`.
+ - Tests: unit in `tests/unit/`, end to end in `tests/integration/` with a guest in `tests/guests/`.
+diff -ruN a/host/hop.h b/host/hop.h
+--- a/host/hop.h	2026-12-05 03:21:40.000000000 +0700
++++ b/host/hop.h	2026-12-05 10:09:15.828128603 +0700
+@@ -430,12 +430,12 @@
+ #endif
+ #endif
+ 
+-#ifdef SYS_futex_waitv
+ #ifdef PEMU_HOP_SCRAMBLE
+ #define HOP_futex_waitv (PEMU_HOP_BASE + 52)
+-#else
++#elif defined(SYS_futex_waitv)
+ #define HOP_futex_waitv SYS_futex_waitv
+-#endif
++#else
++#define HOP_futex_waitv 449      /* the host's headers predate it */
+ #endif
+ 
+ #ifdef SYS_futex_wake
+@@ -2219,6 +2219,8 @@
+ #endif
+ #ifdef SYS_futex_waitv
+     [52] = SYS_futex_waitv,
++#else
++    [52] = 449,
+ #endif
+ #ifdef SYS_futex_wake
+     [53] = SYS_futex_wake,
+diff -ruN a/src/guest/x86_64/linux/syscall.inc.h b/src/guest/x86_64/linux/syscall.inc.h
+--- a/src/guest/x86_64/linux/syscall.inc.h	2026-12-05 03:21:40.000000000 +0700
++++ b/src/guest/x86_64/linux/syscall.inc.h	2026-12-05 10:09:15.828395559 +0700
+@@ -320,7 +320,7 @@
+     case 59: return do_execve((const char*) a0, (char**) a1, (char**) a2);
+     case 9:
+         if (a3 & 0x40 /*MAP_32BIT*/ && !a0) return mmap32(a1, a2, a3 & ~0x40UL & ~(u64) MAP_FIXED, a4, a5);
+-        if (ur_any && !(a3 & 0x20 /*MAP_ANONYMOUS*/) && ur_mmap(a0, a1, a2, a3, a4, a5, &r)) return r;          /* the rings of an emulated io_uring (uring.inc.h) */
++        if ((ur_any || !ur_mode) && !(a3 & 0x20 /*MAP_ANONYMOUS*/) && ur_mmap(a0, a1, a2, a3, a4, a5, &r)) return r;          /* the rings of an emulated io_uring (uring.inc.h) */
+         r = hs(HOP_mmap, (long) a0, (long) a1, (long) a2, (long)(a3 & ~0x40UL), (long) a4, (long) a5);
+         if (r >= 0 && (a3 & 0x10 /*MAP_FIXED*/) && sv_mine) sysv_unmapped((u64) r, a1);          /* it replaced what was there: System V attachments included (shm.inc.h) */
+         return r;
+@@ -383,6 +383,7 @@
+         if (n == 426) return ur_enter(a0, a1, a2, a3, a4, a5);
+         return ur_register(a0, a1, a2, a3);
+     default:
++        if (ur_any && (n == 105 || n == 106 || n == 113 || n == 114 || n == 116 || n == 117 || n == 119 || n == 122 || n == 123)) ur_creds_changed();   /* set*id */
+         nr = pass_nr(n);
+         if (nr >= 0) return hs(nr, (long) a0, (long) a1, (long) a2, (long) a3, (long) a4, (long) a5);
+         log_unsupported(n, a0, a1);
+diff -ruN a/src/guest/x86_64/linux/uring.inc.h b/src/guest/x86_64/linux/uring.inc.h
+--- a/src/guest/x86_64/linux/uring.inc.h	2026-12-05 03:21:40.000000000 +0700
++++ b/src/guest/x86_64/linux/uring.inc.h	2026-12-05 10:40:02.204650653 +0700
+@@ -12,19 +12,20 @@
+  *     system call and calling gsys_body() with it.  Every translation pemu has - rootfs paths, binds, fake root, image rootfs fds, sockets, seccomp-free policy table -
+  *     therefore applies to a ring operation exactly as to the plain system call.  (The guest's own seccomp filter is not consulted: the kernel does not either.)
+  *   - Operations that could block (pipes, sockets, ttys: anything that is not a regular file) are first tested with poll(); when not ready they wait as a request of
+- *     the ring (poll, timer or retry state) and run when io_uring_enter next looks, which it does on every call and in a wait loop (ppoll over all waiting fds,
+- *     next timer, the caller's timeout, a signal -> EINTR).  Nothing runs behind the guest's back: there is no worker thread.
++ *     the ring (poll, timer or retry state) and run when io_uring_enter next looks (on every call and in a wait loop: ppoll over all waiting fds, next timer,
++ *     the caller's timeout, a signal -> EINTR) - or when the service thread sees them ready; an operation that has to block in a system call gets a worker
++ *     thread (both in uring_async.inc.h).
+  *   - Links (IO_LINK / IO_HARDLINK), IO_DRAIN, CQE_SKIP_SUCCESS, LINK_TIMEOUT, multishot accept / recv / read / poll / timeout, ASYNC_CANCEL, timeouts with a completion
+  *     count, provided buffers (legacy and ring), registered files and buffers, direct descriptors (file_index), eventfd, personalities, restrictions, probe,
+- *     registered ring fds, EXT_ARG waits, SQE128 / CQE32, NO_MMAP, R_DISABLED, CQ overflow list (IORING_FEAT_NODROP) are implemented.
++ *     registered ring fds, EXT_ARG waits, SQE128 / CQE32, NO_MMAP, R_DISABLED, CQ overflow list (IORING_FEAT_NODROP) are implemented, as are SQPOLL, URING_CMD
++ *     on sockets, WAITID, FUTEX_WAIT / WAKE / WAITV, per-ring BPF filters and ring resizing (the last four in uring_ext.inc.h).
+  *
+  * Not implemented (answered like a kernel without the feature, and left out of IORING_REGISTER_PROBE so a program falls back):
+- *   - SQPOLL (EPERM, as for an unprivileged process of an old kernel), SQ_AFF, REGISTERED_FD_ONLY, CQE_MIXED / SQE_MIXED / SQ_REWIND, IORING_OP_URING_CMD*, NOP128,
+- *     zero-copy receive (RECV_ZC, zcrx), WAITID, FUTEX_*, READV_FIXED / WRITEV_FIXED, SEND_FD of MSG_RING, NAPI, BPF filters, resizing rings, memory regions.
+- *   - Real asynchrony: an operation that cannot be tested for readiness and may block (open of a FIFO, a blocking connect to a silent host, a write larger than the room of
+- *     a pipe) blocks io_uring_enter, where the kernel would hand it to a worker thread.  Completions of waiting operations appear when the program enters the ring (any
+- *     io_uring_enter, with or without GETEVENTS) or waits in it, not while it only spins on the CQ ring in memory.
+- *   - Polling the ring fd with poll / epoll (a memfd is always readable); the ring state after fork() is a snapshot (registered resources are per process).
++ *   - zero-copy receive (RECV_ZC, zcrx: it takes a hardware receive queue of a network card), URING_CMD on files other than sockets (NVMe passthrough) and
++ *     SOCKET_URING_OP_TX_TIMESTAMP, REGISTERED_FD_ONLY, CQE_MIXED / SQE_MIXED / SQ_REWIND, NOP128, EPOLL_WAIT, READV_FIXED / WRITEV_FIXED, SEND_FD of MSG_RING,
++ *     NAPI, memory regions, task-wide (fd -1) restrictions and BPF filters, a BPF payload for CONNECT.
++ *   - Polling the ring fd with poll / epoll (a memfd is always readable).  After fork() the child keeps the ring but not the requests in flight; registered
++ *     resources are per process.  A process that only received the ring fd (SCM_RIGHTS) can map the rings, not enter them.
+  *
+  * Switches: --no-uring answers ENOSYS (programs fall back to plain system calls), --host-uring keeps the old behaviour (pass through without a rootfs, ENOSYS inside one). */
+ #ifndef PEMU_URING_H
+@@ -62,7 +63,7 @@
+ #define UR_SETUP_SQE_MIXED (1u << 19)
+ #define UR_SETUP_SQ_REWIND (1u << 20)
+ #define UR_SETUP_ALL ((1u << 21) - 1)
+-#define UR_SETUP_UNSUPPORTED (UR_SETUP_SQPOLL | UR_SETUP_SQ_AFF | UR_SETUP_REGISTERED_FD_ONLY | UR_SETUP_CQE_MIXED | UR_SETUP_SQE_MIXED | UR_SETUP_SQ_REWIND)
++#define UR_SETUP_UNSUPPORTED (UR_SETUP_REGISTERED_FD_ONLY | UR_SETUP_CQE_MIXED | UR_SETUP_SQE_MIXED | UR_SETUP_SQ_REWIND)
+ 
+ #define UR_FEAT_SINGLE_MMAP (1u << 0)
+ #define UR_FEAT_NODROP (1u << 1)
+@@ -223,6 +224,8 @@
+ #define UR_UNREG_NAPI 28
+ #define UR_REG_CLOCK 29
+ #define UR_REG_CLONE_BUFFERS 30
++#define UR_REG_RESIZE_RINGS 33
++#define UR_REG_BPF_FILTER 37
+ #define UR_REG_LAST 40
+ #define UR_REG_USE_REGISTERED_RING (1u << 31)
+ 
+@@ -252,7 +255,7 @@
+ #define UR_MAXREGRING 16
+ #define UR_RETRY_NS 2000000LL                        /* a request that cannot be armed on a descriptor is tried again at this pace */
+ 
+-enum { URS_POLL = 1, URS_TIMER, URS_RETRY, URS_HOLD, URS_DEAD };   /* state of a request that has not completed: waits for fd events / a deadline / tries again / waits for its chain or a drain */
++enum { URS_POLL = 1, URS_TIMER, URS_RETRY, URS_HOLD, URS_DEAD, URS_WORK };   /* state of a request that has not completed: waits for fd events / a deadline / tries again / waits for its chain or a drain / is with a worker thread */
+ 
+ /* a request: one SQE in flight.  sqe holds the snapshot of the 64 / 128 bytes the program wrote. */
+ struct ur_req {
+@@ -274,6 +277,8 @@
+     u8 wake;                                          /* why it runs again (UR_WAKE_*) */
+     u16 rev;                                          /* URS_POLL: the events that woke it */
+     u32 svc;                                          /* POLL_ADD multishot: the io_uring_enter generation that last posted for it */
++    struct ur_job *job;                               /* URS_WORK: the worker (uring_async.inc.h) */
++    u64 how[8];                                       /* OPENAT2: struct open_how as it was at submission (ur_prep_how) */
+     u8 sqe[128];
+ };
+ 
+@@ -287,6 +292,9 @@
+ struct ur_ovf { struct ur_ovf *next; u64 ud; s32 res; u32 fl; };
+ struct ur_pbm { struct ur_pbm *next; u16 bgid; int fd; u8 *mem; size_t len; };   /* IORING_REGISTER_PBUF_RING with IOU_PBUF_RING_MMAP: the memfd the program maps (ur_mmap) */
+ 
++/* a pipe that wakes a thread sleeping in ppoll */
++struct ur_wake { int fd[2]; u64 dev, ino; };
++
+ struct ur {
+     int used; u64 dev, ino;                           /* identity of the ring fd (a memfd inode) */
+     int fd;                                           /* the fd of the memfd as the program got it (informational) */
+@@ -313,12 +321,16 @@
+     int clock;                                        /* IORING_REGISTER_CLOCK: CLOCK_MONOTONIC (1) or CLOCK_BOOTTIME (7) */
+     CPU *cx;                                          /* scratch CPU the operations run on (only its registers are used) */
+     u32 wake;                                         /* bumped by whoever posts a CQE */
+-    volatile int waiters;                             /* threads blocked in io_uring_enter (ppoll on wfd) */
+-    int wfd;                                          /* eventfd: wakes those waiters when something changes (a CQE, a new waiting request) */
++    volatile int waiters;                             /* threads blocked in io_uring_enter (ppoll on wk) */
++    struct ur_wake wk;                                /* wakes those waiters when something changes (a CQE, a new waiting request) */
+     u32 gen;                                          /* io_uring_enter calls so far: multishot POLL_ADD posts once per call */
+     u8 insubmit, in_rel;
+-    u32 iowq[2];                                      /* IORING_REGISTER_IOWQ_MAX_WORKERS: bounded / unbounded (remembered, there are no workers) */
++    u32 iowq[2];                                      /* IORING_REGISTER_IOWQ_MAX_WORKERS: bounded / unbounded (remembered only: a worker is made per blocking operation, UR_MAXJOBS) */
+     struct ur_pbm *pbm;                               /* rings of provided buffers that pemu allocated for the program */
++    u64 map_base;                                     /* where the current rings start in the memfd (IORING_REGISTER_RESIZE_RINGS appends new ones) */
++    s64 sq_idle, sq_idle_dl;                          /* SQPOLL: sq_thread_idle in ns, when the ring counts as idle */
++    u8 foreign;                                       /* SQPOLL ring inherited by fork(): the parent's thread consumes its SQ */
++    struct ur_bpf *bpf;                               /* IORING_REGISTER_BPF_FILTER (uring_ext.inc.h) */
+ };
+ 
+ static struct ur ur_t[UR_MAXRINGS];
+@@ -351,6 +363,30 @@
+     return gsys_body(c, &noset);
+ }
+ 
++/* The program can close any descriptor (a daemon closes them all) and get the number back for a file of its own, so before pemu touches a wake-up pipe it
++ * makes sure the descriptor is still that pipe.  (A pipe, not an eventfd, because every pipe has an inode of its own.) */
++static int ur_hfd(int fd);
++static int ur_wake_ours(const struct ur_wake *w, int end) {
++    struct stat st;
++    return w->fd[end] >= 0 && hs(HOP_fstat, w->fd[end], (long) &st, 0, 0, 0, 0) >= 0 && (u64) st.st_ino == w->ino && (u64) st.st_dev == w->dev;
++}
++static int ur_wake_ok(const struct ur_wake *w) { return ur_wake_ours(w, 0) && ur_wake_ours(w, 1); }
++static void ur_wake_close(struct ur_wake *w) {              /* closing the write end also wakes a thread still polling the pipe */
++    for (int i = 1; i >= 0; i--) { if (ur_wake_ours(w, i)) hs(HOP_close, w->fd[i], 0, 0, 0, 0, 0); w->fd[i] = -1; }
++}
++static long ur_wake_make(struct ur_wake *w) {               /* 0: w is usable (made anew if need be) */
++    int p[2]; struct stat st; long e;
++    if (ur_wake_ok(w)) return 0;
++    ur_wake_close(w);
++    if ((e = hs(HOP_pipe2, (long) p, O_NONBLOCK | O_CLOEXEC, 0, 0, 0, 0)) < 0) return e;
++    p[0] = ur_hfd(p[0]); p[1] = ur_hfd(p[1]);
++    if ((e = hs(HOP_fstat, p[0], (long) &st, 0, 0, 0, 0)) < 0) { hs(HOP_close, p[0], 0, 0, 0, 0, 0); hs(HOP_close, p[1], 0, 0, 0, 0, 0); return e; }
++    w->dev = (u64) st.st_dev; w->ino = (u64) st.st_ino; w->fd[0] = p[0]; w->fd[1] = p[1];
++    return 0;
++}
++static void ur_wake_signal(const struct ur_wake *w) { if (ur_wake_ok(w)) { u8 one = 1; hs(HOP_write, w->fd[1], (long) &one, 1, 0, 0, 0); } }
++static void ur_wake_drain(const struct ur_wake *w) { if (ur_wake_ours(w, 0)) { u8 b[64]; hs(HOP_read, w->fd[0], (long) b, sizeof b, 0, 0, 0); } }
++
+ /* ---- completion queue */
+ static void ur_cqe_write(struct ur *r, u32 tail, u64 ud, s32 res, u32 fl) {
+     u8 *e = r->rings + UR_RING_CQES + (size_t) (tail & r->cq_mask) * r->cqe_size;
+@@ -369,7 +405,7 @@
+ }
+ /* wake whoever sleeps in io_uring_enter on this ring (another guest thread): something changed that its poll set or its CQ count does not know yet */
+ static void ur_poke(struct ur *r) {
+-    if (r->wfd > 0 && __atomic_load_n(&r->waiters, __ATOMIC_SEQ_CST)) { u64 one = 1; hs(HOP_write, r->wfd, (long) &one, 8, 0, 0, 0); }
++    if (__atomic_load_n(&r->waiters, __ATOMIC_SEQ_CST)) ur_wake_signal(&r->wk);
+ }
+ static void ur_put(struct ur *r, u64 ud, s32 res, u32 fl) {
+     ur_flush_ovf(r);
+@@ -513,11 +549,13 @@
+ static void ur_reap_dead(struct ur *r) {
+     while (r->dead) { struct ur_req *q = r->dead; r->dead = q->next; free(q); }
+ }
++static void ur_svc_poke(void);
+ static void ur_pend_add(struct ur *r, struct ur_req *q) {
+     q->next = NULL;
+     if (r->pend_tail) r->pend_tail->next = q; else r->pend = q;
+     r->pend_tail = q;
+     ur_poke(r);
++    ur_svc_poke();
+ }
+ static void ur_pend_del(struct ur *r, struct ur_req *q) {
+     struct ur_req *p = NULL, *x = r->pend;
+@@ -530,9 +568,13 @@
+ 
+ /* ---- release everything a ring owns */
+ static void ur_free_reqs(struct ur_req *q) { while (q) { struct ur_req *n = q->next; free(q); q = n; } }
++static void ur_job_orphan(struct ur_req *q);
++static void ur_bpf_free(struct ur *r);
+ static void ur_destroy(struct ur *r) {
+     if (!r->used) return;
+     ur_lock(r);
++    for (struct ur_req *q = r->pend; q; q = q->next) if (q->job) ur_job_orphan(q);
++    ur_bpf_free(r);
+     ur_free_reqs(r->pend); ur_free_reqs(r->hold); ur_free_reqs(r->dead);
+     r->pend = r->pend_tail = r->hold = r->hold_tail = r->dead = NULL;
+     while (r->ovf) { struct ur_ovf *o = r->ovf; r->ovf = o->next; free(o); }
+@@ -541,9 +583,10 @@
+     ur_bgs_free(r);
+     while (r->pbm) { struct ur_pbm *m = r->pbm; r->pbm = m->next; if (m->mem) hs(HOP_munmap, (long) m->mem, (long) m->len, 0, 0, 0, 0); hs(HOP_close, m->fd, 0, 0, 0, 0, 0); free(m); }
+     if (r->evfd >= 0) { ur_close_fd(r, r->evfd); r->evfd = -1; }
+-    if (r->wfd >= 0) { hs(HOP_close, r->wfd, 0, 0, 0, 0, 0); r->wfd = -1; }
++    ur_wake_close(&r->wk);
+     if (r->own_map && r->rings) hs(HOP_munmap, (long) r->rings, (long) (r->sqes_off + r->sqes_len), 0, 0, 0, 0);
+     free(r->cx);
++    r->cx = NULL;
+     for (int i = 0; i < UR_MAXREGRING; i++) if (ur_regring[i] == r) ur_regring[i] = NULL;
+     r->rings = r->sqes = NULL; r->used = 0;
+     ur_unlock(r);
+@@ -592,13 +635,39 @@
+     return (int) h;
+ }
+ 
++/* ---- the layout of the rings, and the offsets io_uring_params reports for it */
++struct ur_layout { size_t arr_off, rings_len, sqes_len; u32 sqe_sz, cqe_sz; };
++static struct ur_layout ur_layout(u32 flags, u32 sqn, u32 cqn) {
++    struct ur_layout l;
++    l.sqe_sz = (flags & UR_SETUP_SQE128) ? 128 : 64; l.cqe_sz = (flags & UR_SETUP_CQE32) ? 32 : 16;
++    l.arr_off = (UR_RING_CQES + (size_t) cqn * l.cqe_sz + 63) & ~(size_t) 63;
++    l.rings_len = ur_pg((flags & UR_SETUP_NO_SQARRAY) ? l.arr_off : l.arr_off + (size_t) sqn * 4);
++    l.sqes_len = ur_pg((size_t) sqn * l.sqe_sz);
++    return l;
++}
++static void ur_offsets(u8 *pp, u32 flags, size_t arr_off) {          /* io_sqring_offsets at 40, io_cqring_offsets at 80 */
++    u32 *so = (u32*) (pp + 40), *co = (u32*) (pp + 80);
++    so[0] = UR_RING_HEAD_SQ; so[1] = UR_RING_TAIL_SQ; so[2] = UR_RING_SQ_MASK; so[3] = UR_RING_SQ_ENTRIES; so[4] = UR_RING_SQ_FLAGS; so[5] = UR_RING_SQ_DROPPED;
++    so[6] = (flags & UR_SETUP_NO_SQARRAY) ? 0 : (u32) arr_off; so[7] = 0;
++    co[0] = UR_RING_HEAD_CQ; co[1] = UR_RING_TAIL_CQ; co[2] = UR_RING_CQ_MASK; co[3] = UR_RING_CQ_ENTRIES; co[4] = UR_RING_CQ_OVERFLOW; co[5] = UR_RING_CQES; co[6] = UR_RING_CQ_FLAGS; co[7] = 0;
++}
++/* a note in the memfd (a free part of the first ring page) with which a process that has no state of this ring can still map it (ur_mmap_foreign) */
++#define UR_NOTE_OFF 288
++#define UR_NOTE_MAGIC 0x31676e7272756d70ULL           /* "pmurrng1" */
++static void ur_note(long fd, u64 base, u64 rings_len, u64 sqes_len) {
++    u64 n[4] = { UR_NOTE_MAGIC, base, rings_len, sqes_len };
++    hs(HOP_pwrite64, fd, (long) n, sizeof n, UR_NOTE_OFF, 0, 0);
++}
++
+ /* ---- io_uring_setup */
++static void ur_svc_kick(void);
+ static long ur_setup(u32 entries, u8 *pp) {
+     if (!pp) return -EFAULT;
+     u8 pr[120]; memcpy(pr, pp, sizeof pr);
+     u32 flags = *(u32*) (pr + 8);
+     if (flags & ~UR_SETUP_ALL) return -EINVAL;
+-    if (flags & UR_SETUP_SQPOLL) return -EPERM;                 /* an unprivileged process of an old kernel */
++    if ((flags & UR_SETUP_SQ_AFF) && !(flags & UR_SETUP_SQPOLL)) return -EINVAL;
++    if ((flags & UR_SETUP_SQPOLL) && (flags & (UR_SETUP_COOP_TASKRUN | UR_SETUP_TASKRUN_FLAG | UR_SETUP_DEFER_TASKRUN))) return -EINVAL;
+     if (flags & UR_SETUP_UNSUPPORTED) return -EINVAL;
+     if ((flags & UR_SETUP_DEFER_TASKRUN) && !(flags & UR_SETUP_SINGLE_ISSUER)) return -EINVAL;
+     if (*(u32*) (pr + 28) || *(u32*) (pr + 32) || *(u32*) (pr + 36)) return -EINVAL;      /* resv */
+@@ -612,10 +681,9 @@
+         cqn = ur_pow2(cqn);
+         if (cqn < sqn) return -EINVAL;
+     } else cqn = sqn * 2;
+-    u32 sqe_sz = (flags & UR_SETUP_SQE128) ? 128 : 64, cqe_sz = (flags & UR_SETUP_CQE32) ? 32 : 16;
+-    size_t cqes_off = UR_RING_CQES, arr_off = (cqes_off + (size_t) cqn * cqe_sz + 63) & ~(size_t) 63;
+-    size_t ring_end = (flags & UR_SETUP_NO_SQARRAY) ? arr_off : arr_off + (size_t) sqn * 4;
+-    size_t rings_len = ur_pg(ring_end), sqes_len = ur_pg((size_t) sqn * sqe_sz), total = rings_len + sqes_len;
++    struct ur_layout l = ur_layout(flags, sqn, cqn);
++    u32 sqe_sz = l.sqe_sz, cqe_sz = l.cqe_sz;
++    size_t arr_off = l.arr_off, rings_len = l.rings_len, sqes_len = l.sqes_len, total = rings_len + sqes_len;
+     u64 nm_rings = *(u64*) (pr + 80 + 32), nm_sqes = *(u64*) (pr + 40 + 32);       /* cq_off.user_addr, sq_off.user_addr (NO_MMAP) */
+     if ((flags & UR_SETUP_NO_MMAP) && (!nm_rings || !nm_sqes || (nm_rings | nm_sqes) & (UR_PAGE - 1))) return -EFAULT;
+ 
+@@ -634,13 +702,14 @@
+     if (mfd < 0) { r->used = 0; return mfd; }
+     size_t msz = (flags & UR_SETUP_NO_MMAP) ? UR_PAGE : total;
+     if ((e = hs(HOP_ftruncate, mfd, (long) msz, 0, 0, 0, 0)) < 0) goto fail;
+-    hs(HOP_fcntl, mfd, 1033 /* F_ADD_SEALS */, 2 | 4 | 1 /* SHRINK | GROW | SEAL */, 0, 0, 0);
++    hs(HOP_fcntl, mfd, 1033 /* F_ADD_SEALS */, 2 | 1 /* SHRINK | SEAL: growing is how a resize adds rings */, 0, 0, 0);
+     struct stat st;
+     if ((e = hs(HOP_fstat, mfd, (long) &st, 0, 0, 0, 0)) < 0) goto fail;
+     r->cx = calloc(1, sizeof(CPU));
+-    int wfd = (int) hs(HOP_eventfd2, 0, O_NONBLOCK | O_CLOEXEC, 0, 0, 0, 0);
+-    if (!r->cx || wfd < 0) { e = r->cx ? wfd : -ENOMEM; goto fail; }
+-    r->wfd = ur_hfd(wfd); r->evfd = -1; r->fd = (int) mfd;
++    r->wk.fd[0] = r->wk.fd[1] = -1;
++    e = r->cx ? ur_wake_make(&r->wk) : -ENOMEM;
++    if (e < 0) goto fail;
++    r->evfd = -1; r->fd = (int) mfd;
+     if (flags & UR_SETUP_NO_MMAP) { r->rings = (u8*) nm_rings; r->sqes = (u8*) nm_sqes; r->own_map = 0; }
+     else {
+         long m = hs(HOP_mmap, 0, (long) total, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+@@ -651,7 +720,12 @@
+     r->flags = flags; r->sq_entries = sqn; r->cq_entries = cqn; r->sq_mask = sqn - 1; r->cq_mask = cqn - 1; r->sqe_size = sqe_sz; r->cqe_size = cqe_sz;
+     r->no_sqarray = !!(flags & UR_SETUP_NO_SQARRAY);
+     r->sq_array = r->no_sqarray ? NULL : (u32*) (r->rings + arr_off);
+-    r->enabled = !(flags & UR_SETUP_R_DISABLED); r->clock = 1;
++    r->enabled = !(flags & UR_SETUP_R_DISABLED); r->clock = 1; r->gen = 1;
++    if (flags & UR_SETUP_SQPOLL) {
++        u32 idle = *(u32*) (pr + 16);
++        r->sq_idle = (idle ? idle : 1000) * 1000000LL; r->sq_idle_dl = ur_mono() + r->sq_idle;
++    }
++    if (!(flags & UR_SETUP_NO_MMAP)) ur_note(mfd, 0, rings_len, sqes_len);
+     *ur_w(r, UR_RING_SQ_MASK) = sqn - 1; *ur_w(r, UR_RING_CQ_MASK) = cqn - 1;
+     *ur_w(r, UR_RING_SQ_ENTRIES) = sqn; *ur_w(r, UR_RING_CQ_ENTRIES) = cqn;
+     r->dev = (u64) st.st_dev; r->ino = (u64) st.st_ino;
+@@ -662,18 +736,16 @@
+              | UR_FEAT_MIN_TIMEOUT | UR_FEAT_NO_IOWAIT;
+     memset(pp, 0, 120);
+     *(u32*) (pp + 0) = sqn; *(u32*) (pp + 4) = cqn; *(u32*) (pp + 8) = flags; *(u32*) (pp + 20) = feat;
+-    u32 *so = (u32*) (pp + 40), *co = (u32*) (pp + 80);              /* io_sqring_offsets, io_cqring_offsets */
+-    so[0] = UR_RING_HEAD_SQ; so[1] = UR_RING_TAIL_SQ; so[2] = UR_RING_SQ_MASK; so[3] = UR_RING_SQ_ENTRIES; so[4] = UR_RING_SQ_FLAGS; so[5] = UR_RING_SQ_DROPPED;
+-    so[6] = r->no_sqarray ? 0 : (u32) arr_off; *(u64*) (pp + 40 + 32) = nm_sqes;
+-    co[0] = UR_RING_HEAD_CQ; co[1] = UR_RING_TAIL_CQ; co[2] = UR_RING_CQ_MASK; co[3] = UR_RING_CQ_ENTRIES; co[4] = UR_RING_CQ_OVERFLOW; co[5] = UR_RING_CQES; co[6] = UR_RING_CQ_FLAGS;
+-    *(u64*) (pp + 80 + 32) = nm_rings;
++    ur_offsets(pp, flags, arr_off);
++    *(u64*) (pp + 40 + 32) = nm_sqes; *(u64*) (pp + 80 + 32) = nm_rings;
+     r->used = 1;
+     ur_any = 1;                                                      /* from now on mmap(file) has to look whether the file is a ring (syscall.inc.h) */
+     mt_barriers();                                                   /* the program and pemu now share memory: x86 ordering from here on */
++    if ((flags & UR_SETUP_SQPOLL) && r->enabled) ur_svc_kick();
+     return mfd;
+ fail:
+     if (r->cx) free(r->cx);
+-    if (r->wfd > 0) hs(HOP_close, r->wfd, 0, 0, 0, 0, 0);
++    ur_wake_close(&r->wk);
+     if (r->own_map && r->rings) hs(HOP_munmap, (long) r->rings, (long) total, 0, 0, 0, 0);
+     hs(HOP_close, mfd, 0, 0, 0, 0, 0);
+     memset(r, 0, sizeof *r);
+@@ -681,9 +753,23 @@
+ }
+ 
+ /* ---- mmap(ring_fd, ...): the program asks for IORING_OFF_SQ_RING / CQ_RING / SQES / PBUF_RING; they are parts of the memfd.  1 = answered (*res). */
++/* a ring this process has no state of (its descriptor came over SCM_RIGHTS): the note in the memfd says where the parts are.  Only mapping works. */
++static int ur_mmap_foreign(u64 a0, u64 a1, u64 a2, u64 a3, long fd, u64 o, long *res) {
++    if (o != UR_OFF_SQ_RING && o != UR_OFF_CQ_RING && o != UR_OFF_SQES) return 0;
++    if (fd < 0 || hs(HOP_fcntl, fd, 1034 /* F_GET_SEALS: memfd / shmem only */, 0, 0, 0, 0) < 0) return 0;
++    u64 n[4]; struct stat st;
++    if (hs(HOP_pread64, fd, (long) n, sizeof n, UR_NOTE_OFF, 0, 0) != sizeof n || n[0] != UR_NOTE_MAGIC) return 0;
++    if (hs(HOP_fstat, fd, (long) &st, 0, 0, 0, 0) < 0) return 0;
++    u64 size = (u64) st.st_size, off = n[1] + (o == UR_OFF_SQES ? n[2] : 0), lim = o == UR_OFF_SQES ? n[3] : n[2];
++    if (n[1] > size || n[2] > size || n[3] > size || off > size || lim > size - off) return 0;
++    if (!(a3 & 1 /* MAP_SHARED */) || !a1 || ur_pg((size_t) a1) > lim) { *res = -EINVAL; return 1; }
++    mt_barriers();
++    *res = hs(HOP_mmap, (long) a0, (long) a1, (long) a2, (long) (a3 & ~0x40UL), fd, (long) off);
++    return 1;
++}
+ static int ur_mmap(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *res) {
+-    struct ur *r = ur_find((long) (int) a4, 0);
+-    if (!r) return 0;
++    struct ur *r = ur_any ? ur_find((long) (int) a4, 0) : NULL;
++    if (!r) return ur_mmap_foreign(a0, a1, a2, a3, (long) (int) a4, a5, res);
+     if (!(a3 & 1 /* MAP_SHARED */)) { *res = -EINVAL; return 1; }
+     long fd = (long) (int) a4; u64 off = 0, lim = 0;
+     u64 o = a5;
+@@ -697,6 +783,7 @@
+     } else { *res = -EINVAL; return 1; }
+     if (!a1 || ur_pg((size_t) a1) > lim) { *res = -EINVAL; return 1; }
+     if (r->flags & UR_SETUP_NO_MMAP) { *res = -EINVAL; return 1; }        /* the program owns that memory */
++    if ((o & UR_OFF_MMAP_MASK) != UR_OFF_PBUF_RING) off += r->map_base;
+     *res = hs(HOP_mmap, (long) a0, (long) a1, (long) a2, (long) (a3 & ~0x40UL), fd, (long) off);
+     return 1;
+ }
+@@ -710,6 +797,8 @@
+ }
+ 
+ 
++#include "uring_async.inc.h"
++
+ /* ================================================================ requests ================================================================ */
+ #define SYS(n, a, b, c, d, e, f) ur_sys(r, (n), (u64) (long) (a), (u64) (long) (b), (u64) (long) (c), (u64) (long) (d), (u64) (long) (e), (u64) (long) (f))
+ #define UR_WAKE_POLL 1                              /* q->wake: the descriptor reported events (q->rev) */
+@@ -720,6 +809,8 @@
+ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl);
+ static void ur_step(struct ur *r, struct ur_req *q);
+ static void ur_release(struct ur *r);
++static long ur_job_result(struct ur_req *q, struct ur_job *j, long res);
++static void ur_svc_kick(void);
+ 
+ static void ur_hold_del(struct ur *r, struct ur_req *q) {
+     struct ur_req *p = NULL, *x = r->hold;
+@@ -750,12 +841,38 @@
+ }
+ static struct ur_req *ur_complete(struct ur *r, struct ur_req *q, s32 res, u32 fl);
+ 
+-/* cancel a request that waits (poll, timer, retry, hold): it completes with res, its chain follows the usual rules */
+-static void ur_cancel_q(struct ur *r, struct ur_req *q, s32 res) {
++/* cancel a request.  Waiting ones (poll, timer, retry, hold) complete with res and their chain follows the usual rules; a futex wait is taken off the
++ * kernel's queue; another worker is only interrupted (-EALREADY: it completes when its system call returns).  Returns what the kernel's cancel reports:
++ * 0, 1 for futex and waitid (the number removed), -EALREADY, or -ENOENT (the futex was woken first). */
++static int ur_cancel_q(struct ur *r, struct ur_req *q, s32 res) {
++    u8 op = QOP(q);
++    int ret = (op == UR_OP_WAITID || op == UR_OP_FUTEX_WAIT || op == UR_OP_FUTEX_WAITV) ? 1 : 0;
++    if (q->state == URS_WORK) {
++        struct ur_job *j = q->job;
++        if (!j->sync) { ur_job_abort(j); ur_svc_kick(); return -EALREADY; }
++        long x = ur_job_stop(j);
++        j->q = NULL; q->job = NULL;
++        if (x != -ECANCELED) { res = (s32) ur_job_result(q, j, x); ret = -ENOENT; }
++    }
+     if (q->state == URS_HOLD) ur_hold_del(r, q); else if (q->armed) ur_pend_del(r, q);
+     q->armed = 0;
+     struct ur_req *nx = ur_complete(r, q, res, 0);
+     if (nx) ur_step(r, nx);
++    return ret;
++}
++
++/* a worker has finished (with the ring locked) */
++static void ur_job_finish(struct ur *r, struct ur_job *j, long res) {
++    struct ur_req *q = j->q;
++    res = j->abort && res < 0 ? -ECANCELED : ur_job_result(q, j, res);
++    if (j->open && res >= 0 && QFIDX(q)) res = ur_slot_install(r, QFIDX(q), res);
++    j->q = NULL; q->job = NULL;
++    if (q->armed) { ur_pend_del(r, q); q->armed = 0; }
++    q->state = 0;
++    struct ur_req *nx = ur_complete(r, q, (s32) res, 0);
++    if (nx) ur_step(r, nx);
++    ur_reap_dead(r);
++    ur_evsignal(r);
+ }
+ 
+ /* chain members that will never run: -ECANCELED each (a failed request breaks its chain unless it was linked with IO_HARDLINK) */
+@@ -787,19 +904,15 @@
+     return nx;
+ }
+ 
+-/* the link timeout fired for o (still waiting): o is cancelled, the timeout reports -ETIME */
++/* the link timeout fired for o (still waiting): o is cancelled, the timeout reports -ETIME (what the cancel said when that is not plain success) */
+ static void ur_lto_expire(struct ur *r, struct ur_req *l) {
+     struct ur_req *o = l->owner;
+     ur_pend_del(r, l); l->armed = 0;
+     int live = o && o->lto == l && o->state != URS_DEAD && (o->armed || o->state == URS_HOLD);
+     if (o) o->lto = NULL;
+-    if (live) {
+-        if (o->state == URS_HOLD) ur_hold_del(r, o); else ur_pend_del(r, o);
+-        o->armed = 0;
+-        struct ur_req *nx = ur_complete(r, o, -ECANCELED, 0);
+-        ur_put(r, QUD(l), -ETIME, 0); r->ncompl++; ur_bury(r, l);
+-        if (nx) ur_step(r, nx);
+-    } else { ur_put(r, QUD(l), -ETIME, 0); r->ncompl++; ur_bury(r, l); }
++    u64 ud = QUD(l);
++    int x = live ? ur_cancel_q(r, o, -ECANCELED) : 0;
++    ur_put(r, ud, x ? x : -ETIME, 0); r->ncompl++; ur_bury(r, l);
+ }
+ 
+ /* run q and, as each one succeeds, the rest of its chain, until a request has to wait */
+@@ -878,7 +991,7 @@
+     case UR_OP_READV: case UR_OP_WRITEV: case UR_OP_FSYNC: case UR_OP_READ_FIXED: case UR_OP_WRITE_FIXED: case UR_OP_POLL_ADD: case UR_OP_SYNC_FILE_RANGE:
+     case UR_OP_SENDMSG: case UR_OP_RECVMSG: case UR_OP_ACCEPT: case UR_OP_CONNECT: case UR_OP_FALLOCATE: case UR_OP_READ: case UR_OP_WRITE: case UR_OP_FADVISE:
+     case UR_OP_SEND: case UR_OP_RECV: case UR_OP_EPOLL_CTL: case UR_OP_SPLICE: case UR_OP_TEE: case UR_OP_SHUTDOWN: case UR_OP_MSG_RING: case UR_OP_FSETXATTR:
+-    case UR_OP_FGETXATTR: case UR_OP_SEND_ZC: case UR_OP_SENDMSG_ZC: case UR_OP_READ_MULTISHOT: case UR_OP_FIXED_FD_INSTALL: case UR_OP_FTRUNCATE: case UR_OP_BIND: case UR_OP_LISTEN:
++    case UR_OP_FGETXATTR: case UR_OP_SEND_ZC: case UR_OP_SENDMSG_ZC: case UR_OP_READ_MULTISHOT: case UR_OP_URING_CMD: case UR_OP_FIXED_FD_INSTALL: case UR_OP_FTRUNCATE: case UR_OP_BIND: case UR_OP_LISTEN:
+         return 1;
+     }
+     return 0;
+@@ -899,16 +1012,17 @@
+     if (cf & UR_ASYNC_CANCEL_OP) { if (QOP(q) != copcode) return 0; if (!(cf & UR_ASYNC_CANCEL_USERDATA)) return 1; }
+     return QUD(q) == ud;
+ }
+-/* returns how many requests it cancelled, or -ENOENT */
++/* the result of an ASYNC_CANCEL: with ALL / ANY how many requests it found, else what cancelling the first one said; -ENOENT when there is none */
+ static long ur_cancel_all(struct ur *r, u32 cf, u64 ud, long cfd, int copcode, struct ur_req *self) {
+     long n = 0;
+     for (int pass = 0; pass < 2; pass++) {
+         for (;;) {
+             struct ur_req *q = pass ? r->hold : r->pend, *hit = NULL;
+-            for (; q; q = q->next) if (q != self && q->state != URS_DEAD && ur_cancel_match(r, q, cf, ud, cfd, copcode)) { hit = q; break; }
++            for (; q; q = q->next) if (q != self && q->state != URS_DEAD && !(q->job && q->job->abort) && ur_cancel_match(r, q, cf, ud, cfd, copcode)) { hit = q; break; }
+             if (!hit) break;
+-            ur_cancel_q(r, hit, -ECANCELED); n++;
+-            if (!(cf & (UR_ASYNC_CANCEL_ALL | UR_ASYNC_CANCEL_ANY))) return n;
++            int x = ur_cancel_q(r, hit, -ECANCELED);
++            if (!(cf & (UR_ASYNC_CANCEL_ALL | UR_ASYNC_CANCEL_ANY))) return x;
++            n++;
+         }
+     }
+     return n ? n : -ENOENT;
+@@ -918,8 +1032,9 @@
+ /* ================================================================ the operations ================================================================
+  * ur_exec runs (or runs again) one request by building the guest system call.  Returns 0: finished (*res, *fl); 1: waits (q->state says for what);
+  * 2: a multishot request has a result for now and goes on waiting. */
+-#define RET(v) do { *res = (s32) (v); return 0; } while (0)
+ struct ur_iov { u64 base, len; };
++#include "uring_ext.inc.h"
++#define RET(v) do { *res = (s32) (v); return 0; } while (0)
+ 
+ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
+     u8 op = QOP(q); long fd = -1, x; u64 addr = QADDR(q), off = QOFF(q); u32 len = QLEN(q), xf = QXF(q);
+@@ -958,7 +1073,21 @@
+             buf = a; l = ln; expect = ln;
+         } else if (multi) RET(-EINVAL);
+         u64 pos = off; int haspos = off != (u64) -1 && !stream;
+-        if (vec) {
++        x = -EOPNOTSUPP;
++        if (isw && stream && !nb) {                                   /* poll() said writable, but not for how much: write what fits (RWF_NOWAIT), as the kernel does */
++            struct ur_iov one = { buf, l };
++            x = SYS(328, fd, vec ? (long) buf : (long) &one, vec ? l : 1, -1, 0, xf | 8 /* RWF_NOWAIT */);
++            if ((x == -EOPNOTSUPP || x == -ENOSYS) && expect > (long) UR_PAGE && !vec) {   /* this file cannot do it: a worker takes the write */
++                struct ur_job *j = ur_job_new(r, q, 0);
++                if (!j) RET(-EAGAIN);
++                j->nr = 1; j->a[0] = (u64) fd; j->a[1] = buf; j->a[2] = l;
++                long e = ur_job_go(q, j);
++                if (e < 0) RET(e);
++                return 1;
++            }
++        }
++        if (x != -EOPNOTSUPP && x != -ENOSYS) { }
++        else if (vec) {
+             if (xf) x = SYS(isw ? 328 : 327, fd, buf, l, haspos ? pos : (u64) -1, 0, xf);
+             else if (haspos) x = SYS(isw ? 296 : 295, fd, buf, l, pos, 0, 0);
+             else x = SYS(isw ? 20 : 19, fd, buf, l, 0, 0, 0);
+@@ -998,12 +1127,8 @@
+     }
+ 
+     /* ---- files and directories */
+-    case UR_OP_OPENAT: case UR_OP_OPENAT2: {
+-        if (QFIDX(q) && (op == UR_OP_OPENAT ? (xf & 02000000 /* O_CLOEXEC */) : (*(u64*) off & 02000000))) RET(-EINVAL);
+-        x = op == UR_OP_OPENAT ? SYS(257, QFD(q), addr, xf, len, 0, 0) : SYS(437, QFD(q), addr, off, len, 0, 0);
+-        if (x >= 0 && QFIDX(q)) x = ur_slot_install(r, QFIDX(q), x);
+-        RET(x);
+-    }
++    case UR_OP_OPENAT: case UR_OP_OPENAT2:
++        return ur_open(r, q, res);
+     case UR_OP_CLOSE:
+         if (QFIDX(q)) {
+             u32 i = QFIDX(q) - 1;
+@@ -1070,6 +1195,7 @@
+         x = SYS(42, fd, addr, off, 0, 0, 0);
+         if (!nb) SYS(72, fd, 4, f, 0, 0, 0);
+         if (x == -EINPROGRESS && !nb) { q->connecting = 1; return ur_wait_poll(q, fd, 4 /* POLLOUT */); }
++        if (x == -EAGAIN && !nb) { x = ur_connect_job(r, q, fd); if (!x) return 1; }
+         RET(x);
+     }
+     case UR_OP_SEND: case UR_OP_RECV: case UR_OP_SEND_ZC: case UR_OP_SENDMSG: case UR_OP_RECVMSG: case UR_OP_SENDMSG_ZC: {
+@@ -1162,8 +1288,7 @@
+             cfd = QFD(q);
+             if (cf & UR_ASYNC_CANCEL_FD_FIXED) { if ((u32) cfd >= r->nfiles || r->files[cfd] < 0) RET(-EBADF); cfd = r->files[cfd]; }
+         }
+-        long n = ur_cancel_all(r, cf, addr, cfd, (int) len, q);
+-        RET((cf & (UR_ASYNC_CANCEL_ALL | UR_ASYNC_CANCEL_ANY)) ? n : (n > 0 ? 0 : n));
++        RET(ur_cancel_all(r, cf, addr, cfd, (int) len, q));
+     }
+     case UR_OP_MSG_RING: {
+         if (addr != 0) RET(-EOPNOTSUPP);                              /* IORING_MSG_SEND_FD */
+@@ -1178,6 +1303,10 @@
+         RET(0);
+     }
+ 
++    case UR_OP_WAITID: return ur_waitid(r, q, res);
++    case UR_OP_FUTEX_WAIT: case UR_OP_FUTEX_WAKE: case UR_OP_FUTEX_WAITV: return ur_futex(r, q, res);
++    case UR_OP_URING_CMD: RET(ur_sock_cmd(r, q, fd));
++
+     /* ---- buffers */
+     case UR_OP_PROVIDE_BUFFERS: {
+         u16 bgid = QBUF(q); u32 n = (u32) QFD(q); u64 bid0 = off;
+@@ -1207,7 +1336,7 @@
+ /* which operations exist, for IORING_REGISTER_PROBE and for the check at submission */
+ static int ur_op_ok(u32 op) {
+     switch (op) {
+-    case UR_OP_URING_CMD: case UR_OP_RECV_ZC: case UR_OP_WAITID: case UR_OP_FUTEX_WAIT: case UR_OP_FUTEX_WAKE: case UR_OP_FUTEX_WAITV: case UR_OP_EPOLL_WAIT:
++    case UR_OP_RECV_ZC: case UR_OP_EPOLL_WAIT:
+     case UR_OP_READV_FIXED: case UR_OP_WRITEV_FIXED: case UR_OP_NOP128: case UR_OP_URING_CMD128: return 0;
+     }
+     return op < UR_OP_LAST;
+@@ -1215,6 +1344,7 @@
+ 
+ 
+ /* ================================================================ submission, waiting, io_uring_enter ================================================================ */
++static long ur_prep_how(struct ur_req *q);
+ static long ur_prep(struct ur *r, struct ur_req *q) {
+     u8 op = QOP(q), fl = QFL(q);
+     if (op >= UR_OP_LAST) return -EINVAL;
+@@ -1246,7 +1376,8 @@
+         if (QXF(q) || QFD(q) <= 0) return -EINVAL;
+         break;
+     }
+-    return 0;
++    if (op == UR_OP_OPENAT2) { long e = ur_prep_how(q); if (e < 0) return e; }
++    return r->bpf ? ur_bpf_run(r, q) : 0;
+ }
+ 
+ static long ur_submit(struct ur *r, u32 nr) {
+@@ -1379,7 +1510,8 @@
+             if (q->state == URS_POLL) { if (q->multi && QOP(q) == UR_OP_POLL_ADD && q->svc == r->gen) continue; pf[np].fd = q->pfd; pf[np].events = (short) q->pev; pf[np].revents = 0; np++; }
+             else if ((q->state == URS_TIMER || q->state == URS_RETRY) && (dl < 0 || q->deadline < dl)) dl = q->deadline;
+         }
+-        pf[np].fd = r->wfd; pf[np].events = 1; pf[np].revents = 0;
++        ur_wake_make(&r->wk);
++        pf[np].fd = r->wk.fd[0]; pf[np].events = 1; pf[np].revents = 0;
+         struct { s64 s, n; } ts, *tp = NULL;
+         if (dl >= 0) { s64 d = dl - now; if (d < 0) d = 0; ts.s = d / 1000000000LL; ts.n = d % 1000000000LL; tp = &ts; }
+         __atomic_add_fetch(&r->waiters, 1, __ATOMIC_SEQ_CST);
+@@ -1389,7 +1521,7 @@
+         free(pf);
+         ur_lock(r);
+         __atomic_sub_fetch(&r->waiters, 1, __ATOMIC_SEQ_CST);
+-        if (woke) { u64 v; hs(HOP_read, r->wfd, (long) &v, 8, 0, 0, 0); }
++        if (woke) ur_wake_drain(&r->wk);
+         if (rc == -EINTR) return -EINTR;
+         if (rc < 0 && rc != -EINTR) return rc;
+     }
+@@ -1403,20 +1535,40 @@
+     if (!r->enabled) { ur_unlock(r); return -EBADFD; }
+     r->gen++;
+     long ret = 0;
+-    if (to_submit) {
++    if (r->flags & UR_SETUP_SQPOLL) {                          /* the service thread submits; enter only wakes it and waits */
++        if (!r->foreign) {
++            if (flags & UR_ENTER_SQ_WAKEUP) { r->sq_idle_dl = ur_mono() + r->sq_idle; __atomic_and_fetch(ur_w(r, UR_RING_SQ_FLAGS), ~UR_SQ_NEED_WAKEUP, __ATOMIC_SEQ_CST); }
++            ur_svc_kick();
++            if (!ur_svc_on) ur_submit(r, ~0u);                  /* no thread could be made */
++        }
++        while ((flags & UR_ENTER_SQ_WAIT) && !r->foreign && ur_svc_on && ur_ld(r, UR_RING_TAIL_SQ) - r->sq_head >= r->sq_entries) { ur_unlock(r); sched_yield(); ur_lock(r); }
++        ret = (long) (u32) to_submit;
++    } else if (to_submit) {
+         ret = ur_submit(r, (u32) to_submit);
+-        if (ret != (long) (u32) to_submit) { ur_evsignal(r); ur_unlock(r); return ret; }
++        if (ret != (long) (u32) to_submit) goto out;
+     }
+     ur_pump(r);
+     if (flags & UR_ENTER_GETEVENTS) {
+         long w = ur_wait(r, (u32) min_complete, (u32) flags, argp, argsz);
+         if (!ret) ret = w;
+     }
++out:
+     ur_evsignal(r);
++    if (r->pend && !(r->flags & UR_SETUP_DEFER_TASKRUN)) ur_svc_kick();   /* what still waits completes without another enter */
+     ur_unlock(r);
+     return ret;
+ }
+ 
++/* after fork() in the child: the requests are the parent's (the CQ ring is shared, running them here would complete them twice) */
++static void ur_fork_child(struct ur *r) {
++    ur_free_reqs(r->pend); ur_free_reqs(r->hold); ur_free_reqs(r->dead);
++    r->pend = r->pend_tail = r->hold = r->hold_tail = r->dead = NULL;
++    while (r->ovf) { struct ur_ovf *o = r->ovf; r->ovf = o->next; free(o); }
++    r->ncompl = r->nsub; r->draining = 0; r->waiters = 0;
++    r->foreign = !!(r->flags & UR_SETUP_SQPOLL);
++    ur_wake_close(&r->wk); ur_wake_make(&r->wk);                  /* its own: the wake-ups of parent and child must not mix */
++}
++
+ /* ================================================================ io_uring_register ================================================================
+  * Layouts are those of uapi/linux/io_uring.h.  Guest memory is read and written through guest_copy: a bad pointer is EFAULT, not a crash of pemu.
+  * Resource tags (REGISTER_*2 with a tags array) are accepted and ignored: no CQE is posted when a tagged resource is released. */
+@@ -1617,6 +1769,70 @@
+     return (long) i;
+ }
+ 
++/* IORING_REGISTER_RESIZE_RINGS (DEFER_TASKRUN rings): new rings appended to the memfd, the entries in flight copied over; the program maps them again */
++static long ur_resize(struct ur *r, u64 arg, u32 nr) {
++    u8 p[120];
++    if (nr != 1) return -EINVAL;
++    if (!(r->flags & UR_SETUP_DEFER_TASKRUN)) return -EINVAL;
++    long e = ur_gin(p, arg, sizeof p); if (e < 0) return e;
++    u32 pfl = *(u32*) (p + 8);
++    if (pfl & ~(UR_SETUP_CQSIZE | UR_SETUP_CLAMP)) return -EINVAL;
++    u32 flags = pfl | (r->flags & (UR_SETUP_SQE128 | UR_SETUP_CQE32 | UR_SETUP_NO_SQARRAY));
++    u32 sqn = *(u32*) p, cqn = *(u32*) (p + 4);
++    if (!sqn) return -EINVAL;
++    if (sqn > UR_MAX_ENTRIES) { if (!(flags & UR_SETUP_CLAMP)) return -EINVAL; sqn = UR_MAX_ENTRIES; }
++    sqn = ur_pow2(sqn);
++    if (flags & UR_SETUP_CQSIZE) {
++        if (!cqn) return -EINVAL;
++        if (cqn > UR_MAX_CQ_ENTRIES) { if (!(flags & UR_SETUP_CLAMP)) return -EINVAL; cqn = UR_MAX_CQ_ENTRIES; }
++        cqn = ur_pow2(cqn);
++        if (cqn < sqn) return -EINVAL;
++    } else cqn = 2 * sqn;
++    struct ur_layout l = ur_layout(flags, sqn, cqn);
++    int fd = ur_ring_fd(r); if (fd < 0) return -EBADF;
++    struct stat st;
++    if ((e = hs(HOP_fstat, fd, (long) &st, 0, 0, 0, 0)) < 0) return e;
++    u64 base = ur_pg((size_t) st.st_size), total = l.rings_len + l.sqes_len;
++    if (base + total > (1ULL << 30)) return -ENOMEM;
++    if ((e = hs(HOP_ftruncate, fd, (long) (base + total), 0, 0, 0, 0)) < 0) return e;
++    long m = hs(HOP_mmap, 0, (long) total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (long) base);
++    if (m < 0 && m > -4096) return m;
++    u8 *nrings = (u8*) m, *nsqes = nrings + l.rings_len;
++#define UR_NW(o) (*(u32*) (nrings + (o)))
++    u32 sqh = r->sq_head, sqt = ur_ld(r, UR_RING_TAIL_SQ), cqh = ur_ld(r, UR_RING_HEAD_CQ), cqt = *ur_w(r, UR_RING_TAIL_CQ);
++    u32 *narr = (flags & UR_SETUP_NO_SQARRAY) ? NULL : (u32*) (nrings + l.arr_off);
++    if (sqt - sqh > sqn || cqt - cqh > cqn) { hs(HOP_munmap, m, (long) total, 0, 0, 0, 0); return -EOVERFLOW; }
++    for (u32 i = sqh; i != sqt; i++) {
++        u32 dst = i & (sqn - 1), src = i & r->sq_mask;
++        if (narr) {
++            src = r->sq_array[src];
++            if (src >= r->sq_entries) { narr[dst] = ~0u; continue; }
++            narr[dst] = dst;
++        }
++        memcpy(nsqes + (size_t) dst * l.sqe_sz, r->sqes + (size_t) src * r->sqe_size, r->sqe_size);
++    }
++    for (u32 i = cqh; i != cqt; i++)
++        memcpy(nrings + UR_RING_CQES + (size_t) (i & (cqn - 1)) * l.cqe_sz, r->rings + UR_RING_CQES + (size_t) (i & r->cq_mask) * r->cqe_size, r->cqe_size);
++    UR_NW(UR_RING_HEAD_SQ) = sqh; UR_NW(UR_RING_TAIL_SQ) = sqt; UR_NW(UR_RING_HEAD_CQ) = cqh; UR_NW(UR_RING_TAIL_CQ) = cqt;
++    UR_NW(UR_RING_SQ_MASK) = sqn - 1; UR_NW(UR_RING_CQ_MASK) = cqn - 1; UR_NW(UR_RING_SQ_ENTRIES) = sqn; UR_NW(UR_RING_CQ_ENTRIES) = cqn;
++    UR_NW(UR_RING_SQ_DROPPED) = ur_ld(r, UR_RING_SQ_DROPPED); UR_NW(UR_RING_CQ_FLAGS) = ur_ld(r, UR_RING_CQ_FLAGS); UR_NW(UR_RING_CQ_OVERFLOW) = ur_ld(r, UR_RING_CQ_OVERFLOW);
++    UR_NW(UR_RING_SQ_FLAGS) = ur_ld(r, UR_RING_SQ_FLAGS) | UR_SQ_TASKRUN | UR_SQ_NEED_WAKEUP;
++#undef UR_NW
++    u8 out[120]; memcpy(out, p, sizeof out);
++    *(u32*) out = sqn; *(u32*) (out + 4) = cqn; *(u32*) (out + 8) = flags;
++    ur_offsets(out, flags, l.arr_off);
++    *(u64*) (out + 40 + 32) = 0; *(u64*) (out + 80 + 32) = 0;
++    if ((e = ur_gout(arg, out, sizeof out)) < 0) { hs(HOP_munmap, m, (long) total, 0, 0, 0, 0); return e; }
++    if (r->own_map) hs(HOP_munmap, (long) r->rings, (long) (r->sqes_off + r->sqes_len), 0, 0, 0, 0);
++    r->rings = nrings; r->sqes = nsqes; r->own_map = 1; r->map_base = base;
++    r->rings_len = l.rings_len; r->sqes_len = l.sqes_len; r->sqes_off = l.rings_len;
++    r->flags = (r->flags & ~UR_SETUP_NO_MMAP) | (flags & (UR_SETUP_CQSIZE | UR_SETUP_CLAMP));
++    r->sq_entries = sqn; r->cq_entries = cqn; r->sq_mask = sqn - 1; r->cq_mask = cqn - 1; r->sq_array = narr;
++    ur_note(fd, base, l.rings_len, l.sqes_len);
++    ur_flush_ovf(r);
++    return 0;
++}
++
+ static long ur_register_op(struct ur *r, u32 op, u64 arg, u32 nr) {
+     long e;
+     if (r->restricted && op != UR_REG_ENABLE_RINGS ? !(r->rs_reg[op >> 5] >> (op & 31) & 1) : 0) return -EACCES;
+@@ -1673,8 +1889,12 @@
+     case UR_REG_ENABLE_RINGS:
+         if (arg) return -EINVAL;
+         if (!(r->flags & UR_SETUP_R_DISABLED) || r->enabled) return -EBADFD;
+-        r->enabled = 1; return 0;
+-    case UR_REG_IOWQ_AFF: return (!arg || !nr) ? -EINVAL : 0;           /* there are no workers: nothing to pin */
++        r->enabled = 1;
++        if (r->flags & UR_SETUP_SQPOLL) { r->sq_idle_dl = ur_mono() + r->sq_idle; ur_svc_kick(); }
++        return 0;
++    case UR_REG_RESIZE_RINGS: return ur_resize(r, arg, nr);
++    case UR_REG_BPF_FILTER: return ur_reg_bpf(r, arg, nr);
++    case UR_REG_IOWQ_AFF: return (!arg || !nr) ? -EINVAL : 0;           /* workers are short-lived: nothing to pin */
+     case UR_UNREG_IOWQ_AFF: return (arg || nr) ? -EINVAL : 0;
+     case UR_REG_IOWQ_MAX_WORKERS: {
+         u32 w[2]; if (!arg || nr != 2) return -EINVAL;
+@@ -1699,7 +1919,8 @@
+             if (cf & UR_ASYNC_CANCEL_FD_FIXED) { if (!r->files || (u32) sfd >= r->nfiles || r->files[sfd] < 0) return -EBADF; cfd = r->files[sfd]; }
+         }
+         long n = ur_cancel_all(r, cf, ud, cfd, opc, NULL);
+-        return (cf & (UR_ASYNC_CANCEL_ALL | UR_ASYNC_CANCEL_ANY)) ? n : (n > 0 ? 0 : n); }
++        if (cf & (UR_ASYNC_CANCEL_ALL | UR_ASYNC_CANCEL_ANY)) return n;
++        return (n > 0 || n == -EALREADY) ? 0 : n; }
+     case UR_REG_FILE_ALLOC_RANGE: {
+         u8 u[16]; if (nr) return -EINVAL;
+         if ((e = ur_gin(u, arg, sizeof u)) < 0) return e;
+@@ -1714,7 +1935,7 @@
+         if (c[0] != 1 && c[0] != 7) return -EINVAL;                   /* CLOCK_MONOTONIC, CLOCK_BOOTTIME */
+         r->clock = (int) c[0]; return 0; }
+     }
+-    return -EINVAL;                                                   /* NAPI, CLONE_BUFFERS, memory regions, resizing ... : an opcode this kernel does not have */
++    return -EINVAL;                                                   /* NAPI, CLONE_BUFFERS, memory regions, zcrx ... : an opcode this kernel does not have */
+ }
+ 
+ static long ur_register(u64 fd, u64 opcode, u64 arg, u64 nr) {
+diff -ruN a/src/guest/x86_64/linux/uring_async.inc.h b/src/guest/x86_64/linux/uring_async.inc.h
+--- a/src/guest/x86_64/linux/uring_async.inc.h	1970-01-01 07:00:00.000000000 +0700
++++ b/src/guest/x86_64/linux/uring_async.inc.h	2026-12-05 10:09:15.829055395 +0700
+@@ -0,0 +1,293 @@
++/* src/guest/x86_64/linux/uring_async.inc.h - the threads of the emulated io_uring (included by uring.inc.h).  SPDX-License-Identifier: Apache-2.0
++ *
++ * Two kinds of thread of pemu's own, both made only when a ring needs them, both with every guest signal blocked:
++ *   - the service thread (one per process): runs the waiting requests when their descriptor or timer is ready, so completions appear in the CQ ring while the
++ *     program only looks at memory, and consumes the SQ of IORING_SETUP_SQPOLL rings.  It leaves IORING_SETUP_DEFER_TASKRUN rings alone: their completions
++ *     arrive in io_uring_enter, as in the kernel.
++ *   - one worker (ur_job) per operation that has to block in a system call (what the kernel gives to io-wq): the open of a FIFO with IOSQE_ASYNC, a connect to
++ *     a full AF_UNIX backlog, a futex wait.  A worker is interrupted with SIGSYS (pemu's own signal: the guest can neither block nor replace it, see hsys).
++ * Everything that touches a ring holds its lock; a worker does its system call without it and takes it only to complete the request. */
++
++struct ur_job {
++    struct ur_job *next;                              /* in ur_jobs (ur_jlk): whom to signal again */
++    struct ur *r; struct ur_req *q;                   /* q == NULL: nobody wants the result any more */
++    CPU *cpu;                                         /* the registers gsys_body() works with */
++    u64 nr, a[6];
++    long res;
++    volatile int tid, started, done, abort, orphan;
++    u8 raw;                                           /* 1: nr is a HOP_ host operation (futex), 0: a guest system call number */
++    u8 sync;                                          /* a futex wait: cancelling it waits for the thread, as futex_unqueue() does */
++    u8 open;                                          /* the result is a new descriptor */
++    u64 data[];                                       /* copies of what the program may reuse once the submit returned (path, address, futex list) */
++};
++#define UR_MAXJOBS 512
++static struct ur_job *ur_jobs; static volatile int ur_jlk; static int ur_njobs;
++static int ur_svc_on;
++static struct ur_wake ur_svc_w = { { -1, -1 }, 0, 0 };   /* wakes the service thread */
++static volatile u32 ur_svc_epoch;
++static __thread int g_ur_svc;                          /* this is the service thread */
++
++static void ur_jlock(void) { while (__sync_lock_test_and_set(&ur_jlk, 1)) sched_yield(); }
++static void ur_junlock(void) { __sync_lock_release(&ur_jlk); }
++static void ur_sleep_ns(s64 ns) { struct { s64 s, n; } ts = { ns / 1000000000LL, ns % 1000000000LL }; hs(HOP_ppoll, 0, 0, (long) &ts, 0, 8, 0); }
++
++/* a detached thread that no guest signal is ever delivered to (SIGSYS stays open for the interrupt, SIGSEGV / SIGBUS for faults) */
++static int ur_thread(void *(*fn)(void *), void *arg) {
++    u64 all = ~((1ULL << (SIGSYS - 1)) | (1ULL << (SIGSEGV - 1)) | (1ULL << (SIGBUS - 1))), old = 0;
++    hs(HOP_rt_sigprocmask, 2 /* SIG_SETMASK */, (long) &all, (long) &old, 8, 0, 0);
++    pthread_attr_t at; pthread_attr_init(&at);
++    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
++    pthread_attr_setstacksize(&at, 1UL << 20);
++    pthread_t th; int e = host_thread_create(&th, &at, fn, arg);
++    pthread_attr_destroy(&at);
++    hs(HOP_rt_sigprocmask, 2, (long) &old, 0, 8, 0, 0);
++    return e ? -e : 0;
++}
++static void ur_thread_init(CPU *c) { g_cur = c; g_is_thread = 1; g_internal = 1; }
++
++/* ---- the service thread's control */
++static void *ur_svc_main(void *arg);
++static void ur_svc_poke(void) { if (ur_svc_on && !g_ur_svc) ur_wake_signal(&ur_svc_w); }
++static void ur_svc_kick(void) {                         /* make sure it runs and let it look again */
++    ur_glock();
++    if (!ur_wake_make(&ur_svc_w) && !ur_svc_on) {
++        mt_barriers();
++        if (!ur_thread(ur_svc_main, (void *) (uintptr_t) ur_svc_epoch)) ur_svc_on = 1;
++    }
++    ur_gunlock();
++    ur_svc_poke();
++}
++
++/* ---- workers */
++static void ur_job_signal(struct ur_job *j) { if (j->tid && !j->done) hs(HOP_tgkill, host_getpid(), j->tid, SIGSYS, 0, 0, 0); }
++static void ur_job_abort(struct ur_job *j) { j->abort = 1; ur_job_signal(j); }
++static void ur_job_finish(struct ur *r, struct ur_job *j, long res);
++
++static void *ur_job_main(void *arg) {
++    struct ur_job *j = arg;
++    ur_thread_init(j->cpu);
++    j->tid = (int) hs(HOP_gettid, 0, 0, 0, 0, 0, 0);
++    long res = -ECANCELED;
++    while (!j->abort) {
++        j->started = 1;
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        if (j->raw) res = hs((long) j->nr, (long) j->a[0], (long) j->a[1], (long) j->a[2], (long) j->a[3], (long) j->a[4], (long) j->a[5]);
++        else {
++            CPU *c = j->cpu; int noset = 0;
++            c->r[RAX] = j->nr; c->r[RDI] = j->a[0]; c->r[RSI] = j->a[1]; c->r[RDX] = j->a[2]; c->r[10] = j->a[3]; c->r[8] = j->a[4]; c->r[9] = j->a[5];
++            res = gsys_body(c, &noset);
++        }
++        if (res != -EINTR) break;
++        res = -ECANCELED;
++    }
++    j->res = res;
++    __atomic_store_n(&j->done, 1, __ATOMIC_SEQ_CST);
++    struct ur *r = j->r;
++    int locked = 0;                                   /* give up when the ring is being torn down (orphan): its holder waits for nobody */
++    while (!j->orphan && !(locked = ur_trylock(r))) sched_yield();
++    if (locked) {
++        if (!j->orphan && j->q) ur_job_finish(r, j, res);
++        ur_unlock(r);
++    }
++    ur_jlock();
++    struct ur_job **pp = &ur_jobs; while (*pp && *pp != j) pp = &(*pp)->next;
++    if (*pp) { *pp = j->next; ur_njobs--; }
++    ur_junlock();
++    free(j->cpu); free(j);
++    host_thread_exit();
++    return NULL;
++}
++/* build a worker for q with room for `extra` bytes of copies; NULL: too many / no memory.  Fill in nr / a[] and call ur_job_go(). */
++static struct ur_job *ur_job_new(struct ur *r, struct ur_req *q, size_t extra) {
++    if (ur_njobs >= UR_MAXJOBS) return NULL;
++    struct ur_job *j = calloc(1, sizeof *j + extra);
++    if (!j) return NULL;
++    j->cpu = calloc(1, sizeof(CPU));
++    if (!j->cpu) { free(j); return NULL; }
++    j->r = r; j->q = q;
++    return j;
++}
++static int ur_job_go(struct ur_req *q, struct ur_job *j) {      /* 0, with q waiting for the worker; or -EAGAIN */
++    ur_jlock(); j->next = ur_jobs; ur_jobs = j; ur_njobs++; ur_junlock();
++    mt_barriers();
++    q->job = j; q->state = URS_WORK;
++    if (ur_thread(ur_job_main, j)) {
++        ur_jlock(); struct ur_job **pp = &ur_jobs; while (*pp && *pp != j) pp = &(*pp)->next; if (*pp) { *pp = j->next; ur_njobs--; } ur_junlock();
++        q->job = NULL; q->state = 0; free(j->cpu); free(j);
++        return -EAGAIN;
++    }
++    return 0;
++}
++/* a futex wait must be on the kernel's queue before the submit goes on: a FUTEX_WAKE behind it in the same batch has to find it.
++ * Wait until the worker sleeps (state S of its /proc stat after it has started) or is done already. */
++static void ur_job_wait_asleep(struct ur_job *j) {
++    while (!__atomic_load_n(&j->started, __ATOMIC_SEQ_CST) && !j->done) sched_yield();
++    char path[64]; snprintf(path, sizeof path, "/proc/self/task/%d/stat", j->tid);
++    for (int k = 0; k < 2000 && !j->done; k++) {
++        long fd = hs(HOP_openat, AT_FDCWD, (long) path, O_RDONLY | O_CLOEXEC, 0, 0, 0);
++        if (fd < 0) { ur_sleep_ns(2000000); return; }            /* no /proc: give it the time it needs in practice */
++        char b[256]; long n = hs(HOP_read, fd, (long) b, sizeof b - 1, 0, 0, 0);
++        hs(HOP_close, fd, 0, 0, 0, 0, 0);
++        if (n <= 0) return;
++        b[n] = 0; const char *p = strrchr(b, ')');
++        if (p && p[1] && p[2] == 'S') return;
++        if (k > 50) ur_sleep_ns(20000); else sched_yield();
++    }
++}
++/* interrupt a worker and wait until it has left its system call: its result (>= 0: it had finished its work, the cancel came too late) */
++static long ur_job_stop(struct ur_job *j) {
++    j->abort = 1;
++    for (int k = 0; !__atomic_load_n(&j->done, __ATOMIC_SEQ_CST); k++) { ur_job_signal(j); if (k > 100) ur_sleep_ns(20000); else sched_yield(); }
++    return j->res;
++}
++/* the ring goes away: nobody waits for this result any more */
++static void ur_job_orphan(struct ur_req *q) {
++    struct ur_job *j = q->job; if (!j) return;
++    q->job = NULL; j->q = NULL;
++    ur_job_abort(j);
++    __atomic_store_n(&j->orphan, 1, __ATOMIC_SEQ_CST);   /* last: from here on the worker may free j (until then it needs the lock the caller holds) */
++}
++
++/* ---- is the ring still reachable?  A ring whose descriptors the program has closed must not go on consuming data.  Returns one of its descriptors, or -1. */
++static int ur_is_ringfd(struct ur *r, int fd) {
++    struct stat st;
++    return fd >= 0 && hs(HOP_fstat, fd, (long) &st, 0, 0, 0, 0) >= 0 && r->ino == (u64) st.st_ino && r->dev == (u64) st.st_dev;
++}
++static int ur_ring_fd(struct ur *r) {
++    if (ur_is_ringfd(r, r->fd)) return r->fd;
++    int dfd = (int) hs(HOP_openat, AT_FDCWD, (long) "/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, 0, 0), found = -1;
++    if (dfd >= 0) {
++        char buf[2048]; long n;
++        while (found < 0 && (n = hs(HOP_getdents64, dfd, (long) buf, sizeof buf, 0, 0, 0)) > 0)
++            for (long o = 0; o < n && found < 0; ) {
++                u16 rl = *(u16 *) (buf + o + 16); const char *nm = buf + o + 19; int v = 0, ok = *nm != 0;
++                for (const char *c = nm; *c; c++) { if (*c < '0' || *c > '9') { ok = 0; break; } v = v * 10 + (*c - '0'); }
++                if (ok && v != dfd && ur_is_ringfd(r, v)) found = v;
++                o += rl;
++            }
++        hs(HOP_close, dfd, 0, 0, 0, 0, 0);
++    }
++    if (found >= 0) r->fd = found;
++    return found;
++}
++static int ur_alive(struct ur *r) {
++    for (int i = 0; i < UR_MAXREGRING; i++) if (ur_regring[i] == r) return 1;
++    return ur_ring_fd(r) >= 0;
++}
++
++/* ---- the service thread */
++static long ur_submit(struct ur *r, u32 nr);
++static void ur_pump(struct ur *r);
++static void ur_evsignal(struct ur *r);
++static int ur_poll1(long fd, u32 ev);
++
++/* SQPOLL: take what the program queued; 1 while the ring is to be watched closely (not yet idle for sq_thread_idle) */
++static int ur_sqpoll(struct ur *r, s64 now) {
++    if (ur_ld(r, UR_RING_TAIL_SQ) != r->sq_head) {
++        if (!ur_alive(r)) return 0;
++        r->gen++;
++        ur_submit(r, ~0u); ur_evsignal(r);
++        r->sq_idle_dl = ur_mono() + r->sq_idle;
++        __atomic_and_fetch(ur_w(r, UR_RING_SQ_FLAGS), ~UR_SQ_NEED_WAKEUP, __ATOMIC_SEQ_CST);
++        return 1;
++    }
++    if (ur_ld(r, UR_RING_SQ_FLAGS) & UR_SQ_NEED_WAKEUP) return 0;
++    if (now < r->sq_idle_dl) return 1;
++    __atomic_or_fetch(ur_w(r, UR_RING_SQ_FLAGS), UR_SQ_NEED_WAKEUP, __ATOMIC_SEQ_CST);
++    if (__atomic_load_n(ur_w(r, UR_RING_TAIL_SQ), __ATOMIC_SEQ_CST) == r->sq_head) return 0;
++    __atomic_and_fetch(ur_w(r, UR_RING_SQ_FLAGS), ~UR_SQ_NEED_WAKEUP, __ATOMIC_SEQ_CST);
++    return 1;
++}
++
++static void *ur_svc_main(void *arg) {
++    u32 epoch = (u32) (uintptr_t) arg;
++    CPU *cpu = calloc(1, sizeof(CPU));
++    struct pollfd *pf = NULL; u32 cap = 0, spins = 0;
++    if (!cpu) { ur_svc_on = 0; host_thread_exit(); }
++    ur_thread_init(cpu); g_ur_svc = 1;
++    while (epoch == ur_svc_epoch) {
++        u32 np = 1; s64 now = ur_mono(), dl = -1; int hot = 0;
++        if (!cap) { pf = malloc(sizeof *pf * 64); if (!pf) { ur_sleep_ns(UR_RETRY_NS); continue; } cap = 64; }
++        if (!ur_wake_ok(&ur_svc_w)) { ur_glock(); ur_wake_make(&ur_svc_w); ur_gunlock(); }
++        pf[0].fd = ur_svc_w.fd[0]; pf[0].events = 1; pf[0].revents = 0;      /* -1 (no pipe): ignored by poll */
++#define UR_SOONER(t) do { s64 t_ = (t); if (dl < 0 || t_ < dl) dl = t_; } while (0)
++        for (int i = 0; i < UR_MAXRINGS; i++) {
++            struct ur *r = &ur_t[i];
++            if (r->used != 1) continue;
++            if (!ur_trylock(r)) { UR_SOONER(now + 100000); continue; }
++            if (r->used == 1 && r->enabled && !r->foreign && !(r->flags & UR_SETUP_DEFER_TASKRUN)) {
++                if (r->flags & UR_SETUP_SQPOLL) hot |= ur_sqpoll(r, now);
++                if ((r->pend || r->ovf) && ur_alive(r)) {
++                    /* a multishot POLL_ADD that has reported stays quiet until its descriptor stops being ready (or the program enters the ring) */
++                    for (struct ur_req *q = r->pend; q; q = q->next)
++                        if (q->state == URS_POLL && q->multi && QOP(q) == UR_OP_POLL_ADD && q->svc == r->gen) {
++                            if (!(ur_poll1(q->pfd, q->pev) & (q->pev | 8 | 16))) q->svc = 0; else UR_SOONER(now + UR_RETRY_NS);
++                        }
++                    ur_pump(r); ur_evsignal(r);
++                    for (struct ur_req *q = r->pend; q; q = q->next) {
++                        if (q->state == URS_POLL) {
++                            if (q->multi && QOP(q) == UR_OP_POLL_ADD && q->svc == r->gen) { UR_SOONER(now + UR_RETRY_NS); continue; }
++                            if (np == cap) { struct pollfd *n = realloc(pf, sizeof *pf * cap * 2); if (!n) { UR_SOONER(now + UR_RETRY_NS); break; } pf = n; cap *= 2; }
++                            pf[np].fd = q->pfd; pf[np].events = (short) q->pev; pf[np].revents = 0; np++;
++                        } else if (q->state == URS_TIMER || q->state == URS_RETRY) UR_SOONER(q->deadline);
++                    }
++                    if (r->ovf) UR_SOONER(now + UR_RETRY_NS);
++                }
++            }
++            ur_unlock(r);
++        }
++        if (pf[0].fd < 0) UR_SOONER(now + UR_RETRY_NS);
++        ur_jlock();                                        /* a signal that came before the worker was inside its system call is sent again */
++        for (struct ur_job *j = ur_jobs; j; j = j->next) if (j->abort && !j->done) { ur_job_signal(j); UR_SOONER(now + UR_RETRY_NS); }
++        ur_junlock();
++        if (hot) {                                         /* SQPOLL, awake: look again soon, backing off while nothing arrives */
++            if (++spins < 64) { sched_yield(); UR_SOONER(now); }
++            else UR_SOONER(now + (spins < 1000 ? 50000 : 1000000));
++        } else spins = 0;
++        struct { s64 s, n; } ts, *tp = NULL;
++        if (dl >= 0) { s64 d = dl - ur_mono(); if (d < 0) d = 0; ts.s = d / 1000000000LL; ts.n = d % 1000000000LL; tp = &ts; }
++        long rc = hs(HOP_ppoll, (long) pf, np, (long) tp, 0, 8, 0);
++        if (rc > 0) spins = 0;
++        if (rc > 0 && pf[0].revents) ur_wake_drain(&ur_svc_w);
++#undef UR_SOONER
++    }
++    free(pf); free(cpu);
++    host_thread_exit();
++    return NULL;
++}
++
++/* the guest is about to change its credentials: threads keep their own on Linux, so the service thread is replaced (the next io_uring_enter starts it) */
++static void ur_creds_changed(void) {
++    if (!ur_svc_on) return;
++    ur_glock();
++    ur_svc_epoch++; ur_svc_on = 0;
++    ur_gunlock();
++    for (int i = 0; i < UR_MAXRINGS; i++) if (ur_t[i].used == 1 && (ur_t[i].flags & UR_SETUP_SQPOLL)) __atomic_or_fetch(ur_w(&ur_t[i], UR_RING_SQ_FLAGS), UR_SQ_NEED_WAKEUP, __ATOMIC_SEQ_CST);
++    ur_wake_signal(&ur_svc_w);
++}
++
++/* ---- fork: no thread of ours may hold a ring while the process is copied (clone_common, os/linux/thread.inc.h) */
++static void ur_fork_prepare(void) {
++    if (!ur_any) return;
++    for (;;) {
++        ur_glock();
++        int i = 0;
++        for (; i < UR_MAXRINGS; i++) if (ur_t[i].used == 1 && !ur_trylock(&ur_t[i])) break;
++        if (i == UR_MAXRINGS) break;
++        while (i--) if (ur_t[i].used == 1) ur_unlock(&ur_t[i]);
++        ur_gunlock(); sched_yield();
++    }
++    ur_jlock();
++}
++static void ur_fork_child(struct ur *r);
++static void ur_fork_done(int child) {
++    if (!ur_any) return;
++    if (child) {                                           /* only the forking thread exists here */
++        while (ur_jobs) { struct ur_job *j = ur_jobs; ur_jobs = j->next; free(j->cpu); free(j); }
++        ur_njobs = 0; ur_svc_on = 0;
++        ur_wake_close(&ur_svc_w);
++    }
++    ur_junlock();
++    for (int i = 0; i < UR_MAXRINGS; i++) if (ur_t[i].used == 1) { if (child) ur_fork_child(&ur_t[i]); ur_unlock(&ur_t[i]); }
++    ur_gunlock();
++}
+diff -ruN a/src/guest/x86_64/linux/uring_ext.inc.h b/src/guest/x86_64/linux/uring_ext.inc.h
+--- a/src/guest/x86_64/linux/uring_ext.inc.h	1970-01-01 07:00:00.000000000 +0700
++++ b/src/guest/x86_64/linux/uring_ext.inc.h	2026-12-05 10:40:02.205254304 +0700
+@@ -0,0 +1,240 @@
++/* src/guest/x86_64/linux/uring_ext.inc.h - futex, waitid, socket URING_CMD, blocking open / connect, BPF filters and ring resizing of the emulated io_uring
++ * (included by uring.inc.h, which has the ABI and the request machinery).  SPDX-License-Identifier: Apache-2.0 */
++
++/* a NUL terminated path of the guest */
++static long ur_copy_path(char *dst, u64 src, size_t cap) {
++    for (size_t n = 0; n < cap; ) {
++        size_t chunk = UR_PAGE - ((src + n) & (UR_PAGE - 1));
++        if (chunk > cap - n) chunk = cap - n;
++        if (!src || guest_copy(0, (void *) (src + n), dst + n, chunk) < 0) return -EFAULT;
++        if (memchr(dst + n, 0, chunk)) return 0;
++        n += chunk;
++    }
++    return -ENAMETOOLONG;
++}
++
++/* OPENAT2: the kernel copies struct open_how when it takes the entry.  The BPF filters and the open itself both use this one copy: the program may
++ * rewrite its own while the request waits (a chain, IO_DRAIN, another thread). */
++static long ur_prep_how(struct ur_req *q) {
++    u64 hsz = QLEN(q);
++    memset(q->how, 0, sizeof q->how);
++    if (hsz < 24) return -EINVAL;
++    if (hsz > sizeof q->how) return -E2BIG;
++    return guest_copy(0, (void *) QOFF(q), q->how, (size_t) hsz) < 0 ? -EFAULT : 0;
++}
++
++/* ---- OPENAT / OPENAT2.  The kernel's first try is non-blocking (a FIFO opens for reading at once, for writing gives ENXIO); IOSQE_ASYNC sends the open of a FIFO
++ * or device to a worker, where it waits like open().  Returns 0 with *res set, or 1 (a worker has it). */
++static int ur_open(struct ur *r, struct ur_req *q, s32 *res) {
++    int two = QOP(q) == UR_OP_OPENAT2;
++    u64 how[8] = {0}, hsz = 0, flags; long x;
++    if (two) {
++        hsz = QLEN(q);
++        memcpy(how, q->how, sizeof how);
++        flags = how[0];
++    } else flags = QXF(q);
++    if (QFIDX(q) && (flags & 02000000 /* O_CLOEXEC */)) { *res = -EINVAL; return 0; }
++    int block = !(flags & (UR_O_NONBLOCK | 010000000 /* O_PATH */ | 0100 /* O_CREAT */ | 01000 /* O_TRUNC */));
++    if (block && (QFL(q) & UR_SQE_ASYNC)) {
++        u8 st[160];
++        x = SYS(262, QFD(q), QADDR(q), st, (flags & 0400000 /* O_NOFOLLOW */) ? 0x100 : 0, 0, 0);
++        u32 m = x < 0 ? 0 : *(u32 *) (st + 24) & 0170000;
++        if (m == 0010000 || m == 0020000) {
++            struct ur_job *j = ur_job_new(r, q, 4096 + sizeof how);
++            if (!j) { *res = -EAGAIN; return 0; }
++            char *path = (char *) j->data;
++            if ((x = ur_copy_path(path, QADDR(q), 4096)) < 0) { free(j->cpu); free(j); *res = (s32) x; return 0; }
++            u8 *h = (u8 *) j->data + 4096; memcpy(h, how, sizeof how);
++            j->open = 1; j->nr = two ? 437 : 257;
++            j->a[0] = (u64) (s64) QFD(q); j->a[1] = (u64) path; j->a[2] = two ? (u64) h : flags; j->a[3] = two ? hsz : QLEN(q);
++            if ((x = ur_job_go(q, j)) < 0) { *res = (s32) x; return 0; }
++            return 1;
++        }
++        block = 0;
++    }
++    if (two) { if (block) how[0] |= UR_O_NONBLOCK; x = SYS(437, QFD(q), QADDR(q), how, hsz, 0, 0); }
++    else x = SYS(257, QFD(q), QADDR(q), flags | (block ? UR_O_NONBLOCK : 0), QLEN(q), 0, 0);
++    if (block && x >= 0) { long f = SYS(72, x, 3 /* F_GETFL */, 0, 0, 0, 0); if (f >= 0) SYS(72, x, 4 /* F_SETFL */, f & ~UR_O_NONBLOCK, 0, 0, 0); }
++    if (x >= 0 && QFIDX(q)) x = ur_slot_install(r, QFIDX(q), x);
++    *res = (s32) x;
++    return 0;
++}
++
++/* a connect that cannot be started without blocking (AF_UNIX, the listener's backlog is full) */
++static long ur_connect_job(struct ur *r, struct ur_req *q, long fd) {
++    u32 len = (u32) QOFF(q);
++    if (len > 128) return -EINVAL;
++    struct ur_job *j = ur_job_new(r, q, 128);
++    if (!j) return -EAGAIN;
++    if (guest_copy(0, (void *) QADDR(q), j->data, len) < 0) { free(j->cpu); free(j); return -EFAULT; }
++    j->nr = 42; j->a[0] = (u64) fd; j->a[1] = (u64) j->data; j->a[2] = len;
++    return ur_job_go(q, j);
++}
++
++/* ---- futex (IORING_OP_FUTEX_*): the host's futex, on the guest's own words (guest addresses are host addresses) */
++#define UR_FUTEX2_U32 2u
++#define UR_FUTEX2_PRIVATE 128u
++struct ur_waitv { u64 val, uaddr; u32 flags, resv; };
++static long ur_futex_word(u64 uaddr, u32 flags, u32 *v) {       /* check one futex and read it */
++    if ((flags & ~UR_FUTEX2_PRIVATE) != UR_FUTEX2_U32) return -EINVAL;
++    if (uaddr & 3) return -EINVAL;
++    return (!uaddr || guest_copy(0, (void *) uaddr, v, 4) < 0) ? -EFAULT : 0;
++}
++static int ur_futex(struct ur *r, struct ur_req *q, s32 *res) {
++    u8 op = QOP(q); u32 flags = (u32) QFD(q), v = 0; long x;
++#define URF(e) do { *res = (s32) (e); return 0; } while (0)
++    if (op == UR_OP_FUTEX_WAITV) {
++        u32 n = QLEN(q);
++        if (QFD(q) || QBUF(q) || QFIDX(q) || QOFF(q) || QXF(q) || QADDR3(q) || !n || n > 128) URF(-EINVAL);
++        struct ur_job *j = ur_job_new(r, q, n * sizeof(struct ur_waitv));
++        if (!j) URF(-EAGAIN);
++        struct ur_waitv *w = (struct ur_waitv *) j->data;
++        x = (!QADDR(q) || guest_copy(0, (void *) QADDR(q), w, n * sizeof *w) < 0) ? -EFAULT : 0;
++        for (u32 i = 0; !x && i < n; i++) {
++            if (w[i].resv || (w[i].val >> 32)) x = -EINVAL;
++            else if (!(x = ur_futex_word(w[i].uaddr, w[i].flags, &v)) && v != (u32) w[i].val) x = -EAGAIN;
++        }
++#ifndef HOP_futex_waitv
++        if (!x) x = -ENOSYS;
++#endif
++        if (x) { free(j->cpu); free(j); URF(x); }
++#ifdef HOP_futex_waitv
++        j->raw = 1; j->sync = 1; j->nr = HOP_futex_waitv; j->a[0] = (u64) w; j->a[1] = n; j->a[4] = 1 /* CLOCK_MONOTONIC */;
++#endif
++        if ((x = ur_job_go(q, j)) < 0) URF(x);
++        ur_job_wait_asleep(j);
++        return 1;
++    }
++    u64 val = QOFF(q), mask = QADDR3(q), uaddr = QADDR(q);
++    if (QLEN(q) || QXF(q) || QBUF(q) || QFIDX(q) || (val >> 32) || (mask >> 32)) URF(-EINVAL);
++    if ((x = ur_futex_word(uaddr, flags, &v)) < 0) URF(x);
++    if (!mask) URF(-EINVAL);
++    int priv = (flags & UR_FUTEX2_PRIVATE) ? 128 : 0;
++    if (op == UR_OP_FUTEX_WAKE) {
++        if (!val) URF(0);                                 /* futex() would wake one: io_uring's wake is strict */
++        URF(hs(HOP_futex, (long) uaddr, 10 /* FUTEX_WAKE_BITSET */ | priv, (long) val, 0, 0, (long) mask));
++    }
++    if (v != (u32) val) URF(-EAGAIN);
++    struct ur_job *j = ur_job_new(r, q, 0);
++    if (!j) URF(-EAGAIN);
++    j->raw = 1; j->sync = 1; j->nr = HOP_futex;
++    j->a[0] = uaddr; j->a[1] = 9 /* FUTEX_WAIT_BITSET */ | priv; j->a[2] = val; j->a[5] = mask;
++    if ((x = ur_job_go(q, j)) < 0) URF(x);
++    ur_job_wait_asleep(j);
++    return 1;
++#undef URF
++}
++
++/* the result of a worker as the CQE reports it */
++static long ur_job_result(struct ur_req *q, struct ur_job *j, long res) {
++    if (QOP(q) == UR_OP_FUTEX_WAIT) return res == -EAGAIN ? 0 : res;      /* the word changed between the submit's check and the wait: a wake-up */
++    if (QOP(q) == UR_OP_FUTEX_WAITV && res == -EAGAIN) {
++        const struct ur_waitv *w = (const struct ur_waitv *) j->data;
++        for (u32 i = 0; i < QLEN(q); i++) { u32 v; if (guest_copy(0, (void *) w[i].uaddr, &v, 4) >= 0 && v != (u32) w[i].val) return (long) i; }
++        return 0;
++    }
++    return res;
++}
++
++/* ---- WAITID: asked with WNOHANG until a child has something to report */
++static int ur_waitid(struct ur *r, struct ur_req *q, s32 *res) {
++    if (QADDR(q) || QBUF(q) || QADDR3(q) || QXF(q)) { *res = -EINVAL; return 0; }
++    u8 si[128]; memset(si, 0, sizeof si);
++    u32 opt = QFIDX(q);
++    long x = SYS(247, QLEN(q), QFD(q), si, opt | 1 /* WNOHANG */, 0, 0);
++    if (x >= 0 && !*(s32 *) (si + 16) /* si_pid */ && !(opt & 1)) {
++        if (q->want < 5) q->want++;
++        q->state = URS_RETRY; q->deadline = ur_mono() + q->want * 1000000LL;
++        return 1;
++    }
++    if (x >= 0 && QOFF(q) && guest_copy(1, (void *) QOFF(q), si, sizeof si) < 0) x = -EFAULT;
++    *res = (s32) x;
++    return 0;
++}
++
++/* ---- URING_CMD on a socket (SOCKET_URING_OP_*).  Other files (NVMe passthrough ...) have no command pemu can run. */
++static long ur_sock_cmd(struct ur *r, struct ur_req *q, long fd) {
++    u32 cmd = (u32) QOFF(q), level = (u32) QADDR(q), name = (u32) (QADDR(q) >> 32);
++    if (QXF(q)) return -EINVAL;                           /* IORING_URING_CMD_FIXED / MULTISHOT: not for these commands */
++    int dom = 0; u32 dl = 4;
++    long x = SYS(55, fd, 1 /* SOL_SOCKET */, 39 /* SO_DOMAIN */, &dom, &dl, 0);
++    if (x < 0) return x == -ENOTSOCK ? -EOPNOTSUPP : x;
++    switch (cmd) {
++    case 0: case 1: {                                     /* SIOCINQ, SIOCOUTQ: internet sockets have them */
++        int v = 0;
++        if (dom != 2 && dom != 10) return -EOPNOTSUPP;
++        x = SYS(16, fd, cmd ? 0x5411 : 0x541B, &v, 0, 0, 0);
++        return x < 0 ? x : v; }
++    case 2: {                                             /* GETSOCKOPT: the result is the length */
++        int ol = (int) QFIDX(q);
++        if (level != 1) return -EOPNOTSUPP;
++        x = SYS(55, fd, level, name, QADDR3(q), &ol, 0);
++        return x < 0 ? x : ol; }
++    case 3: return SYS(54, fd, level, name, QADDR3(q), QFIDX(q), 0);
++    case 5:                                               /* GETSOCKNAME (QFIDX: 0 own name, 1 peer) */
++        if (QPRIO(q) || QLEN(q) || QFIDX(q) > 1) return -EINVAL;
++        return SYS(QFIDX(q) ? 52 : 51, fd, QADDR(q), QADDR3(q), 0, 0, 0);
++    }
++    return -EOPNOTSUPP;
++}
++
++/* ---- BPF filters on opcodes (IORING_REGISTER_BPF_FILTER, per ring): classic BPF over struct io_uring_bpf_ctx, run by the same interpreter as guest seccomp */
++#define UR_BPF_CTX 40u                                /* user_data@0 opcode@8 sqe_flags@9 pdu_size@10, aux data@16 (open: flags, mode, resolve; socket: family, type, protocol) */
++#define UR_BPF_DENY_REST 1u
++#define UR_BPF_SZ_STRICT 2u
++struct ur_flt { struct ur_flt *next; u32 len; struct core_bpf insn[]; };
++struct ur_bpf { struct ur_flt *f[UR_OP_LAST]; u8 deny[UR_OP_LAST]; };
++static u8 ur_bpf_pdu(u32 op) { return op == UR_OP_SOCKET ? 12 : (op == UR_OP_OPENAT || op == UR_OP_OPENAT2) ? 24 : 0; }
++static void ur_bpf_free(struct ur *r) {
++    if (!r->bpf) return;
++    for (int i = 0; i < UR_OP_LAST; i++) while (r->bpf->f[i]) { struct ur_flt *f = r->bpf->f[i]; r->bpf->f[i] = f->next; free(f); }
++    free(r->bpf); r->bpf = NULL;
++}
++static long ur_bpf_run(struct ur *r, struct ur_req *q) {      /* 0 or -EACCES */
++    u8 op = QOP(q);
++    if (r->bpf->deny[op]) return -EACCES;
++    if (!r->bpf->f[op]) return 0;
++    u64 ctx[8] = {0}; u8 *b = (u8 *) ctx;                     /* the size of struct seccomp_data, which sc_run() takes */
++    ctx[0] = QUD(q); b[8] = op; b[9] = QFL(q); b[10] = ur_bpf_pdu(op);
++    if (op == UR_OP_SOCKET) { u32 *s = (u32 *) (b + 16); s[0] = (u32) QFD(q); s[1] = (u32) QOFF(q) & 0xf; s[2] = QLEN(q); }
++    else if (op == UR_OP_OPENAT || op == UR_OP_OPENAT2) {
++        u64 how[3] = {0};
++        if (op == UR_OP_OPENAT) { how[0] = QXF(q); how[1] = (how[0] & (0100 | 020000000)) ? QLEN(q) & 07777 : 0; }
++        else memcpy(how, q->how, sizeof how);
++        if (!(how[0] & 010000000 /* O_PATH */)) how[0] |= 0100000 /* O_LARGEFILE, as the kernel's prep adds */;
++        memcpy(b + 16, how, sizeof how);
++    }
++    for (struct ur_flt *f = r->bpf->f[op]; f; f = f->next)
++        if (!sc_run(f->insn, f->len, (const struct sc_data *) ctx)) return -EACCES;
++    return 0;
++}
++static long ur_reg_bpf(struct ur *r, u64 arg, u32 nr) {
++    u8 a[72]; long e;
++    if (nr != 1) return -EINVAL;
++    if (!arg || guest_copy(0, (void *) arg, a, sizeof a) < 0) return -EFAULT;
++    if (*(u16 *) a != 1 /* IO_URING_BPF_CMD_FILTER */ || *(u16 *) (a + 2) || *(u32 *) (a + 4)) return -EINVAL;
++    u32 op = *(u32 *) (a + 8), flags = *(u32 *) (a + 12), len = *(u32 *) (a + 16); u8 pdu = a[20]; u64 ptr = *(u64 *) (a + 24);
++    if (op >= UR_OP_LAST || (flags & ~(UR_BPF_DENY_REST | UR_BPF_SZ_STRICT))) return -EINVAL;
++    for (int i = 21; i < 24; i++) if (a[i]) return -EINVAL;
++    for (int i = 32; i < 72; i++) if (a[i]) return -EINVAL;
++    if (!len || len > 4096) return -EINVAL;
++    u8 have = ur_bpf_pdu(op);
++    e = (pdu != have && ((flags & UR_BPF_SZ_STRICT) || pdu > have)) ? -EMSGSIZE : 0;
++    if (guest_copy(1, (void *) (arg + 20), &have, 1) < 0) return -EFAULT;
++    if (e) return e;
++    struct ur_flt *f = malloc(sizeof *f + (size_t) len * sizeof f->insn[0]);
++    if (!f) return -ENOMEM;
++    f->len = len;
++    if (!ptr || guest_copy(0, (void *) ptr, f->insn, (size_t) len * sizeof f->insn[0]) < 0) { free(f); return -EFAULT; }
++    for (u32 i = 0; i < len; i++) {
++        struct core_bpf *in = &f->insn[i];
++        if (in->code == (PB_LD | PB_W | PB_LEN)) { in->code = PB_LD | PB_IMM; in->k = UR_BPF_CTX; }
++        else if (in->code == (PB_LDX | PB_W | PB_LEN)) { in->code = PB_LDX | PB_IMM; in->k = UR_BPF_CTX; }
++        else if ((in->code == (PB_LD | PB_W | PB_ABS) && in->k >= UR_BPF_CTX) || in->code == (PB_ALU | PB_MOD | PB_K) || in->code == (PB_ALU | PB_MOD | PB_X)) { free(f); return -EINVAL; }
++    }
++    if ((e = sc_check(f->insn, len)) < 0) { free(f); return e; }
++    if (!r->bpf && !(r->bpf = calloc(1, sizeof *r->bpf))) { free(f); return -ENOMEM; }
++    f->next = r->bpf->f[op]; r->bpf->f[op] = f;
++    if (flags & UR_BPF_DENY_REST) for (u32 i = 0; i < UR_OP_LAST; i++) if (i != op && !r->bpf->f[i]) r->bpf->deny[i] = 1;
++    return 0;
++}
+diff -ruN a/src/os/linux/signal.inc.h b/src/os/linux/signal.inc.h
+--- a/src/os/linux/signal.inc.h	2026-12-05 03:21:40.000000000 +0700
++++ b/src/os/linux/signal.inc.h	2026-12-05 10:09:15.829291199 +0700
+@@ -32,8 +32,10 @@
+ 
+ /* Android (and containers) kill a process with SIGSYS when it calls a syscall its seccomp filter does not allow.
+  * The emulator forwards guest syscalls to the host, so turn such a kill into -ENOSYS: guests (glibc) then fall back. */
++static __thread int g_internal;                         /* a thread of pemu's own (io_uring service / worker): SIGSYS from tgkill only interrupts its system call */
+ static void hsys(int s, siginfo_t*si, void*u) {
+     ucontext_t*uc = u; (void) s;
++    if (g_internal && si && si->si_code == -6 /* SI_TKILL */) return;
+ #ifdef si_syscall
+     if (si) log_ev("host-seccomp", (unsigned long long) si->si_syscall + 1, "the host's seccomp filter blocked host syscall %d (forwarded for the guest), answered ENOSYS", (int) si->si_syscall);
+ #else
+diff -ruN a/src/os/linux/thread.inc.h b/src/os/linux/thread.inc.h
+--- a/src/os/linux/thread.inc.h	2026-12-05 03:21:40.000000000 +0700
++++ b/src/os/linux/thread.inc.h	2026-12-05 10:09:15.829365812 +0700
+@@ -1,6 +1,7 @@
+ /* src/os/linux/thread.inc.h - threads and clone / fork / clone3; shared by every guest. Needs guest_set_sp / guest_set_tls / guest_set_retval from guest/<arch>/linux/guest.inc.h. SPDX-License-Identifier: Apache-2.0 */
+ /* ---- threads: every guest thread is one host pthread running its own interpreter loop ---- */
+ static void run(CPU*c);
++static void ur_fork_prepare(void), ur_fork_done(int child);     /* the emulated io_uring of the guest layer: its threads and locks across fork() */
+ typedef struct { CPU cpu; u64 flags, ptid, ctid; volatile int*tidout; struct sc_task sct; } ThArg;
+ static CPU g_dead_cpu;                                  /* a host signal that arrives after the CPU of an exiting thread is freed lands here (PENDP() is g_cur->pw) */
+ static void thread_exit(CPU*c) {
+@@ -65,15 +66,18 @@
+ #endif
+     int svlk = sysv_fork_prepare();                 /* System V IPC: the table stays locked until the child's records are in (shm.inc.h) */
+     lk_fork_prepare();                              /* image rootfs: parent and child share the lock descriptors (image_lock.inc.h) */
++    ur_fork_prepare();                              /* io_uring: no ring is half-way through an operation */
+     long pid = host_fork(); int fe = errno;
+ #ifdef HAVE_JIT
+     if (g_jit_on) jit_atfork(pid == 0 ? 2 : 1);
+ #endif
+     if (pid != 0) lk_fork_done();
++    if (pid != 0) ur_fork_done(0);
+     if (pid != 0) sysv_fork_end(svlk, pid);         /* the parent: records for the child (or just the unlock when the fork failed) */
+     if (pid < 0) return -fe;
+     if (pid == 0) {
+         atfork_child();                                                         /* a lock (or half-done table edit) of another thread at fork time would stay locked in the child */
++        ur_fork_done(1);
+         if (isclone && stack) guest_set_sp(c, stack);
+         if (isclone && (flags & 0x01000000)) *(u32*) ctid = (u32) host_getpid();      /* CHILD_SETTID */
+         if (isclone && (flags & 0x00080000)) guest_set_tls(c, tls);                       /* SETTLS */
+diff -ruN a/tests/guests/uring_async.c b/tests/guests/uring_async.c
+--- a/tests/guests/uring_async.c	1970-01-01 07:00:00.000000000 +0700
++++ b/tests/guests/uring_async.c	2026-12-05 10:39:51.231010836 +0700
+@@ -0,0 +1,320 @@
++/* tests/guests/uring_async.c - x86_64 guest for tests/integration/uring.sh: blocking operations, progress without io_uring_enter, SQPOLL, URING_CMD, WAITID, futex, ring resizing.  SPDX-License-Identifier: Apache-2.0
++ * usage: guest DIR   (DIR is a writable directory inside the guest's view).  Prints "ok NAME" / "FAIL NAME ..." per check; exit status = number of failures.
++ * It must give the same output natively and under pemu (with or without a rootfs).
++ * usage: guest DIR pemu   adds the checks that cannot be compared with every host kernel (BPF filters, LINK_TIMEOUT on a blocked open, SCM_RIGHTS). */
++#define _GNU_SOURCE
++#include <stdio.h>
++#include <errno.h>
++#include <string.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <poll.h>
++#include <time.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/uio.h>
++#include <sys/syscall.h>
++#include <sys/eventfd.h>
++#include <sys/wait.h>
++#include <linux/io_uring.h>
++#include <linux/time_types.h>
++
++static int fails;
++#define CHECK(name, cond) do { if (cond) printf("ok %s\n", name); else { printf("FAIL %s (line %d, errno %d)\n", name, __LINE__, errno); fails++; } } while (0)
++
++/* a CHECK of the FIFO opens that also reports the last completions seen, for a failure that is hard to reproduce */
++#define FCHECK(name, cond) do { int ok_ = !!(cond); CHECK(name, ok_); if (!ok_) printf("# res[1]=%d res[2]=%d last cqe: user_data=%llu res=%d\n", res[1], res[2], (unsigned long long) c.user_data, c.res); } while (0)
++
++struct ring { int fd; struct io_uring_params p; unsigned *sqhead, *sqtail, *sqmask, *sqarr, *cqhead, *cqtail, *cqmask; struct io_uring_sqe *sqes; struct io_uring_cqe *cqes; unsigned pending; };
++
++static int ring_init(struct ring *r, unsigned n, unsigned flags) {
++    memset(r, 0, sizeof *r); r->p.flags = flags;
++    r->fd = (int) syscall(__NR_io_uring_setup, n, &r->p);
++    if (r->fd < 0) return -1;
++    size_t sqsz = r->p.sq_off.array + r->p.sq_entries * sizeof(unsigned), cqsz = r->p.cq_off.cqes + r->p.cq_entries * sizeof(struct io_uring_cqe);
++    if (r->p.features & IORING_FEAT_SINGLE_MMAP) { if (cqsz > sqsz) sqsz = cqsz; cqsz = sqsz; }
++    char *sq = mmap(0, sqsz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, r->fd, IORING_OFF_SQ_RING);
++    char *cq = (r->p.features & IORING_FEAT_SINGLE_MMAP) ? sq : mmap(0, cqsz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, r->fd, IORING_OFF_CQ_RING);
++    r->sqes = mmap(0, r->p.sq_entries * sizeof(struct io_uring_sqe), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, r->fd, IORING_OFF_SQES);
++    if (sq == MAP_FAILED || cq == MAP_FAILED || r->sqes == MAP_FAILED) return -2;
++    r->sqhead = (unsigned *) (sq + r->p.sq_off.head); r->sqtail = (unsigned *) (sq + r->p.sq_off.tail); r->sqmask = (unsigned *) (sq + r->p.sq_off.ring_mask);
++    r->sqarr = (unsigned *) (sq + r->p.sq_off.array);
++    r->cqhead = (unsigned *) (cq + r->p.cq_off.head); r->cqtail = (unsigned *) (cq + r->p.cq_off.tail); r->cqmask = (unsigned *) (cq + r->p.cq_off.ring_mask);
++    r->cqes = (struct io_uring_cqe *) (cq + r->p.cq_off.cqes);
++    return 0;
++}
++static struct io_uring_sqe *get_sqe(struct ring *r) {
++    unsigned t = *r->sqtail, idx = t & *r->sqmask;
++    struct io_uring_sqe *s = &r->sqes[idx]; memset(s, 0, sizeof *s);
++    if (!(r->p.flags & IORING_SETUP_NO_SQARRAY)) r->sqarr[idx] = idx; __atomic_store_n(r->sqtail, t + 1, __ATOMIC_RELEASE); r->pending++;
++    return s;
++}
++static long ring_enter(struct ring *r, unsigned wait) {
++    long n = syscall(__NR_io_uring_enter, r->fd, r->pending, wait, wait ? IORING_ENTER_GETEVENTS : 0, 0, 0);
++    if (n >= 0) r->pending -= (unsigned) n;
++    return n;
++}
++static int reap(struct ring *r, struct io_uring_cqe *out) {
++    unsigned h = *r->cqhead; if (h == __atomic_load_n(r->cqtail, __ATOMIC_ACQUIRE)) return 0;
++    *out = r->cqes[h & *r->cqmask]; __atomic_store_n(r->cqhead, h + 1, __ATOMIC_RELEASE); return 1;
++}
++/* submit what is queued, wait for one completion */
++static int run1(struct ring *r, struct io_uring_cqe *c) { if (ring_enter(r, 1) < 0) return -1; return reap(r, c) ? 0 : -2; }
++static int do_op(struct ring *r, struct io_uring_sqe *s, struct io_uring_cqe *c) { (void) s; if (run1(r, c)) return -1000; return c->res; }
++static void prep_rw(struct io_uring_sqe *s, int op, int fd, const void *buf, unsigned len, long off) { s->opcode = op; s->fd = fd; s->addr = (uint64_t) (uintptr_t) buf; s->len = len; s->off = off; }
++
++
++#include <signal.h>
++#include <sched.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <sys/ioctl.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
++#include <linux/futex.h>
++#include <linux/filter.h>
++
++#ifndef FUTEX2_SIZE_U32
++#define FUTEX2_SIZE_U32 2
++#endif
++#ifndef FUTEX2_PRIVATE
++#define FUTEX2_PRIVATE 128
++#endif
++#define OP_WAITID 50
++#define OP_FUTEX_WAIT 51
++#define OP_FUTEX_WAKE 52
++#define OP_FUTEX_WAITV 53
++#define REG_RESIZE 33
++
++static long ms_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000 + t.tv_nsec / 1000000; }
++/* watch the CQ ring in memory only: no system call on the ring */
++static int spin_cqe(struct ring *r, struct io_uring_cqe *c, int ms) { long end = ms_now() + ms; while (ms_now() < end) { if (reap(r, c)) return 1; sched_yield(); } return 0; }
++/* up to n completions into res[user_data], waiting at most ms */
++static int collect(struct ring *r, int n, int *res, int ms) { struct io_uring_cqe c; int got = 0; while (got < n && spin_cqe(r, &c, ms)) { if (c.user_data < 16) res[c.user_data] = c.res; got++; } return got; }
++static struct io_uring_sqe *sqe(struct ring *r, int op, int fd, uint64_t ud) { struct io_uring_sqe *s = get_sqe(r); s->opcode = (uint8_t) op; s->fd = fd; s->user_data = ud; return s; }
++/* IORING_REGISTER_BPF_FILTER, spelled out: the build host's headers may not have it */
++struct flt_arg { uint16_t cmd_type, cmd_flags; uint32_t resv, opcode, flags, filter_len; uint8_t pdu_size, resv2[3]; uint64_t filter_ptr, resv3[5]; };
++static long add_filter(int ring, int opcode, int flags, struct sock_filter *f, int n, int pdu) {
++    struct flt_arg a; memset(&a, 0, sizeof a); a.cmd_type = 1; a.opcode = (uint32_t) opcode; a.flags = (uint32_t) flags; a.filter_len = (uint32_t) n; a.pdu_size = (uint8_t) pdu; a.filter_ptr = (uint64_t) (uintptr_t) f;
++    return syscall(__NR_io_uring_register, ring, 37, &a, 1);
++}
++/* a NOP for an SQPOLL ring: the entry is complete BEFORE the tail moves, because the poller takes it from then on (get_sqe above moves the tail first) */
++static void sqpoll_nop(struct ring *r, uint64_t ud) {
++    unsigned t = *r->sqtail, idx = t & *r->sqmask;
++    struct io_uring_sqe *s = &r->sqes[idx]; memset(s, 0, sizeof *s); s->opcode = IORING_OP_NOP; s->fd = -1; s->user_data = ud;
++    r->sqarr[idx] = idx; __atomic_store_n(r->sqtail, t + 1, __ATOMIC_SEQ_CST);
++}
++static void prep_open(struct ring *r, const char *p, int flags, uint64_t ud) { struct io_uring_sqe *s = sqe(r, IORING_OP_OPENAT, AT_FDCWD, ud); s->addr = (uint64_t) (uintptr_t) p; s->open_flags = flags; }
++
++int main(int argc, char **argv) {
++    setvbuf(stdout, NULL, _IOLBF, 0);
++    alarm(60);
++    const char *dir = argc > 1 ? argv[1] : "/tmp";
++    char fifo[256]; snprintf(fifo, sizeof fifo, "%s/ur_fifo", dir); unlink(fifo);
++    struct ring R, *r = &R; struct io_uring_cqe c = { 0 }; int res[16] = { 0 };
++    if (ring_init(r, 16, 0)) { printf("FAIL setup (errno %d)\n", errno); return 1; }
++
++    /* completions appear while the program only looks at the CQ in memory */
++    { int p[2]; pipe(p); char b[8] = {0}; struct io_uring_sqe *s = sqe(r, IORING_OP_READ, p[0], 1); s->addr = (uint64_t) (uintptr_t) b; s->len = 4; ring_enter(r, 0);
++      write(p[1], "spin", 4); CHECK("spin-pipe-read", spin_cqe(r, &c, 3000) && c.res == 4 && !memcmp(b, "spin", 4)); close(p[0]); close(p[1]); }
++    { struct __kernel_timespec ts = { 0, 30000000 }; struct io_uring_sqe *s = sqe(r, IORING_OP_TIMEOUT, -1, 2); s->addr = (uint64_t) (uintptr_t) &ts; s->len = 1; ring_enter(r, 0);
++      CHECK("spin-timeout", spin_cqe(r, &c, 3000) && c.res == -ETIME); }
++    { int p[2]; pipe(p); struct io_uring_sqe *s = sqe(r, IORING_OP_POLL_ADD, p[0], 3); s->poll32_events = POLLIN; s->len = IORING_POLL_ADD_MULTI; ring_enter(r, 0);
++      char x; int n = 0; for (int i = 0; i < 3; i++) { write(p[1], "a", 1); if (spin_cqe(r, &c, 3000) && c.user_data == 3 && (c.res & POLLIN)) n++; read(p[0], &x, 1); usleep(30000); while (reap(r, &c)) ; }
++      CHECK("spin-multishot-poll", n == 3);
++      s = sqe(r, IORING_OP_POLL_REMOVE, -1, 4); s->addr = 3; ring_enter(r, 0); res[3] = res[4] = 1; collect(r, 2, res, 2000); CHECK("multishot-remove", res[3] == -ECANCELED && res[4] == 0); close(p[0]); close(p[1]); }
++
++    /* opening a FIFO: as in the kernel, a plain OPENAT does not wait for the other end; with IOSQE_ASYNC it does, on a worker */
++    CHECK("mkfifo", mkfifo(fifo, 0600) == 0);
++    { prep_open(r, fifo, O_RDONLY, 1); long t = ms_now(); ring_enter(r, 1); res[1] = -999; collect(r, 1, res, 2000);
++      FCHECK("fifo-open-read-immediate", res[1] >= 0 && ms_now() - t < 1000); FCHECK("fifo-open-leaves-blocking", res[1] >= 0 && !(fcntl(res[1], F_GETFL) & O_NONBLOCK)); close(res[1]);
++      prep_open(r, fifo, O_WRONLY, 1); ring_enter(r, 1); res[1] = -999; collect(r, 1, res, 2000); FCHECK("fifo-open-write-enxio", res[1] == -ENXIO); }
++#define ASYNC_LAST() (r->sqes[(*r->sqtail - 1) & *r->sqmask].flags |= IOSQE_ASYNC)
++    { prep_open(r, fifo, O_RDONLY, 1); ASYNC_LAST(); long t = ms_now(); long n = ring_enter(r, 0); FCHECK("fifo-open-does-not-block-enter", n == 1 && ms_now() - t < 1000 && !spin_cqe(r, &c, 100));
++      sqe(r, IORING_OP_NOP, -1, 2); ring_enter(r, 1); CHECK("nop-while-open-waits", reap(r, &c) && c.user_data == 2);
++      int w = open(fifo, O_WRONLY); int got = spin_cqe(r, &c, 3000); FCHECK("fifo-open-completes", w >= 0 && got && c.user_data == 1 && c.res >= 0); close(c.res); close(w); }
++    /* the path may be reused as soon as the submit returned */
++    { char path[256]; strcpy(path, fifo); prep_open(r, path, O_WRONLY, 1); ASYNC_LAST(); ring_enter(r, 0); memset(path, 'x', sizeof path - 1);
++      usleep(30000); int rd = open(fifo, O_RDONLY); int got = spin_cqe(r, &c, 3000); FCHECK("fifo-open-path-stable", got && c.res >= 0); close(c.res); close(rd); }
++    /* cancel a running open */
++    { prep_open(r, fifo, O_RDONLY, 1); ASYNC_LAST(); ring_enter(r, 0); usleep(50000); struct io_uring_sqe *s = sqe(r, IORING_OP_ASYNC_CANCEL, -1, 2); s->addr = 1; ring_enter(r, 0);
++      res[1] = res[2] = 1; int n = collect(r, 2, res, 3000); FCHECK("cancel-fifo-open", n == 2 && res[1] < 0 && res[2] == -EALREADY); }
++    /* AF_UNIX connect to a listener whose backlog is full: the connect waits, enter does not */
++    { struct sockaddr_un un = { .sun_family = AF_UNIX }; snprintf(un.sun_path, sizeof un.sun_path, "%s/ur_sock", dir); unlink(un.sun_path);
++      int ls = socket(AF_UNIX, SOCK_STREAM, 0); CHECK("unix-listen", bind(ls, (struct sockaddr *) &un, sizeof un) == 0 && listen(ls, 0) == 0);
++      int a = socket(AF_UNIX, SOCK_STREAM, 0); connect(a, (struct sockaddr *) &un, sizeof un);
++      int b = socket(AF_UNIX, SOCK_STREAM, 0); struct io_uring_sqe *s = sqe(r, IORING_OP_CONNECT, b, 1); s->addr = (uint64_t) (uintptr_t) &un; s->off = sizeof un;
++      long t = ms_now(); ring_enter(r, 0); CHECK("connect-does-not-block-enter", ms_now() - t < 1000 && !spin_cqe(r, &c, 100));
++      int x = accept(ls, 0, 0); int got = spin_cqe(r, &c, 3000); CHECK("connect-completes", got && c.res == 0); close(x); close(a); close(b); close(ls); unlink(un.sun_path); }
++    /* a write larger than the room of a pipe: a short write, as in the kernel */
++    { int p[2]; pipe(p); static char big[300000]; memset(big, 'w', sizeof big);
++      struct io_uring_sqe *s = sqe(r, IORING_OP_WRITE, p[1], 1); s->addr = (uint64_t) (uintptr_t) big; s->len = sizeof big; s->off = -1;
++      long t = ms_now(); ring_enter(r, 0); int got = spin_cqe(r, &c, 2000); CHECK("big-write-short", ms_now() - t < 1000 && got && c.res == 65536); close(p[0]); close(p[1]); }
++    unlink(fifo);
++
++    /* futex */
++    { static uint32_t f = 7; struct io_uring_sqe *s;
++      s = sqe(r, OP_FUTEX_WAIT, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE, 1); s->addr = (uint64_t) (uintptr_t) &f; s->addr2 = 8; s->addr3 = FUTEX_BITSET_MATCH_ANY; ring_enter(r, 1); CHECK("futex-wait-mismatch", reap(r, &c) && c.res == -EAGAIN);
++      s = sqe(r, OP_FUTEX_WAIT, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE, 1); s->addr = (uint64_t) (uintptr_t) &f; s->addr2 = 7; s->addr3 = FUTEX_BITSET_MATCH_ANY; ring_enter(r, 0);
++      CHECK("futex-wait-pending", !reap(r, &c));
++      long n = syscall(__NR_futex, &f, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0); CHECK("futex-wake-by-syscall", n == 1 && spin_cqe(r, &c, 3000) && c.res == 0);
++      int ok = 0; for (int i = 0; i < 200; i++) {       /* wait and wake in one batch: no wake may be lost */
++          s = sqe(r, OP_FUTEX_WAIT, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE, 1); s->addr = (uint64_t) (uintptr_t) &f; s->addr2 = 7; s->addr3 = FUTEX_BITSET_MATCH_ANY;
++          s = sqe(r, OP_FUTEX_WAKE, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE, 2); s->addr = (uint64_t) (uintptr_t) &f; s->addr2 = 1; s->addr3 = FUTEX_BITSET_MATCH_ANY; ring_enter(r, 0);
++          res[1] = res[2] = -999; if (collect(r, 2, res, 3000) == 2 && res[1] == 0 && res[2] == 1) ok++; else { printf("# round %d: %d %d\n", i, res[1], res[2]); break; } }
++      CHECK("futex-wait-wake-batch", ok == 200);
++      s = sqe(r, OP_FUTEX_WAKE, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE, 2); s->addr = (uint64_t) (uintptr_t) &f; s->addr2 = 0; s->addr3 = FUTEX_BITSET_MATCH_ANY; ring_enter(r, 1); CHECK("futex-wake-zero", reap(r, &c) && c.res == 0);
++      s = sqe(r, OP_FUTEX_WAIT, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE, 1); s->addr = (uint64_t) (uintptr_t) &f; s->addr2 = 7; s->addr3 = FUTEX_BITSET_MATCH_ANY; ring_enter(r, 0);
++      s = sqe(r, IORING_OP_ASYNC_CANCEL, -1, 2); s->addr = 1; ring_enter(r, 0); res[1] = res[2] = 1; collect(r, 2, res, 3000); CHECK("futex-cancel", res[1] == -ECANCELED && res[2] == 1);
++      CHECK("futex-cancel-leaves-no-waiter", syscall(__NR_futex, &f, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0) == 0);
++      static uint32_t f2 = 1; struct { uint64_t val, uaddr; uint32_t flags, resv; } wv[2] = { { 7, (uintptr_t) &f, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE, 0 }, { 1, (uintptr_t) &f2, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE, 0 } };
++      s = sqe(r, OP_FUTEX_WAITV, 0, 1); s->addr = (uint64_t) (uintptr_t) wv; s->len = 2; ring_enter(r, 0); memset(wv, 0, sizeof wv);
++      n = syscall(__NR_futex, &f2, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0); CHECK("futex-waitv", n == 1 && spin_cqe(r, &c, 3000) && c.res == 1); }
++
++    { static uint32_t f3 = 7; struct __kernel_timespec ts = { 0, 50000000 }; struct io_uring_sqe *s = sqe(r, OP_FUTEX_WAIT, FUTEX2_SIZE_U32 | FUTEX2_PRIVATE, 1); s->addr = (uint64_t) (uintptr_t) &f3; s->addr2 = 7; s->addr3 = FUTEX_BITSET_MATCH_ANY; s->flags = IOSQE_IO_LINK;
++      s = sqe(r, IORING_OP_LINK_TIMEOUT, -1, 2); s->addr = (uint64_t) (uintptr_t) &ts; s->len = 1; ring_enter(r, 0); res[1] = res[2] = 1; int n = collect(r, 2, res, 3000);
++      printf("# futex link timeout: op %d timeout %d\n", res[1], res[2]); CHECK("futex-link-timeout", n == 2); }
++
++    /* waitid */
++    { pid_t k = fork(); if (!k) { usleep(100000); _exit(5); }
++      static siginfo_t si; struct io_uring_sqe *s = sqe(r, OP_WAITID, k, 1); s->len = P_PID; s->file_index = WEXITED; s->addr2 = (uint64_t) (uintptr_t) &si; ring_enter(r, 0);
++      CHECK("waitid-pending", !reap(r, &c)); CHECK("waitid", spin_cqe(r, &c, 3000) && c.res == 0 && si.si_pid == k && si.si_status == 5);
++      s = sqe(r, OP_WAITID, k, 1); s->len = P_PID; s->file_index = WEXITED; s->addr2 = (uint64_t) (uintptr_t) &si; ring_enter(r, 1); CHECK("waitid-echild", reap(r, &c) && c.res == -ECHILD);
++      k = fork(); if (!k) { pause(); _exit(0); }
++      s = sqe(r, OP_WAITID, k, 1); s->len = P_PID; s->file_index = WEXITED; ring_enter(r, 0); s = sqe(r, IORING_OP_ASYNC_CANCEL, -1, 2); s->addr = 1; ring_enter(r, 0);
++      res[1] = res[2] = 1; collect(r, 2, res, 3000); CHECK("waitid-cancel", res[1] == -ECANCELED && res[2] == 1); kill(k, SIGKILL); waitpid(k, 0, 0); }
++
++    /* URING_CMD on sockets */
++    { int sv[2]; socketpair(AF_UNIX, SOCK_STREAM, 0, sv); struct io_uring_sqe *s;
++      s = sqe(r, IORING_OP_URING_CMD, sv[0], 1); s->cmd_op = 0 /* SIOCINQ */; ring_enter(r, 1); CHECK("cmd-siocinq-unix", reap(r, &c) && c.res == -EOPNOTSUPP);
++      struct sockaddr_in in = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) }; socklen_t il = sizeof in;
++      int u = socket(AF_INET, SOCK_DGRAM, 0), v = socket(AF_INET, SOCK_DGRAM, 0);
++      if (bind(u, (struct sockaddr *) &in, sizeof in) == 0 && getsockname(u, (struct sockaddr *) &in, &il) == 0 && sendto(v, "12345", 5, 0, (struct sockaddr *) &in, il) == 5) {
++          usleep(20000); s = sqe(r, IORING_OP_URING_CMD, u, 1); s->cmd_op = 0; ring_enter(r, 1); CHECK("cmd-siocinq-udp", reap(r, &c) && c.res == 5);
++      } else printf("# no loopback\n");
++      close(u); close(v);
++      int val = 0; s = sqe(r, IORING_OP_URING_CMD, sv[0], 1); s->cmd_op = 2 /* GETSOCKOPT */; s->addr = SOL_SOCKET | ((uint64_t) SO_TYPE << 32); s->file_index = sizeof val; s->addr3 = (uint64_t) (uintptr_t) &val; ring_enter(r, 1);
++      CHECK("cmd-getsockopt", reap(r, &c) && c.res == 4 && val == SOCK_STREAM);
++      val = 1; s = sqe(r, IORING_OP_URING_CMD, sv[0], 1); s->cmd_op = 3 /* SETSOCKOPT */; s->addr = SOL_SOCKET | ((uint64_t) SO_PASSCRED << 32); s->file_index = sizeof val; s->addr3 = (uint64_t) (uintptr_t) &val; ring_enter(r, 1);
++      int got = 0; socklen_t gl = sizeof got; getsockopt(sv[0], SOL_SOCKET, SO_PASSCRED, &got, &gl); CHECK("cmd-setsockopt", reap(r, &c) && c.res == 0 && got == 1);
++      s = sqe(r, IORING_OP_URING_CMD, 1000, 1); ring_enter(r, 1); CHECK("cmd-badf", reap(r, &c) && c.res == -EBADF);
++      close(sv[0]); close(sv[1]); }
++
++    /* SQPOLL: submissions are taken without io_uring_enter */
++    { struct ring S; struct io_uring_params *pp = &S.p; (void) pp;
++      memset(&S, 0, sizeof S); if (ring_init(&S, 8, IORING_SETUP_SQPOLL)) { printf("FAIL sqpoll-setup (errno %d)\n", errno); fails++; }
++      else {
++          unsigned *sqflags = (unsigned *) ((char *) S.sqhead - S.p.sq_off.head + S.p.sq_off.flags);
++          int ok = 0; for (int i = 0; i < 20; i++) { sqpoll_nop(&S, 5); __atomic_thread_fence(__ATOMIC_SEQ_CST);
++              if (__atomic_load_n(sqflags, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP) syscall(__NR_io_uring_enter, S.fd, 1, 0, IORING_ENTER_SQ_WAKEUP, 0, 0);
++              if (spin_cqe(&S, &c, 3000) && c.user_data == 5) ok++; }
++          CHECK("sqpoll-nops", ok == 20);
++          long end = ms_now() + 5000; while (!(__atomic_load_n(sqflags, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP) && ms_now() < end) usleep(10000);
++          CHECK("sqpoll-sleeps", __atomic_load_n(sqflags, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP);
++          sqpoll_nop(&S, 6); long n = syscall(__NR_io_uring_enter, S.fd, 1, 1, IORING_ENTER_SQ_WAKEUP | IORING_ENTER_GETEVENTS, 0, 0);
++          CHECK("sqpoll-wakeup", n == 1 && reap(&S, &c) && c.user_data == 6);
++          close(S.fd); } }
++
++    /* resizing the rings (DEFER_TASKRUN only) */
++    { struct io_uring_params p; memset(&p, 0, sizeof p); p.sq_entries = 32; p.cq_entries = 64; p.flags = IORING_SETUP_CQSIZE;
++      long n = syscall(__NR_io_uring_register, r->fd, REG_RESIZE, &p, 1); CHECK("resize-needs-defer-taskrun", n < 0 && errno == EINVAL);
++      struct ring D; if (ring_init(&D, 4, IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_NO_SQARRAY)) { printf("FAIL resize-setup\n"); fails++; }
++      else {
++          sqe(&D, IORING_OP_NOP, -1, 11); ring_enter(&D, 1);              /* one CQE left unread: it must survive */
++          unsigned tail = *D.sqtail, head = *D.cqhead;
++          memset(&p, 0, sizeof p); p.sq_entries = 16; p.cq_entries = 64; p.flags = IORING_SETUP_CQSIZE;
++          n = syscall(__NR_io_uring_register, D.fd, REG_RESIZE, &p, 1); CHECK("resize", n == 0 && p.sq_entries == 16 && p.cq_entries == 64);
++          size_t sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe) + 64;
++          char *q = mmap(0, sz, PROT_READ | PROT_WRITE, MAP_SHARED, D.fd, IORING_OFF_SQ_RING);
++          D.sqes = mmap(0, p.sq_entries * sizeof(struct io_uring_sqe), PROT_READ | PROT_WRITE, MAP_SHARED, D.fd, IORING_OFF_SQES);
++          CHECK("resize-mmap", q != MAP_FAILED && D.sqes != MAP_FAILED);
++          D.sqhead = (unsigned *) (q + p.sq_off.head); D.sqtail = (unsigned *) (q + p.sq_off.tail); D.sqmask = (unsigned *) (q + p.sq_off.ring_mask); 
++          D.cqhead = (unsigned *) (q + p.cq_off.head); D.cqtail = (unsigned *) (q + p.cq_off.tail); D.cqmask = (unsigned *) (q + p.cq_off.ring_mask); D.cqes = (struct io_uring_cqe *) (q + p.cq_off.cqes);
++          CHECK("resize-keeps-state", *D.sqtail == tail && *D.cqhead == head && *D.sqmask == 15 && *D.cqmask == 63 && reap(&D, &c) && c.user_data == 11);
++          int ok = 0; for (int i = 0; i < 16; i++) sqe(&D, IORING_OP_NOP, -1, 12); ring_enter(&D, 16); while (reap(&D, &c)) ok++; CHECK("resize-new-size-works", ok == 16);
++          close(D.fd); } }
++
++    /* Only with argv[2] == "pemu": the ring fd received over SCM_RIGHTS can be mapped by a process that has no ring of its own.  Linux 6.x refuses to pass
++     * a ring fd this way (EINVAL), so there is no native output to compare with; older kernels and pemu allow it. */
++    int extra = argc > 2 && !strcmp(argv[2], "pemu");
++    if (extra) {
++        /* a LINK_TIMEOUT ends a blocked open */
++        CHECK("mkfifo-lto", mkfifo(fifo, 0600) == 0 || errno == EEXIST);
++        struct __kernel_timespec ts = { 0, 50000000 };
++        prep_open(r, fifo, O_RDONLY, 1); r->sqes[(*r->sqtail - 1) & *r->sqmask].flags |= IOSQE_ASYNC | IOSQE_IO_LINK;
++        struct io_uring_sqe *s = sqe(r, IORING_OP_LINK_TIMEOUT, -1, 2); s->addr = (uint64_t) (uintptr_t) &ts; s->len = 1;
++        ring_enter(r, 0); res[1] = res[2] = 1; int n = collect(r, 2, res, 3000);
++        CHECK("link-timeout-blocked-open", n == 2 && res[1] < 0 && (res[2] == -ETIME || res[2] == -EALREADY));
++        unlink(fifo);
++
++        /* BPF filters: SOCKET only for AF_INET, then OPENAT only read-only with every other unfiltered opcode denied */
++        struct ring B; CHECK("bpf-ring", ring_init(&B, 8, 0) == 0);
++        struct sock_filter inet[] = { BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 0, 1), BPF_STMT(BPF_RET | BPF_K, 1), BPF_STMT(BPF_RET | BPF_K, 0) };
++        struct sock_filter ro[] = { BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16), BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, O_ACCMODE, 0, 1), BPF_STMT(BPF_RET | BPF_K, 0), BPF_STMT(BPF_RET | BPF_K, 1) };
++        struct sock_filter bad[] = { BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 40), BPF_STMT(BPF_RET | BPF_K, 1) };
++        CHECK("bpf-strict-size", add_filter(B.fd, IORING_OP_SOCKET, 2, inet, 4, 0) == -1 && errno == EMSGSIZE);
++        CHECK("bpf-out-of-bounds", add_filter(B.fd, IORING_OP_SOCKET, 0, bad, 2, 12) == -1 && errno == EINVAL);
++        CHECK("bpf-socket", add_filter(B.fd, IORING_OP_SOCKET, 0, inet, 4, 12) == 0);
++        s = sqe(&B, IORING_OP_SOCKET, AF_INET, 1); s->off = SOCK_DGRAM; run1(&B, &c); CHECK("bpf-socket-allowed", c.res >= 0); close(c.res);
++        s = sqe(&B, IORING_OP_SOCKET, AF_UNIX, 1); s->off = SOCK_DGRAM; run1(&B, &c); CHECK("bpf-socket-denied", c.res == -EACCES);
++        sqe(&B, IORING_OP_NOP, -1, 1); run1(&B, &c); CHECK("bpf-unfiltered-allowed", c.res == 0);
++        CHECK("bpf-openat-deny-rest", add_filter(B.fd, IORING_OP_OPENAT, 1, ro, 4, 24) == 0);
++        prep_open(&B, "/dev/null", O_RDONLY, 1); run1(&B, &c); CHECK("bpf-open-read-allowed", c.res >= 0); close(c.res);
++        prep_open(&B, "/dev/null", O_WRONLY, 1); run1(&B, &c); CHECK("bpf-open-write-denied", c.res == -EACCES);
++        sqe(&B, IORING_OP_NOP, -1, 1); run1(&B, &c); CHECK("bpf-rest-denied", c.res == -EACCES);
++        s = sqe(&B, IORING_OP_SOCKET, AF_INET, 1); s->off = SOCK_DGRAM; run1(&B, &c); CHECK("bpf-earlier-filter-kept", c.res >= 0); close(c.res);
++        close(B.fd);
++
++        /* the open_how a filter has judged is the one that is used, even if the program rewrites it while the request waits in a chain */
++        { struct ring H; CHECK("bpf-how-ring", ring_init(&H, 8, 0) == 0);
++          CHECK("bpf-openat2-filter", add_filter(H.fd, IORING_OP_OPENAT2, 0, ro, 4, 24) == 0);
++          struct { uint64_t flags, mode, resolve; } how = { O_RDONLY, 0, 0 };
++          int p[2]; CHECK("bpf-how-pipe", pipe(p) == 0); char x;
++          s = sqe(&H, IORING_OP_READ, p[0], 1); s->addr = (uint64_t) (uintptr_t) &x; s->len = 1; s->flags = IOSQE_IO_LINK;
++          s = sqe(&H, IORING_OP_OPENAT2, AT_FDCWD, 2); s->addr = (uint64_t) (uintptr_t) "/dev/null"; s->off = (uint64_t) (uintptr_t) &how; s->len = sizeof how;
++          ring_enter(&H, 0); how.flags = O_RDWR; CHECK("bpf-how-release", write(p[1], "g", 1) == 1);
++          res[1] = res[2] = -999; int got = collect(&H, 2, res, 3000);
++          int mode = res[2] >= 0 ? fcntl(res[2], F_GETFL) & O_ACCMODE : -1;
++          CHECK("bpf-openat2-how-copied-at-submit", got == 2 && res[1] == 1 && mode == O_RDONLY);
++          if (res[2] >= 0) close(res[2]);
++          close(p[0]); close(p[1]); close(H.fd); }
++    }
++    if (extra) { int sv[2]; socketpair(AF_UNIX, SOCK_STREAM, 0, sv); struct ring S;
++      pid_t k = fork();             /* the child is forked BEFORE the ring exists */
++      if (!k) {
++          char d; struct iovec iv = { &d, 1 }; union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } u; memset(&u, 0, sizeof u); struct msghdr m = { 0 }; m.msg_iov = &iv; m.msg_iovlen = 1; m.msg_control = u.b; m.msg_controllen = sizeof u.b; memset(&u, 0, sizeof u);
++          if (recvmsg(sv[1], &m, 0) != 1) _exit(2);
++          int fd; memcpy(&fd, CMSG_DATA(CMSG_FIRSTHDR(&m)), sizeof fd);
++          unsigned *ring = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, IORING_OFF_SQ_RING);
++          void *sq = mmap(0, 8 * sizeof(struct io_uring_sqe), PROT_READ | PROT_WRITE, MAP_SHARED, fd, IORING_OFF_SQES);
++          _exit(ring == MAP_FAILED || sq == MAP_FAILED ? 3 : ring[256 / 4] == 7 && ring[260 / 4] == 15 ? 0 : 4);     /* sq mask, cq mask */
++      }
++      if (ring_init(&S, 8, 0) == 0) {
++          char d = 'x'; struct iovec iv = { &d, 1 }; union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } u; memset(&u, 0, sizeof u); struct msghdr m = { 0 }; m.msg_iov = &iv; m.msg_iovlen = 1; m.msg_control = u.b; m.msg_controllen = sizeof u.b; memset(&u, 0, sizeof u);
++          struct cmsghdr *h = CMSG_FIRSTHDR(&m); h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS; h->cmsg_len = CMSG_LEN(sizeof(int)); memcpy(CMSG_DATA(h), &S.fd, sizeof(int));
++          if (sendmsg(sv[0], &m, 0) != 1) { printf("# sendmsg errno %d\n", errno); m.msg_control = 0; m.msg_controllen = 0; kill(k, SIGKILL); } }
++      int st = 0; waitpid(k, &st, 0); printf("# scm child exit %d\n", WEXITSTATUS(st)); CHECK("scm-rights-mmap", WIFEXITED(st) && WEXITSTATUS(st) == 0); close(S.fd); }
++
++    /* fork while requests wait and the ring is busy: parent and child go on */
++    { int p[2]; pipe(p); char b[4]; struct io_uring_sqe *s = sqe(r, IORING_OP_READ, p[0], 1); s->addr = (uint64_t) (uintptr_t) b; s->len = 4; ring_enter(r, 0);
++      int ok = 0; for (int i = 0; i < 30; i++) { pid_t k = fork(); if (!k) _exit(0); int st; waitpid(k, &st, 0); if (WIFEXITED(st)) ok++; }
++      write(p[1], "frk!", 4); CHECK("fork-with-pending", ok == 30 && spin_cqe(r, &c, 3000) && c.res == 4 && !spin_cqe(r, &c, 100)); close(p[0]); close(p[1]); }
++
++    /* a daemon closes every descriptor it does not know (pemu's own among them) and goes on using the ring */
++    { int p[2]; pipe(p); int keep = dup2(r->fd, 80), pr = dup2(p[0], 81), pw = dup2(p[1], 82); syscall(436 /* close_range */, 83, ~0U, 0);
++      r->fd = keep; char b[4]; struct io_uring_sqe *s = sqe(r, IORING_OP_READ, pr, 1); s->addr = (uint64_t) (uintptr_t) b; s->len = 4; ring_enter(r, 0);
++      int ef[8]; for (int i = 0; i < 8; i++) ef[i] = eventfd(0, EFD_NONBLOCK);
++      write(pw, "dmn!", 4); CHECK("close-range-then-spin", spin_cqe(r, &c, 3000) && c.res == 4);
++      s = sqe(r, IORING_OP_READ, pr, 1); s->addr = (uint64_t) (uintptr_t) b; s->len = 4; ring_enter(r, 0);
++      pid_t k = fork(); if (!k) { usleep(50000); write(pw, "wait", 4); _exit(0); }
++      ring_enter(r, 1); CHECK("close-range-then-wait", reap(r, &c) && c.res == 4); waitpid(k, 0, 0);
++      uint64_t v; int clean = 1; for (int i = 0; i < 8; i++) { if (read(ef[i], &v, 8) > 0) clean = 0; close(ef[i]); }
++      CHECK("close-range-no-stray-writes", clean); close(p[0]); close(p[1]); close(pr); close(pw); }
++
++    /* leave with an open still blocked: exit must not hang */
++    CHECK("mkfifo-2", mkfifo(fifo, 0600) == 0); prep_open(r, fifo, O_RDONLY, 1); ASYNC_LAST(); ring_enter(r, 0); usleep(20000); unlink(fifo);
++    printf("%s (%d failed)\n", fails ? "FAILED" : "all ok", fails);
++    return fails;
++}
+diff -ruN a/tests/integration/log.sh b/tests/integration/log.sh
+--- a/tests/integration/log.sh	2026-12-05 03:21:40.000000000 +0700
++++ b/tests/integration/log.sh	2026-12-05 10:09:15.829619796 +0700
+@@ -39,11 +39,11 @@
+     rf=$T/rf-$2; mkdir -p "$rf/bin"; cp "$g" "$rf/bin/guest"
+     tar -C "$rf" -cf "$T/rf-$2.tar" . || { echo "log $2: FAILED, tar"; rc=1; return; }
+     HOME=$H TMPDIR=$T PEMU_ROOTFS_DIR=$T/img-$2 "$B/$2" install log "$T/rf-$2.tar" --size 32 > "$T/inst-$2" 2>&1 || { cat "$T/inst-$2"; echo "log $2: FAILED, install"; rc=1; return; }
+-    HOME=$H PEMU_ROOTFS_DIR=$T/img-$2 timeout 60 "$B/$2" login log -w / /bin/guest > "$T/rfout-$2" 2>&1 || true
++    HOME=$H PEMU_ROOTFS_DIR=$T/img-$2 timeout 60 "$B/$2" login log -w / --no-uring /bin/guest > "$T/rfout-$2" 2>&1 || true
+     [ ! -s "$T/rfout-$2" ] || { echo "log $2: FAILED, output inside the rootfs:"; cat "$T/rfout-$2"; rc=1; }
+     [ -z "$(find "$T/img-$2" -name 'pemu.log*')" ] || { echo "log $2: FAILED, a log file next to the rootfs image"; rc=1; }
+     [ "$(grep -c ' unsupported-syscall: syscall 1000' "$L")" = 2 ] || { echo "log $2: FAILED, the rootfs run did not add its line"; rc=1; }
+-    chk "$L" ' enosys: syscall [0-9]* (io_uring_setup): ' "$2 enosys inside the rootfs"
++    chk "$L" ' enosys: syscall [0-9]* (io_uring_setup): ' "$2 enosys inside the rootfs (--no-uring: the ring is otherwise emulated)"
+     if grep -q '(rseq)' "$L"; then echo "log $2: FAILED, rseq was written to the log (rootfs run)"; rc=1; fi
+     # a guest that changes HOME (execve with another environment) cannot move the log: the re-exec'd pemu is told the first one's path
+     HOME=$H timeout 60 "$B/$2" "$g" exec > "$T/xout-$2" 2>&1 || { echo "log $2: the execve run failed"; rc=1; }
+diff -ruN a/tests/integration/uring.sh b/tests/integration/uring.sh
+--- a/tests/integration/uring.sh	2026-12-05 03:21:40.000000000 +0700
++++ b/tests/integration/uring.sh	2026-12-05 10:09:15.829704038 +0700
+@@ -7,6 +7,8 @@
+ #   2. uring_ops.c: ~40 checks of the emulation (read / write / readv / statx / rename / unlink / mkdir, pipes that wait, poll, timeouts, links, cancel,
+ #      registered files and buffers, probe, eventfd, dup of the ring fd, CQ overflow, fork).  The output under pemu (with and without a rootfs) must equal the
+ #      native output of the same program.
++#   3. uring_async.c: blocking operations, completions seen without io_uring_enter, SQPOLL, URING_CMD, WAITID, futex, ring resizing.  Compared with the native
++#      output like (2); then once more with the checks that not every host kernel can answer (BPF filters, the mmap of a ring received over SCM_RIGHTS).
+ # Skips (exit 0) when the host is not x86_64, gcc cannot link statically, or the kernel offers no io_uring.  usage: tests/integration/uring.sh [BUILD_DIR]
+ cd "$(dirname "$0")/../.."
+ B=${1:-build}
+@@ -41,5 +43,20 @@
+ timeout 120 "$B/pemu" -r "$T/rf" --no-default-binds /ops /work > "$T/ops.rf" 2>&1
+ cmp -s "$T/ops.native" "$T/ops.rf" || { echo "uring: ops differ from native (rootfs):"; diff "$T/ops.native" "$T/ops.rf" | head -20; rc=1; }
+ [ -e "$T/rf/work/ur_a" ] && { echo "uring: ops left a file in the rootfs"; rc=1; }
++# blocking operations and the newer features
++if gcc -O1 -static -o "$T/async" tests/guests/uring_async.c 2>/dev/null; then
++    cp "$T/async" "$T/rf/"; mkdir -p "$T/a1" "$T/a2" "$T/a3" "$T/a4" "$T/rf/work2" "$T/rf/dev"
++    if timeout 60 "$T/async" "$T/a1" > "$T/async.native" 2>&1; then
++        timeout 90 "$B/pemu" "$T/async" "$T/a2" > "$T/async.pemu" 2>&1
++        cmp -s "$T/async.native" "$T/async.pemu" || { echo "uring: async differs from native (no rootfs):"; diff "$T/async.native" "$T/async.pemu" | head -20; rc=1; }
++        timeout 90 "$B/pemu" -r "$T/rf" --no-default-binds /async /work2 > "$T/async.rf" 2>&1
++        cmp -s "$T/async.native" "$T/async.rf" || { echo "uring: async differs from native (rootfs):"; diff "$T/async.native" "$T/async.rf" | head -20; rc=1; }
++    else
++        echo "uring: the async guest fails natively (kernel without some io_uring feature?), skipping the native comparison"
++    fi
++    timeout 90 "$B/pemu" "$T/async" "$T/a3" pemu > "$T/async.extra" 2>&1 || { echo "uring: async (pemu checks) failed:"; grep -v "^ok " "$T/async.extra" | head -20; rc=1; }
++else
++    echo "uring: cannot build the async guest, skipping"
++fi
+ [ $rc = 0 ] && echo "uring pemu: ok" || echo "uring pemu: FAILED"
+ exit $rc
+diff -ruN a/tools/gen_hop.py b/tools/gen_hop.py
+--- a/tools/gen_hop.py	2026-12-05 03:21:40.000000000 +0700
++++ b/tools/gen_hop.py	2026-12-05 10:09:15.829805957 +0700
+@@ -19,7 +19,7 @@
+ # Syscalls newer than an old libc's headers (glibc < 2.35 has no SYS_fchmodat2 ...).  Their numbers are the same on every architecture (the common
+ # table from 424 on), so the Linux backend can name them itself.  Without this entry the name exists only when the host's header has it.
+ # Keep this list short and only add a number that is the same on x86_64 and aarch64.
+-FALLBACK = {"close_range": 436, "fchmodat2": 452, "io_uring_enter": 426, "io_uring_register": 427, "io_uring_setup": 425}
++FALLBACK = {"close_range": 436, "fchmodat2": 452, "futex_waitv": 449, "io_uring_enter": 426, "io_uring_register": 427, "io_uring_setup": 425}
+ 
+ 
+ def names(root):
