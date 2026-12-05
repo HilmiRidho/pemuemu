@@ -17,7 +17,7 @@ Tests run with a temporary `HOME`, so `~/.pemu/pemu.log` is untouched. `CC` sele
 | `unit/rt_libc_test.c` | source of `integration/rt_libc.sh` (same output against `host/rt/` and the system libc) | no |
 | `integration/*.sh` | end to end (x86_64 guest under `$OUT/pemu`) and static checks; argument: build dir | yes |
 | `guests/`, `data/` | guest programs and expected outputs | - |
-| `oracle/aarch64/` | AArch64 interpreter (never linked into pemu) that runs JIT output on x86_64 | by `jit_*`, `acq` |
+| `oracle/aarch64/` | AArch64 interpreter (never linked into pemu) that runs the JIT's output on x86_64; built with the system libc and `-DPEMU_JIT_EMBED`; it cannot show real-CPU behaviour (memory ordering, cache maintenance, FPCR/FPSR), which `manual/jit_hw.sh` covers | by `jit_*`, `acq` |
 | `manual/` | `jit_hw.sh` (real aarch64), `clang_check.sh` (clang + lld), `rt_math.sh` (vs glibc libm) | no |
 
 ## Adding a test

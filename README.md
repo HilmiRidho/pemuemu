@@ -49,9 +49,10 @@ The version is read from `VERSION` (`pemu --version`).
     pemu install                                    list downloadable rootfs
     pemu install NAME [SIZE] [--release R]          download NAME into NAME.img
     pemu install NAME TARBALL [SIZE] [--strip N]    unpack a tarball into NAME.img
+    (SIZE can also be written --size SIZE; options take --name=value too)
     pemu resize NAME SIZE|+SIZE|-SIZE               set (20G), grow (+10G) or shrink (-500M)
     pemu list                                       list installed rootfs
-    pemu remove NAME [-y]                           delete NAME.img (asks first)
+    pemu remove NAME [-y | --yes]                   delete NAME.img (asks first)
     pemu [-strace] [-nojit] program [args...]       run one program, no rootfs
     pemu --version | -h | --help
 
@@ -81,6 +82,15 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 | `--max-file-size SIZE` | no file of the image rootfs may reach SIZE (`20M`, `1G`, bytes; fails with `EFBIG`) |
 | `-v, --verbose N` | log level |
 | `-strace`, `-nojit` | trace syscalls / disable the JIT |
+
+### Install and remove options
+
+| command | option | meaning |
+|---|---|---|
+| `install` | `--release R` | release to download; a terminal asks when there are several, scripts must pass it |
+| `install` | `--size SIZE` | image size, same as the positional `SIZE` (default 8G; a bare number is MiB here, bytes for `resize`) |
+| `install` | `--strip N` | drop `N` leading path components when unpacking a tarball (0 to 64) |
+| `remove` | `-y`, `--yes` | delete without asking |
 
 ## What works
 
@@ -166,8 +176,13 @@ The log is always on, rotates at 8 MiB (`pemu.log.1`) and records requests pemu 
 | `PEMU_FUSE_CACHE_MAX=N` | FUSE cache limit per mount (MiB, or a number with `k`/`m`/`g`; default 1024; `0` = unlimited) |
 | `PEMU_FUSE_TIMEOUT=S` | seconds one FUSE request may take (default 60) |
 | `PEMU_FUSE_EVICT_GRACE=S` | files used in the last S seconds are not evicted from the FUSE cache (default 5) |
+| `PEMU_VCPUS=N` | number of virtual CPUs the guest sees through `sched_getaffinity` and `getcpu`, 1 to 64 (default 4) |
+| `PEMU_VRAM_MB=N` | RAM the guest sees in `sysinfo`, in MiB (default 2048) |
+| `PEMU_HOST_SYS=1` | answer `uname`, `sysinfo`, `sched_{get,set}affinity` and `getcpu` from the host kernel instead of pemu's virtual machine |
+| `PEMU_JIT_STATS=1\|/path` | print JIT statistics at exit, to stderr or to `/path.<pid>` (one file per process) |
+| `PEMU_HOST_STATS=1\|/path` | print how often pemu called the host kernel, at exit, to stderr or to `/path.<pid>` |
 
-`login` starts the guest with a clean environment (`HOME`, `USER`, `PATH`, plus `TERM`, `COLORTERM`, `LANG` from your shell). Only the `PEMU_*` settings above are kept, except `PEMU_ROOTFS_DIR` and `PEMU_SET_ENV`, which are not passed on (`PEMU_SET_ENV` is applied to the guest).
+`login` starts the guest with a clean environment (`HOME`, `USER`, `PATH`, plus `TERM`, `COLORTERM`, `LANG` from your shell). Only the `PEMU_*` settings above are kept, except `PEMU_ROOTFS_DIR`, `PEMU_TMPDIR` and `PEMU_SET_ENV`, which are not passed on as such (`PEMU_SET_ENV` is applied to the guest).
 `PEMU_SECURE_OPEN`, `PEMU_PID_FENCE` and `PEMU_JIT_CACHE` are read once by the session's first pemu, so a guest cannot change them through `execve`.
 
 ## Translation cache
