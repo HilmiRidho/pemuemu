@@ -6,6 +6,7 @@
 #include "../../../os/linux/signal.inc.h"
 #include "sigframe.inc.h"                         /* x86_64 signal frame (deliver_sig, rt_sigreturn) */
 #include "abi.inc.h"                              /* open flags, struct stat, MAP_32BIT; includes os/linux/brk.inc.h */
+#include "../../../os/linux/pidns.inc.h"           /* PID namespaces: table, numbering, init exit */
 #include "../../../os/linux/execve.inc.h"
 #include "sysnum.inc.h"                           /* x86_64 syscall numbers that pass through */
 #include "../../../os/linux/thread.inc.h"
@@ -14,6 +15,7 @@
 #include "image_syscalls.inc.h"                         /* image rootfs (--img): syscalls on image paths and image fds, mmap; used first by core_sys */
 #include "uring.inc.h"                           /* io_uring emulated in userspace (io_uring_setup / enter / register); runs ring operations through gsys_body */
 #include "syscall.inc.h"                          /* dispatch: core_sys, gsys, do_syscall */
+#include "pidns_sys.inc.h"                        /* PID namespaces: gsys_body() around gsys_raw() */
 #include "cpu_loop.inc.h"
 #include "../../../os/linux/elfload.inc.h"
 #include "../../../os/linux/main.inc.h"

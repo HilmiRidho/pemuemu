@@ -23,12 +23,13 @@ static long do_execve(const char*path, char**argv, char**envp) {
         return hs(HOP_execve, (long) hp, (long) av, (long) envp, 0, 0, 0);
     }
     int n = 0; while (av && av[n]) n++;
-    char**nv = calloc((size_t) n + 8 + (size_t) reexec_count(), sizeof *nv);
+    char**nv = calloc((size_t) n + 8 + (size_t) reexec_count() + 2, sizeof *nv);
     if (!nv) return -ENOMEM;
     int k = 0, keep = -1; char xs[16];
     nv[k++] = g_self;
     k = log_reexec_opts(nv, k);                           /* .pemu/pemu.log: the new image writes to the same file even if the guest changed HOME */
     if (aud_on) nv[k++] = "--audio";                          /* the dummy /dev/snd stays */
+    if (pns_dir[0]) { nv[k++] = "--pidns-dir"; nv[k++] = pns_dir; }
     if (jcache_set) { nv[k++] = "--jit-cache"; nv[k++] = core_jcache; }      /* the translation cache decision, not the environment it was taken from */
     /* set-uid file: effective + saved id become the file's owner for the new image.  This must happen BEFORE core_reexec_opts() writes
        the --ids option: it was done after, so the new image always started with the old ids and a set-uid helper (dbus-daemon-launch-helper)

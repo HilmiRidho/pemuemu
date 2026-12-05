@@ -31,6 +31,7 @@ static void deliver_sig(CPU*c, int s) {
     memset((void*) sp, 0, SFRAME);
     u64 uc = sp + 8, info = sp + 8 + 424, fp = sp + 568;
     memcpy((void*) info, &pinfo[s], 128);
+    pns_siginfo((void*) info);
     u64 old = 0;
     host_syscall_e(HOP_rt_sigprocmask, SIG_BLOCK, NULL, &old, 8);
     *(u64*)(uc + 296) = old;

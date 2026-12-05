@@ -6,7 +6,7 @@
 #endif
 #define PEMU_OPEN_HAS_MODE(f) (((f) & O_CREAT) || (((f) & O_TMPFILE) == O_TMPFILE))
 /* clone(2) / unshare(2) flags that ask for a new namespace: CLONE_NEW{NS,CGROUP,UTS,IPC,USER,PID,NET}.  pemu cannot provide them (a guest
- * "fork" is a plain host fork), so they are refused with EPERM, as a container whose seccomp profile blocks them would: a clone that
+ * "fork" is a plain host fork), so they are refused with EPERM (CLONE_NEWPID alone is emulated, os/linux/pidns.inc.h), as a container whose seccomp profile blocks them would: a clone that
  * "succeeded" without the namespace would let a sandbox tool (bwrap, chrome) believe it is isolated when it is not. */
 #define PEMU_CLONE_NEWMASK 0x7e020000ULL
 #define PEMU_HP   8192

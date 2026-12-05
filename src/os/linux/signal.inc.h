@@ -1,6 +1,7 @@
 /* src/os/linux/signal.inc.h - signal state, host signal handlers, pending-signal delivery; shared by every guest. SPDX-License-Identifier: Apache-2.0
  * Needs from guest/<arch>/linux/guest.inc.h: GUEST_PC(cpu); and deliver_sig() (the guest's signal frame, guest/<arch>/linux/sigframe.inc.h). */
 static void deliver_sig(CPU*c, int s);
+static void pns_siginfo(void *info);                    /* si_pid in the numbering of the PID namespace (pidns.inc.h) */
 struct gsa { u64 handler, flags, restorer, mask; };
 static struct gsa gsa[65];
 static __thread siginfo_t pinfo[65];

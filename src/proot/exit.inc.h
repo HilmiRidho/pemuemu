@@ -63,7 +63,9 @@ static void kill_and_reap(void) {
         usleep(1000);                                         /* the killed ones become zombies; reaped on the next round */
     }
 }
+static void (*pns_cleanup_hook)(void);                     /* set by os/linux/pidns.inc.h, which is not part of proot.h (unit tests) */
 static void ph_cleanup(void) {
+    if (pns_cleanup_hook) pns_cleanup_hook();                 /* the PID namespace table (os/linux/pidns.inc.h; only the launching pemu) */
     shm_cleanup(); sysv_cleanup();                            /* the private /dev/shm and the System V table of this session (only the launching pemu) */
     fuse_cleanup();                                          /* FUSE mounts the guest left behind: their caches go (only the launching pemu) */
     img_session_end();                                       /* image rootfs: the last guest is gone, give back files that were unlinked while open (only the launching process) */

@@ -167,7 +167,7 @@ static long gsys(CPU*c, int*noset) {
     return gsys_body(c, noset);
 }
 /* the translation of one guest system call, after the guest's own seccomp filter: also what a ring operation of the emulated io_uring runs (uring.inc.h) */
-static long gsys_body(CPU*c, int*noset) {
+static long gsys_raw(CPU*c, int*noset) {
     u64 n = c->r[RAX], a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], a3 = c->r[10], a4 = c->r[8], a5 = c->r[9];
     long r, nr;
     if (core_policy(n, a0, a1, a2, a3, a4, &r)) return r;     /* the one refusal table (src/proot/deny.inc.h), with or without a rootfs */

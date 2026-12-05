@@ -1,0 +1,461 @@
+/* src/guest/x86_64/linux/pidns_sys.inc.h - PID namespaces at the x86_64 syscall boundary: numbers in and out, unshare / setns / reboot, /proc. SPDX-License-Identifier: Apache-2.0
+ * The table and the rules are in os/linux/pidns.inc.h. gsys_body() (below) wraps the normal translation, gsys_raw(): guest registers are
+ * rewritten to host PIDs for the call and put back afterwards. A process of the initial namespace only pays for the few calls that matter
+ * to namespaces made by others. */
+static long gsys_raw(CPU*c, int*noset);
+#define PNS_CLONE_NEWPID 0x20000000ULL
+
+static int pns_priv(void) { return PEMU_PRIV() || (!fakeroot && geteuid() == 0); }
+/* copy a guest string; 0 = unreadable or too long */
+static int pns_str(u64 g, char *o, size_t sz) {
+    size_t n = 0;
+    while (n < sz) {
+        size_t k = 4096 - ((g + n) & 4095); if (k > sz - n) k = sz - n; if (k > 256) k = 256;
+        if (guest_copy(0, (void*)(g + n), o + n, k) < 0) return 0;
+        if (memchr(o + n, 0, k)) return 1;
+        n += k;
+    }
+    return 0;
+}
+static int pns_link(const char *p, char *o, size_t sz) {
+    long r = hs(HOP_readlinkat, AT_FDCWD, (long) p, (long) o, (long) sz - 1, 0, 0);
+    if (r < 0) return 0;
+    o[r] = 0; return 1;
+}
+static int pns_fdlink(int fd, char *o, size_t sz) { char p[40]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd); return pns_link(p, o, sz); }
+static int pns_num(const char **q) {                    /* a whole path component made of digits, else -1 */
+    const char *p = *q; long v = 0; int n = 0;
+    for (; *p >= '0' && *p <= '9' && n < 10; p++, n++) v = v * 10 + (*p - '0');
+    if (!n || (*p && *p != '/') || v > 0x7fffffffL) return -1;
+    *q = p; return (int) v;
+}
+/* a process group id of the guest -> host (the leader may be gone while the group lives on). -1 = none */
+static int pns_pg_v2h(int v) {
+    if (!pns_mylevel || v <= 0) return v;
+    int h = -1, lv;
+    pns_lock(); lv = pns_tab->ns[pns_me].level;
+    for (int i = 0; i < PNS_NTASK; i++) {
+        struct pns_task *t = &pns_tab->t[i];
+        if (!t->used || !t->htid || !pns_within(t->ns, pns_me) || t->nr[lv] != v) continue;
+        h = t->htid; if (!t->reaped) break;
+    }
+    pns_unlock();
+    return h;
+}
+
+/* ---- /proc */
+struct pns_path { char path[PATH_MAX]; int hpid, htid; const char *leaf; int dir; };   /* dir: 1 = /proc itself, 2 = a task directory */
+/* Is the path argument inside /proc?  0 = no, 1 = yes (out->path holds the host-numbered path), -errno = no such process here. */
+static long pns_procpath(long dirfd, u64 gpath, struct pns_path *out) {
+    char in[PATH_MAX], base[PATH_MAX], full[2 * PATH_MAX];
+    if (!gpath || !pns_str(gpath, in, sizeof in) || !*in) return 0;
+    size_t trusted = 0;                                 /* this much of `full` came from the host and already holds host numbers */
+    if (in[0] == '/') snprintf(full, sizeof full, "%.*s", PATH_MAX - 1, in);
+    else {
+        if (!(dirfd == AT_FDCWD ? pns_link("/proc/self/cwd", base, sizeof base) : pns_fdlink((int) dirfd, base, sizeof base))) return 0;
+        if (core_on && dirfd == AT_FDCWD) snprintf(base, sizeof base, "%s", core_cwd);
+        if (strncmp(base, "/proc", 5) || (base[5] && base[5] != '/')) return 0;
+        trusted = strlen(base);
+        snprintf(full, sizeof full, "%s/%s", base, in);
+    }
+    if (strncmp(full, "/proc", 5) || (full[5] && full[5] != '/')) return 0;
+    const char *q = full + 5; while (*q == '/') q++;
+    out->hpid = out->htid = 0; out->dir = 0;
+    size_t k = (size_t) snprintf(out->path, sizeof out->path, "/proc");
+    if (!*q) { out->dir = 1; out->leaf = ""; snprintf(out->path + k, sizeof out->path - k, "%.*s", PATH_MAX - 8, full + 5); return 1; }
+    const char *rest = q;
+    if (!strncmp(q, "self", 4) && (!q[4] || q[4] == '/')) { out->hpid = (int) host_getpid(); rest = q + 4; k += (size_t) snprintf(out->path + k, sizeof out->path - k, "/self"); }
+    else if (!strncmp(q, "thread-self", 11) && (!q[11] || q[11] == '/')) { out->hpid = (int) host_getpid(); out->htid = (int) host_syscall_e(HOP_gettid); rest = q + 11; k += (size_t) snprintf(out->path + k, sizeof out->path - k, "/thread-self"); }
+    else {
+        int own = (size_t) (q - full) < trusted;
+        int v = pns_num(&rest);
+        if (v < 0) { if (strlen(full) >= sizeof out->path) return -ENAMETOOLONG; memcpy(out->path, full, strlen(full) + 1); out->leaf = out->path + 5; while (*out->leaf == '/') out->leaf++; return 1; }
+        int h = own || !pns_mylevel ? v : pns_v2h(v);
+        if (h <= 0) return -ENOENT;
+        out->hpid = h; k += (size_t) snprintf(out->path + k, sizeof out->path - k, "/%d", h);
+    }
+    while (*rest == '/') rest++;
+    if (!strncmp(rest, "task", 4) && (!rest[4] || rest[4] == '/')) {
+        const char *r = rest + 4; while (*r == '/') r++;
+        k += (size_t) snprintf(out->path + k, sizeof out->path - k, "/task");
+        if (!*r) { out->dir = 2; out->leaf = ""; return 1; }
+        int own = (size_t) (r - full) < trusted;
+        int v = pns_num(&r);
+        if (v >= 0) {
+            int h = own || !pns_mylevel ? v : pns_v2h(v);
+            if (h <= 0) return -ENOENT;
+            out->htid = h; k += (size_t) snprintf(out->path + k, sizeof out->path - k, "/%d", h);
+            while (*r == '/') r++;
+            rest = r;
+        }
+    }
+    if (*rest) { snprintf(out->path + k, sizeof out->path - k, "/%s", rest); out->leaf = out->path + k + 1; }
+    else out->leaf = out->path + strlen(out->path);
+    return 1;
+}
+/* /proc/<pid>/ns/pid[_for_children]: the namespace it names, -1 = not such a file */
+static int pns_nsfile(const struct pns_path *p) {
+    int kids;
+    if (!p->hpid) return -1;
+    if (!strcmp(p->leaf, "ns/pid")) kids = 0; else if (!strcmp(p->leaf, "ns/pid_for_children")) kids = 1; else return -1;
+    pns_lock();
+    struct pns_task *t = pns_find(p->htid ? p->htid : p->hpid);
+    int ns = t ? t->ns : 0;
+    if (kids && t && t->child_ns >= 0) ns = t->child_ns;
+    pns_unlock();
+    return ns;
+}
+static long pns_nsfd(int ns, long hostflags) {
+    char name[48]; snprintf(name, sizeof name, "pemu-pidns-%d-%u", ns, ns ? (unsigned) pns_tab->ns[ns].serial : 0u);
+    long fd = host_syscall_e(HOP_memfd_create, name, (hostflags & O_CLOEXEC) ? 1 : 0);
+    return fd < 0 ? -errno : fd;
+}
+/* the namespace an fd stands for (our memfd, or the host's file of the initial one), -1 = something else */
+static int pns_fd_ns(int fd) {
+    char l[128]; int ns; unsigned serial;
+    if (!pns_fdlink(fd, l, sizeof l)) return -1;
+    if (!strcmp(l, "pid:[4026531836]")) return 0;
+    if (sscanf(l, "/memfd:pemu-pidns-%d-%u", &ns, &serial) != 2 || ns < 0 || ns >= PNS_NNS) return -1;
+    if (ns && (!pns_tab->ns[ns].used || pns_tab->ns[ns].serial != serial)) return -1;
+    return ns;
+}
+/* the numbers of a task from the reader's level down to its own, tab separated */
+static int pns_levels(int htid, char *o, size_t sz) {
+    int k = 0;
+    pns_lock();
+    struct pns_task *t = htid > 0 ? pns_find(htid) : NULL;
+    if (t && pns_nr_in(t, pns_me)) for (int l = pns_mylevel; l <= (t->ns ? pns_tab->ns[t->ns].level : 0); l++)
+        k += snprintf(o + k, sz - (size_t) k, "%s%d", k ? "\t" : "", l ? t->nr[l] : t->htid);
+    pns_unlock();
+    if (!k) snprintf(o, sz, "0");
+    return k;
+}
+/* /proc/<pid>/stat and status with the numbers of the reader's namespace. -errno or an fd */
+static long pns_statfd(const char *path, int status, long hostflags) {
+    char in[8192], out[10000];
+    int fd = host_open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return -errno;
+    size_t len = 0; ssize_t r;
+    while (len < sizeof in - 1 && (r = host_read(fd, in + len, sizeof in - 1 - len)) > 0) len += (size_t) r;
+    host_close(fd); in[len] = 0;
+    size_t o = 0;
+    if (!status) {                                       /* pid (comm) state ppid pgrp session tty tpgid ... */
+        char *open_ = strchr(in, '('), *close_ = strrchr(in, ')'); int pid, ppid, pgrp, sid, tty, tpg, used = 0; char st;
+        if (!open_ || !close_ || sscanf(in, "%d", &pid) != 1 || sscanf(close_ + 1, " %c %d %d %d %d %d%n", &st, &ppid, &pgrp, &sid, &tty, &tpg, &used) != 6) return -EIO;
+        o = (size_t) snprintf(out, sizeof out, "%d %.*s %c %d %d %d %d %d%s", pns_h2v(pid), (int) (close_ - open_ + 1), open_, st, pns_h2v(ppid), pns_h2v(pgrp), pns_h2v(sid), tty,
+                              tpg > 0 ? pns_h2v(tpg) : tpg, close_ + 1 + used);
+    } else {
+        for (char *l = in; *l && o + 600 < sizeof out; ) {
+            char *e = strchr(l, '\n'); size_t ll = e ? (size_t) (e - l) : strlen(l);
+            static const char *keys[] = { "Tgid:", "Pid:", "PPid:", "NStgid:", "NSpid:", "NSpgid:", "NSsid:" };
+            int k = -1; for (int i = 0; i < 7; i++) if (!strncmp(l, keys[i], strlen(keys[i]))) k = i;
+            if (k < 0) { memcpy(out + o, l, ll); o += ll; }
+            else {
+                int h = (int) strtol(l + strlen(keys[k]), NULL, 10);   /* NS*: the first number is the host's */
+                char v[400];
+                if (k >= 3) pns_levels(h, v, sizeof v); else snprintf(v, sizeof v, "%d", pns_h2v(h));
+                o += (size_t) snprintf(out + o, sizeof out - o, "%s\t%s", keys[k], v);
+            }
+            out[o++] = '\n';
+            if (!e) break;
+            l = e + 1;
+        }
+    }
+    return bytes_fd("pemu-procstat", out, o, hostflags);
+}
+/* getdents of /proc or of a task directory: only the tasks of this namespace, under its numbers */
+static long pns_getdents(CPU*c, int*noset, int legacy) {
+    u64 buf = c->r[RSI], n = c->r[RAX]; int fd = (int) c->r[RDI];
+    char l[PATH_MAX]; const char *q = l + 5; int dir = 0;
+    if (pns_fdlink(fd, l, sizeof l) && !strncmp(l, "/proc", 5)) {
+        if (!l[5]) dir = 1;
+        else if (*q == '/') { q++; if (pns_num(&q) >= 0 && !strcmp(q, "/task")) dir = 2; }
+    }
+    for (;;) {
+        c->r[RAX] = n;
+        long r = gsys_raw(c, noset);
+        if (!dir || r <= 0) return r;
+        u8 *b = (u8*) buf; long out = 0, off = 0;
+        int nameoff = legacy ? 18 : 19;
+        while (off < r) {
+            u8 *d = b + off; int len = *(u16u*)(d + 16);
+            if (len < 20 || off + len > r) break;
+            const char *nm = (const char*) d + nameoff, *p = nm; int h = pns_num(&p), keep = 1;
+            if (h >= 0 && !*p) {
+                int v = pns_h2v(h); char t[16]; int tl = snprintf(t, sizeof t, "%d", v);
+                if (!v || nameoff + tl + 1 + legacy > len) keep = 0; else memcpy(d + nameoff, t, (size_t) tl + 1);
+            }
+            if (keep) { if (out != off) memmove(b + out, d, (size_t) len); out += len; }
+            off += len;
+        }
+        if (out) return out;                             /* everything filtered: read on, 0 would mean the end */
+    }
+}
+
+/* ---- the calls that take or return numbers */
+static long pns_unshare(CPU*c, int*noset) {
+    u64 flags = c->r[RDI];
+    if (flags & ~(PNS_CLONE_NEWPID | 0x200 | 0x400 | 0x40000 /*FS, FILES, SYSVSEM*/)) return gsys_raw(c, noset);    /* other namespaces or unknown flags: refused as before */
+    if (!pns_priv()) return -EPERM;
+    if (pns_kids >= 0 && pns_kids != pns_me) return -EINVAL;
+    long e = pns_map(); if (e < 0) return e;
+    if (flags & ~PNS_CLONE_NEWPID) { c->r[RDI] = flags & ~PNS_CLONE_NEWPID; e = gsys_raw(c, noset); c->r[RDI] = flags; if (e < 0) return e; }
+    pns_lock();
+    int ns = pns_new_ns(pns_me);
+    if (ns > 0) pns_set_child_ns(ns);
+    pns_unlock();
+    return ns < 0 ? ns : 0;
+}
+static long pns_setns(CPU*c, int*noset) {
+    int fd = (int) c->r[RDI], type = (int) c->r[RSI], ns = -1;
+    char l[128];
+    if (!pns_exists() || !pns_fdlink(fd, l, sizeof l)) return gsys_raw(c, noset);
+    if (strstr(l, "pidfd")) {
+        if ((u64) (u32) type != PNS_CLONE_NEWPID) return gsys_raw(c, noset);
+        char p[48], b[512]; snprintf(p, sizeof p, "/proc/self/fdinfo/%d", fd);
+        int f = host_open(p, O_RDONLY | O_CLOEXEC); if (f < 0) return -EBADF;
+        ssize_t k = host_read(f, b, sizeof b - 1); host_close(f); if (k <= 0) return -EBADF;
+        b[k] = 0; char *s = strstr(b, "\nPid:"); int h = s ? (int) strtol(s + 5, NULL, 10) : -1;
+        if (h <= 0) return -ESRCH;
+        pns_lock(); struct pns_task *t = pns_find(h); ns = t ? t->ns : 0; pns_unlock();
+    } else {
+        if ((ns = pns_fd_ns(fd)) < 0) return gsys_raw(c, noset);
+        if (type && (u64) (u32) type != PNS_CLONE_NEWPID) return -EINVAL;
+    }
+    if (!pns_priv()) return -EPERM;
+    pns_lock();
+    int ok = pns_within(ns, pns_me);
+    if (ok) pns_set_child_ns(ns);
+    pns_unlock();
+    return ok ? 0 : -EINVAL;
+}
+/* kill(pid, sig) with pid <= 0 from inside a namespace: only its own tasks */
+static long pns_killmany(int pid, int sig) {
+    if (sig < 0 || sig > 64) return -EINVAL;
+    int self = (int) host_getpid(), pg = 0, hit = 0, own = 0;
+    if (pid != -1) { pg = pid == 0 ? (int) getpgrp() : pns_pg_v2h(-pid); if (pg <= 0) return -ESRCH; }
+    for (int i = 0; i < PNS_NTASK; i++) {
+        pns_lock();
+        struct pns_task *t = &pns_tab->t[i];
+        int h = t->used && !t->reaped && t->htid && t->htid == t->htgid && pns_within(t->ns, pns_me) ? t->htid : 0;
+        int nr = h ? pns_nr_in(t, pns_me) : 0;
+        pns_unlock();
+        if (!h) continue;
+        if (pid == -1 ? (h == self || nr == 1) : (int) hs(HOP_getpgid, h, 0, 0, 0, 0, 0) != pg) continue;
+        if (h == self) { own = 1; hit = 1; continue; }
+        if (pns_signal(h, sig)) { hit = 1; continue; }
+        if (hs(HOP_kill, h, sig, 0, 0, 0, 0) == 0) hit = 1;
+    }
+    if (own && !pns_signal(self, sig)) hs(HOP_kill, self, sig, 0, 0, 0, 0);
+    return hit ? 0 : -ESRCH;
+}
+static long pns_wait4(CPU*c, int*noset) {
+    u64 a0 = c->r[RDI], a1 = c->r[RSI]; int pid = (int) a0, st = 0;
+    if (pns_mylevel) {
+        if (pid > 0) { if ((pid = pns_v2h(pid)) < 0) return -ECHILD; }
+        else if (pid < -1) { if ((pid = pns_pg_v2h(-pid)) < 0) return -ECHILD; pid = -pid; }
+    }
+    c->r[RDI] = (u64)(s64) pid; c->r[RSI] = (u64)(uintptr_t) &st;
+    long r = gsys_raw(c, noset);
+    c->r[RDI] = a0; c->r[RSI] = a1;
+    if (r > 0) {
+        long v = r;
+        if (pns_exists()) {
+            v = pns_h2v((int) r);
+            if (WIFEXITED(st) || WIFSIGNALED(st)) pns_reaped((int) r, &st);
+        }
+        if (a1 && guest_copy(1, (void*) a1, &st, sizeof st) < 0) return -EFAULT;
+        return v;
+    }
+    return r;
+}
+static long pns_waitid(CPU*c, int*noset) {
+    u64 a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], opt = c->r[10];
+    int type = (int) a0, id = (int) a1; u8 info[128];
+    memset(info, 0, sizeof info);
+    if (pns_mylevel && id > 0) {
+        if (type == 1) id = pns_v2h(id); else if (type == 2) id = pns_pg_v2h(id);
+        if (id < 0) return -ECHILD;
+    }
+    c->r[RSI] = (u64)(s64) id; if (a2) c->r[RDX] = (u64)(uintptr_t) info;
+    long r = gsys_raw(c, noset);
+    c->r[RSI] = a1; c->r[RDX] = a2;
+    if (r == 0 && a2) {
+        int code, hpid; memcpy(&code, info + 8, 4); memcpy(&hpid, info + 16, 4);
+        if (hpid > 0 && pns_exists()) {
+            pns_siginfo(info);
+            if (code >= 1 && code <= 3 && !(opt & 0x01000000 /*WNOWAIT*/)) pns_reaped(hpid, NULL);
+        }
+        if (guest_copy(1, (void*) a2, info, sizeof info) < 0) return -EFAULT;
+    }
+    return r;
+}
+/* SCM_CREDENTIALS in a control buffer: pids to the guest's numbering (out = 0) or to the host's (out = 1) */
+static void pns_scm(u64 msghdr, int out) {
+    u64 m[7];
+    if (guest_copy(0, (void*) msghdr, m, sizeof m) < 0) return;
+    u64 ctl = m[4], len = m[5];
+    for (u64 off = 0; ctl && off + 16 <= len; ) {
+        u64 h[2]; if (guest_copy(0, (void*)(ctl + off), h, sizeof h) < 0 || h[0] < 16 || h[0] > len - off) return;
+        if ((u32) h[1] == 1 /*SOL_SOCKET*/ && (u32)(h[1] >> 32) == 2 /*SCM_CREDENTIALS*/ && h[0] >= 28) {
+            int pid; if (guest_copy(0, (void*)(ctl + off + 16), &pid, 4) < 0) return;
+            int nv = out ? pns_v2h(pid) : pns_h2v(pid);
+            if (nv >= 0) guest_copy(1, (void*)(ctl + off + 16), &nv, 4);
+        }
+        off += (h[0] + 7) & ~7ULL;
+    }
+}
+/* a signal for one thread / process: translated, init protected. 1 = answered */
+static int pns_gate(CPU*c, int*noset, int reg, int sig, long *res) {
+    int h = (int) c->r[reg];
+    if (h > 0 && pns_signal(h, sig)) { u64 keep = c->r[RSI], keep2 = c->r[RDX];     /* dropped, but the usual errors still apply: probe with signal 0 */
+        if (c->r[RAX] == 234 || c->r[RAX] == 297) c->r[RDX] = 0; else c->r[RSI] = 0;
+        *res = gsys_raw(c, noset); c->r[RSI] = keep; c->r[RDX] = keep2; return 1; }
+    return 0;
+}
+/* a process of the initial namespace, when namespaces exist */
+static long pns_outer(CPU*c, int*noset) {
+    u64 n = c->r[RAX]; long r;
+    switch (n) {
+    case 62: case 200: case 129: if (pns_gate(c, noset, RDI, (int) c->r[RSI], &r)) return r; break;
+    case 234: case 297: if (pns_gate(c, noset, RSI, (int) c->r[RDX], &r)) return r; break;
+    }
+    return gsys_raw(c, noset);
+}
+/* arguments of one call that are rewritten for a process inside a namespace */
+static long pns_inner(CPU*c, int*noset) {
+    u64 n = c->r[RAX];
+    u64 keep[6] = { c->r[RDI], c->r[RSI], c->r[RDX], c->r[10], c->r[8], c->r[9] };
+    long r; struct pns_path pp; int have_pp = 0;
+    int *swapped = NULL; int swap_old = 0; u64 swap_at = 0;     /* a number inside guest memory, replaced for the call */
+#define PNS_TID(reg) do { int v_ = (int) c->r[reg]; if (v_ > 0) { int h_ = pns_v2h(v_); if (h_ < 0) { r = -ESRCH; goto out; } c->r[reg] = (u64)(s64) h_; } } while (0)
+#define PNS_PG(reg, err) do { int v_ = (int) c->r[reg]; if (v_ > 0) { int h_ = pns_pg_v2h(v_); if (h_ < 0) { r = (err); goto out; } c->r[reg] = (u64)(s64) h_; } } while (0)
+#define PNS_MEM(addr, tr) do { int v_, h_; if ((addr) && guest_copy(0, (void*)(addr), &v_, 4) == 0 && v_ > 0) { h_ = tr(v_); if (h_ < 0) { r = -ESRCH; goto out; } \
+        if (guest_copy(1, (void*)(addr), &h_, 4) == 0) { swapped = &swap_old; swap_old = v_; swap_at = (addr); } } } while (0)
+    switch (n) {
+    case 39: return pns_h2v((int) host_getpid());
+    case 186: return pns_h2v((int) host_syscall_e(HOP_gettid));
+    case 110: return pns_h2v((int) getppid());
+    case 218: r = gsys_raw(c, noset); return r > 0 ? pns_h2v((int) r) : r;
+    case 111: case 112: r = gsys_raw(c, noset); return r > 0 ? pns_h2v((int) r) : r;
+    case 121: case 124: PNS_TID(RDI); r = gsys_raw(c, noset); if (r > 0) r = pns_h2v((int) r); goto out;
+    case 109: PNS_TID(RDI); PNS_PG(RSI, -EPERM); break;
+    case 61: return pns_wait4(c, noset);
+    case 247: return pns_waitid(c, noset);
+    case 62: {
+        int pid = (int) c->r[RDI], sig = (int) c->r[RSI];
+        if (pid <= 0) return pns_killmany(pid, sig);
+        PNS_TID(RDI); if (pns_gate(c, noset, RDI, sig, &r)) goto out; break; }
+    case 200: PNS_TID(RDI); if (pns_gate(c, noset, RDI, (int) c->r[RSI], &r)) goto out; break;
+    case 129: PNS_TID(RDI); if (pns_gate(c, noset, RDI, (int) c->r[RSI], &r)) goto out; PNS_MEM(c->r[RDX] ? c->r[RDX] + 16 : 0, pns_v2h); break;
+    case 234: PNS_TID(RDI); PNS_TID(RSI); if (pns_gate(c, noset, RSI, (int) c->r[RDX], &r)) goto out; break;
+    case 297: PNS_TID(RDI); PNS_TID(RSI); if (pns_gate(c, noset, RSI, (int) c->r[RDX], &r)) goto out; PNS_MEM(c->r[10] ? c->r[10] + 16 : 0, pns_v2h); break;
+    case 434: case 142: case 143: case 144: case 145: case 148: case 203: case 204: case 314: case 315:
+    case 274: case 302: case 310: case 311: case 279: case 256: PNS_TID(RDI); break;
+    case 312: PNS_TID(RDI); PNS_TID(RSI); break;
+    case 298: PNS_TID(RSI); break;
+    case 140: case 141: if ((int) c->r[RDI] == 0) PNS_TID(RSI); else if ((int) c->r[RDI] == 1) PNS_PG(RSI, -ESRCH); break;
+    case 251: case 252: if ((int) c->r[RDI] == 1) PNS_TID(RSI); else if ((int) c->r[RDI] == 2) PNS_PG(RSI, -ESRCH); break;
+    case 125: PNS_MEM(c->r[RDI] ? c->r[RDI] + 4 : 0, pns_v2h); break;
+    case 222: { int how; u64 ev = c->r[RSI]; if (ev && guest_copy(0, (void*)(ev + 12), &how, 4) == 0 && how == 4 /*SIGEV_THREAD_ID*/) PNS_MEM(ev + 16, pns_v2h); break; }
+    case 202: { int op = (int) c->r[RSI] & 0x7f; if (op == 6 || op == 7 || op == 8 || op == 11 || op == 12 || op == 13) return -ENOSYS; break; }   /* PI futexes: the kernel would read a guest TID in the word as a host one */
+    case 128: r = gsys_raw(c, noset); if (r > 0 && keep[1]) pns_siginfo((void*) keep[1]); return r;
+    case 169: if ((u32) c->r[RDI] == 0xfee1deadu && pns_priv()) return pns_reboot((unsigned) c->r[RDX]); break;
+    case 165: { char t[8]; if (c->r[RDX] && pns_str(c->r[RDX], t, sizeof t) && !strcmp(t, "proc")) return pns_priv() ? 0 : -EPERM; break; }   /* /proc already shows the caller's namespace */
+    case 16: {
+        u32 cmd = (u32) c->r[RSI]; u64 arg = c->r[RDX];
+        if (cmd == 0x540F /*TIOCGPGRP*/ || cmd == 0x5429 /*TIOCGSID*/) { r = gsys_raw(c, noset); int v; if (r == 0 && guest_copy(0, (void*) arg, &v, 4) == 0) { v = pns_h2v(v); guest_copy(1, (void*) arg, &v, 4); } return r; }
+        if (cmd == 0x5410 /*TIOCSPGRP*/) PNS_MEM(arg, pns_pg_v2h);
+        break; }
+    case 72: {
+        int cmd = (int) c->r[RSI]; u64 arg = c->r[RDX];
+        if (cmd == 8 /*F_SETOWN*/) { int v = (int) arg; if (v > 0) PNS_TID(RDX); else if (v < 0) { int h = pns_pg_v2h(-v); if (h < 0) { r = -ESRCH; goto out; } c->r[RDX] = (u64)(s64) -h; } break; }
+        if (cmd == 9 /*F_GETOWN*/) { r = gsys_raw(c, noset); return r > 0 ? pns_h2v((int) r) : r < 0 && r != -EBADF ? -(long) pns_h2v((int) -r) : r; }   /* negative: a process group */
+        if (cmd == 15 /*F_SETOWN_EX*/) { PNS_MEM(arg ? arg + 4 : 0, pns_v2h); break; }
+        if (cmd == 16 /*F_GETOWN_EX*/ || cmd == 5 /*F_GETLK*/ || cmd == 36 /*F_OFD_GETLK*/) {
+            r = gsys_raw(c, noset);
+            u64 at = arg + (cmd == 16 ? 4 : 24); int v; u16 type = 0;
+            if (r == 0 && (cmd == 16 || (guest_copy(0, (void*) arg, &type, 2) == 0 && type != 2 /*F_UNLCK*/)) && guest_copy(0, (void*) at, &v, 4) == 0 && v > 0) { v = pns_h2v(v); guest_copy(1, (void*) at, &v, 4); }
+            return r; }
+        break; }
+    case 55:
+        r = gsys_raw(c, noset);
+        if (r == 0 && (int) keep[1] == 1 /*SOL_SOCKET*/ && (int) keep[2] == 17 /*SO_PEERCRED*/) { int v; if (guest_copy(0, (void*) keep[3], &v, 4) == 0) { v = pns_h2v(v); guest_copy(1, (void*) keep[3], &v, 4); } }
+        return r;
+    case 46: pns_scm(keep[1], 1); r = gsys_raw(c, noset); pns_scm(keep[1], 0); return r;
+    case 47: r = gsys_raw(c, noset); if (r >= 0) pns_scm(keep[1], 0); return r;
+    case 299: r = gsys_raw(c, noset); for (long i = 0; i < r; i++) pns_scm(keep[1] + 64 * (u64) i, 0); return r;
+    case 217: return pns_getdents(c, noset, 0);
+    case 78: return pns_getdents(c, noset, 1);
+    }
+    /* ---- path arguments inside /proc */
+    {
+        int preg = -1; long dfd = AT_FDCWD;
+        switch (n) {
+        case 2: case 4: case 6: case 21: case 59: case 80: case 89: preg = RDI; break;
+        case 257: case 262: case 267: case 269: case 322: case 332: case 437: case 439: preg = RSI; dfd = (long) (int) c->r[RDI]; break;
+        }
+        if (preg >= 0) {
+            long k = pns_procpath(dfd, c->r[preg], &pp);
+            if (k < 0) { r = k; goto out; }
+            if (k) {
+                have_pp = 1;
+                int link = n == 89 || n == 267, opens = n == 2 || n == 257 || n == 437;
+                u64 lbuf = link ? c->r[preg == RDI ? RSI : RDX] : 0; long lsz = link ? (long) c->r[preg == RDI ? RDX : 10] : 0;
+                long hf = n == 2 ? fl_g2h((long) c->r[RSI]) : n == 257 ? fl_g2h((long) c->r[RDX]) : 0;
+                if (link && lsz > 0) {
+                    char t[64]; int tl = 0;
+                    int ns = pns_nsfile(&pp);
+                    if (ns >= 0) tl = snprintf(t, sizeof t, "pid:[%u]", (unsigned) pns_ino(ns));
+                    else if (!*pp.leaf && !strcmp(pp.path, "/proc/self")) tl = snprintf(t, sizeof t, "%d", pns_h2v((int) host_getpid()));
+                    else if (!*pp.leaf && !strcmp(pp.path, "/proc/thread-self")) tl = snprintf(t, sizeof t, "%d/task/%d", pns_h2v((int) host_getpid()), pns_h2v((int) host_syscall_e(HOP_gettid)));
+                    if (tl) { if (tl > lsz) tl = (int) lsz; r = guest_copy(1, (void*) lbuf, t, (size_t) tl) < 0 ? -EFAULT : tl; goto out; }
+                }
+                if (opens && (hf & O_ACCMODE) == O_RDONLY && pp.hpid > 0) {
+                    int ns = pns_nsfile(&pp);
+                    if (ns >= 0) { r = pns_nsfd(ns, hf); goto out; }
+                    if (!strcmp(pp.leaf, "stat") || !strcmp(pp.leaf, "status")) { r = pns_statfd(pp.path, pp.leaf[4] == 'u', hf); goto out; }
+                }
+                c->r[preg] = (u64)(uintptr_t) pp.path;           /* absolute: a dirfd is ignored */
+            }
+        }
+    }
+    r = gsys_raw(c, noset);
+    if (r == 0 && have_pp && (n == 4 || n == 262 || n == 332)) {  /* stat of a namespace file: its inode tells namespaces apart */
+        int ns = pns_nsfile(&pp);
+        int nofollow = (n == 262 && (c->r[10] & AT_SYMLINK_NOFOLLOW)) || (n == 332 && (c->r[RDX] & AT_SYMLINK_NOFOLLOW));
+        if (ns >= 0 && !nofollow) { u64 ino = pns_ino(ns); u64 at = n == 4 ? keep[1] + 8 : n == 262 ? keep[2] + 8 : keep[4] + 32; guest_copy(1, (void*) at, &ino, 8); }
+    }
+out:
+    if (swapped) guest_copy(1, (void*) swap_at, swapped, 4);
+    if (!*noset) { c->r[RDI] = keep[0]; c->r[RSI] = keep[1]; c->r[RDX] = keep[2]; c->r[10] = keep[3]; c->r[8] = keep[4]; c->r[9] = keep[5]; }
+    return r;
+#undef PNS_TID
+#undef PNS_PG
+#undef PNS_MEM
+}
+static long gsys_body(CPU*c, int*noset) {
+    if (!pns_dir[0]) return gsys_raw(c, noset);
+    u64 n = c->r[RAX];
+    if (n == 272 && (c->r[RDI] & PNS_CLONE_NEWPID)) return pns_unshare(c, noset);
+    if (n == 308) return pns_setns(c, noset);
+    if (n == 231 || (n == 60 && !g_is_thread)) pns_exit();
+    if (n == 56 || n == 57 || n == 58 || n == 435 || n == 59 || n == 322 || n == 60 || n == 231) {
+        if (!(pns_mylevel && (n == 59 || n == 322))) return gsys_raw(c, noset);          /* fork and exec: os/linux/thread.inc.h, execve.inc.h */
+    }
+    if (pns_mylevel) return pns_inner(c, noset);
+    switch (n) {                                        /* the initial namespace: only what concerns namespaces made by others */
+    case 61: return pns_wait4(c, noset);
+    case 247: return pns_waitid(c, noset);
+    case 62: case 200: case 129: case 234: case 297: return pns_exists() ? pns_outer(c, noset) : gsys_raw(c, noset);
+    case 257: case 267: case 2: case 89: case 262: case 4: case 332: {
+        u64 pg = (n == 2 || n == 89 || n == 4) ? c->r[RDI] : c->r[RSI];
+        char t[64];
+        if (pg && pns_str(pg, t, sizeof t) && !strncmp(t, "/proc/", 6) && strstr(t, "/ns/pid") && pns_exists()) {
+            struct pns_path pp;
+            if (pns_procpath(AT_FDCWD, pg, &pp) == 1 && pns_nsfile(&pp) > 0) return pns_inner(c, noset);
+            if (pns_kids >= 0 && pns_nsfile(&pp) >= 0) return pns_inner(c, noset);
+        }
+        break; }
+    }
+    return gsys_raw(c, noset);
+}

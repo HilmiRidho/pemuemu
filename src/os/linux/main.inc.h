@@ -16,6 +16,7 @@ int main(int argc, char**argv) {
         if (!strcmp(o, "-0") && a + 1 < argc) argv0 = argv[++a];
         else if (!strcmp(o, "-strace")) g_trace = 1;
         else if (!strcmp(o, "-nojit")) nojit = 1;
+        else if (!strcmp(o, "--pidns-dir") && a + 1 < argc) pns_set_dir(argv[++a]);   /* hidden: the PID namespace table of the first pemu (pidns.inc.h) */
         else if (!strcmp(o, "--version")) { printf("pemu %s (%s)\n", PEMU_RELEASE, GUEST_DESCRIPTION); return 0; }
         else if ((pr = core_opt(argc, argv, &a)) != 0) { if (pr < 0) return 2; }
         else return usage_error("pemu: unknown option %s", o);
@@ -23,6 +24,7 @@ int main(int argc, char**argv) {
     if (a >= argc) return usage_brief();
     if (core_finish() < 0) return 1;
     sysv_start();                                   /* System V IPC session (shm.inc.h): the launching pemu makes it, an execve'd one joins it; with or without a rootfs */
+    pns_start();                                    /* PID namespaces: the session's table (pidns.inc.h) */
     if (sc_import() < 0) return 127;                /* --seccomp-fd: the filters of the image that exec'd this one (fail closed) */
     if (start_monitor() < 0) return 1;
     if (getenv("PEMU_STRACE")) g_trace = 1;

@@ -88,12 +88,27 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
   `setgroups`/`getgroups` are recorded (fork and `execve` keep them) and count as the group class for permissions on an image.
 - Android: hidden `/proc` files (`stat`, `loadavg`, `uptime`, ...) are faked; `/proc/mounts` and `/proc/<pid>/mountinfo` show the guest's mount table.
 - Guest `seccomp` (strict mode and classic BPF), so a program's own sandbox works. `TRACE` and `USER_NOTIF` return `ENOSYS`.
+- PID namespaces, emulated (needs fake root, as the default of `login`): `unshare`, `clone`/`clone3` and `setns` with `CLONE_NEWPID`, nesting, init (PID 1) with orphan adoption, signal protection and namespace teardown, `reboot` inside a namespace. PIDs are translated in system calls, `siginfo`, socket credentials and `/proc/<pid>` (`stat`, `status`, `ns/pid`, listings). See *PID namespaces*.
 - PID fence: inside a rootfs, signals, `sched_*`, `setpriority` and similar calls only reach processes of the same `pemu login` session (others give `ESRCH`).
   Host PIDs stay visible. If the host hides other processes (`hidepid`, Android), the fence turns itself off with a warning. `PEMU_PID_FENCE=0` disables it.
 - System V IPC and POSIX shared memory without host support: `/dev/shm` is a per-session directory, and `shm*`, `sem*`, `msg*` have their own key space per session. This works on hosts that block SysV IPC (Android), with or without a rootfs.
   Temporary files go to `$PEMU_TMPDIR`, else `~/.pemu/tmp`; on flash storage prefer a tmpfs.
 - FUSE servers inside the guest, including AppImage (see *FUSE and AppImage*).
 - `io_uring`, emulated by pemu (`src/guest/x86_64/linux/uring.inc.h`): the host kernel is never asked for a ring, so it works inside a rootfs (an `OPENAT`, `STATX`, `UNLINKAT` ... of the ring resolves its paths through the rootfs like the plain system call, bind mounts and fake root included) and on hosts that block it (Android). Implemented: files, sockets and path operations, `poll`, timeouts and link timeouts, links / `IO_DRAIN` / `CQE_SKIP_SUCCESS`, multishot accept / recv / read / poll / timeout, cancel, provided buffers, registered files and buffers, direct descriptors, eventfd, personalities, restrictions, probe, `EXT_ARG` waits, `SQE128` / `CQE32`, `NO_MMAP`, the CQ overflow list, `SQPOLL`, `URING_CMD` on sockets (`SIOCINQ` / `SIOCOUTQ`, `getsockopt`, `setsockopt`, `getsockname`), `WAITID`, `FUTEX_WAIT` / `WAKE` / `WAITV`, per-ring BPF filters and ring resizing. Waiting requests complete without the program entering the ring (a service thread of pemu runs them; `DEFER_TASKRUN` rings complete in `io_uring_enter`, as on Linux), and an operation that has to block (an `IOSQE_ASYNC` open of a FIFO, a connect to a full backlog, a futex wait) gets a worker thread, so `io_uring_enter` does not block on it. These threads show up in `/proc/<pid>/task`. Not implemented (reported like a kernel without the feature): zero-copy receive (it takes a hardware receive queue of a network card), `URING_CMD` on other files (NVMe passthrough) and socket TX timestamps, task-wide BPF filters, `EPOLL_WAIT`, `READV_FIXED` / `WRITEV_FIXED`, `MSG_RING` descriptor passing, NAPI, `CQE_MIXED` / `SQE_MIXED`. A process that only received a ring descriptor (`SCM_RIGHTS`, which recent kernels refuse for rings) can map the rings but not enter them.
+
+## PID namespaces
+
+    unshare -pf bash          # inside `pemu login`: $$ is 1, ps shows only the namespace
+
+There is no mount namespace, so `/proc` always shows the namespace of the process that reads it; `mount -t proc` succeeds and changes nothing, and `unshare --mount-proc` still fails (it needs `CLONE_NEWNS`). Other namespace types are refused as before.
+
+Limits:
+- if init is killed from outside pemu (host `kill`, OOM killer), the namespace is torn down only when init's parent waits for it;
+- not translated: `signalfd`, System V IPC PIDs, `pidfd_send_signal` (no init protection), `/proc/loadavg`, `NS_GET_*` ioctls;
+- priority-inheritance futexes answer `ENOSYS` inside a namespace, and robust mutexes do not detect a dead owner there;
+- no per-namespace `ns_last_pid`, `pid_max` or `vm.memfd_noexec`;
+- at most 128 namespaces and 2048 tasks per session;
+- like the rest of pemu, this is not a security boundary.
 
 ## Root filesystem images
 

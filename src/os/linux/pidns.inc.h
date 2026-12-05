@@ -1,0 +1,413 @@
+/* src/os/linux/pidns.inc.h - emulated PID namespaces: the shared table, numbering, signals, init exit. Shared by every guest. SPDX-License-Identifier: Apache-2.0
+ *
+ * A guest process is a plain host process and no host namespace is used (no root, no ptrace, no helper process). Every pemu of a
+ * session maps one table, <session dir>/tab, that records the namespaces and, for every task inside one, its number at each
+ * level (the struct upid array of the kernel's struct pid). Level 0 is the session's initial namespace: its numbers ARE the host
+ * PIDs, so processes that never use namespaces are not translated at all. Numbers are changed only at the guest syscall boundary
+ * (guest/<arch>/linux/pidns_sys.inc.h); pemu itself keeps using host PIDs.
+ *
+ * Followed from the kernel (kernel/pid.c, kernel/pid_namespace.c):
+ *   - numbers are handed out cyclically and wrap to PNS_RESERVED; the first task of a namespace is number 1 ("init");
+ *   - once init exits, no new task enters the namespace (ENOMEM) and every task in it and below it is killed;
+ *   - init is a child subreaper, so orphans of the namespace become its children;
+ *   - signals init has no handler for are dropped (SIGKILL / SIGSTOP only get through from an ancestor namespace);
+ *   - nesting is limited to PNS_MAX_LEVEL, setns() only enters the active namespace or a descendant.
+ *
+ * Where it differs (no kernel help):
+ *   - init killed from OUTSIDE pemu (host kill, OOM killer) is noticed when its parent reaps it, not at once;
+ *   - this is a view, not a security boundary (like the rest of pemu). */
+#define PNS_MAX_LEVEL 32
+#define PNS_NNS 128
+#define PNS_NTASK 2048
+#define PNS_RESERVED 300
+#define PNS_PID_MAX 32768
+#define PNS_INO_BASE 0xf0000000u
+
+struct pns_ns { int used, parent, level, init, next, dead, reboot; uint32_t serial; };   /* init: host pid, 0 before the first task */
+struct pns_task {
+    int used, htid, htgid, ns, child_ns, reaped;   /* ns: active namespace; child_ns: pid_for_children, -1 = same as ns */
+    int nr[PNS_MAX_LEVEL + 1];                     /* nr[1 .. level of ns]; level 0 is htid */
+};
+struct pns_tab { volatile int lock; uint32_t serial; struct pns_ns ns[PNS_NNS]; struct pns_task t[PNS_NTASK]; };
+
+static char pns_dir[PATH_MAX];
+static pid_t pns_owner;                            /* the launching pemu removes the directory */
+static struct pns_tab *pns_tab;
+static int pns_me, pns_mylevel;                    /* this process's active namespace (0 = initial) and its level */
+static int pns_kids = -1;                          /* pid_for_children after unshare / setns, -1 = pns_me */
+
+static void pns_set_dir(const char *d) { snprintf(pns_dir, sizeof pns_dir, "%s", d); }
+
+static int pns_alive(int pid) { long r = hs(HOP_kill, pid, 0, 0, 0, 0, 0); return r == 0 || r == -EPERM; }
+static void pns_lock(void) {
+    int me = (int) host_syscall_e(HOP_gettid), spins = 0;
+    for (;;) {
+        int z = 0;
+        if (__atomic_compare_exchange_n(&pns_tab->lock, &z, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        if (++spins > 1000 && !pns_alive(z))       /* the holder was SIGKILLed */
+            if (__atomic_compare_exchange_n(&pns_tab->lock, &z, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        sched_yield();
+    }
+}
+static void pns_unlock(void) { __atomic_store_n(&pns_tab->lock, 0, __ATOMIC_RELEASE); }
+
+/* map <dir>/tab, creating it on first use. 0 or -errno */
+static int pns_map(void) {
+    if (pns_tab) return 0;
+    if (!pns_dir[0]) return -EPERM;
+    char p[PATH_MAX + 8]; snprintf(p, sizeof p, "%s/tab", pns_dir);
+    int fd = host_open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return -errno;
+    if (hs(HOP_ftruncate, fd, (long) sizeof(struct pns_tab), 0, 0, 0, 0) < 0) { host_close(fd); return -ENOMEM; }   /* same size every time: never shrinks */
+    void *m = host_mmap(NULL, sizeof(struct pns_tab), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    host_close(fd);
+    if (m == MAP_FAILED) return -ENOMEM;
+    pns_tab = m;
+    return 0;
+}
+
+/* ---- lookups (the caller holds the lock) */
+static struct pns_task *pns_find(int htid) {               /* a live entry wins over a reaped one */
+    struct pns_task *old = NULL;
+    for (int i = 0; i < PNS_NTASK; i++) {
+        struct pns_task *t = &pns_tab->t[i];
+        if (!t->used || t->htid != htid) continue;
+        if (!t->reaped) return t;
+        old = t;
+    }
+    return old;
+}
+static int pns_within(int ns, int anc) {                   /* ns is anc or a descendant of it */
+    for (; ns; ns = pns_tab->ns[ns].parent) if (ns == anc) return 1;
+    return anc == 0;
+}
+/* number of task t as namespace `view` sees it, 0 = not visible there */
+static int pns_nr_in(const struct pns_task *t, int view) {
+    if (!view) return t->htid;
+    return pns_within(t->ns, view) ? t->nr[pns_tab->ns[view].level] : 0;
+}
+static struct pns_task *pns_by_nr(int view, int nr) {
+    int lv = pns_tab->ns[view].level;
+    for (int i = 0; i < PNS_NTASK; i++) {
+        struct pns_task *t = &pns_tab->t[i];
+        if (t->used && !t->reaped && t->htid && pns_within(t->ns, view) && t->nr[lv] == nr) return t;
+    }
+    return NULL;
+}
+/* host pid -> the caller's number (0 = no such task in its namespace) */
+static int pns_h2v(int h) {
+    if (!pns_mylevel || h <= 0) return h;
+    pns_lock(); struct pns_task *t = pns_find(h); int v = t ? pns_nr_in(t, pns_me) : 0; pns_unlock();
+    return v;
+}
+/* the caller's number -> host pid, -1 = no such task */
+static int pns_v2h(int v) {
+    if (!pns_mylevel || v <= 0) return v;
+    pns_lock(); struct pns_task *t = pns_by_nr(pns_me, v); int h = t ? t->htid : -1; pns_unlock();
+    return h;
+}
+
+static struct pns_task *pns_slot(void) {
+    for (int pass = 0; pass < 3; pass++)
+        for (int i = 0; i < PNS_NTASK; i++) {
+            struct pns_task *t = &pns_tab->t[i];
+            if (!t->used || (pass == 1 && t->reaped) || (pass == 2 && t->htid && !pns_alive(t->htid))) { memset(t, 0, sizeof *t); t->used = 1; t->child_ns = -1; return t; }
+        }
+    return NULL;
+}
+static int pns_nr_taken(int ns, int nr) {
+    int lv = pns_tab->ns[ns].level;
+    for (int i = 0; i < PNS_NTASK; i++) {
+        struct pns_task *t = &pns_tab->t[i];
+        if (t->used && !t->reaped && pns_within(t->ns, ns) && t->nr[lv] == nr) {
+            if (t->htid && !pns_alive(t->htid)) { t->reaped = 1; return 0; }    /* auto-reaped (SIGCHLD ignored) */
+            return 1;
+        }
+    }
+    return 0;
+}
+/* Reserve an entry and one number per level for a new task of namespace ns (htid is filled in later). NULL with *err set. */
+static struct pns_task *pns_reserve(int ns, long *err) {
+    *err = -ENOMEM;
+    for (int a = ns; a; a = pns_tab->ns[a].parent) if (pns_tab->ns[a].dead) return NULL;
+    struct pns_task *t = pns_slot();
+    if (!t) { *err = -EAGAIN; return NULL; }
+    t->ns = ns;
+    for (int a = ns; a; a = pns_tab->ns[a].parent) {
+        struct pns_ns *p = &pns_tab->ns[a]; int nr = p->next, tries = 0;
+        for (;;) {
+            if (nr >= PNS_PID_MAX) nr = PNS_RESERVED;
+            if (!pns_nr_taken(a, nr)) break;
+            nr++;
+            if (++tries > PNS_PID_MAX) { t->used = 0; *err = -EAGAIN; return NULL; }
+        }
+        t->nr[p->level] = nr; p->next = nr + 1;
+    }
+    *err = 0;
+    return t;
+}
+
+static int pns_ns_in_use(int ns) {
+    for (int i = 1; i < PNS_NNS; i++) if (pns_tab->ns[i].used && pns_tab->ns[i].parent == ns) return 1;
+    for (int i = 0; i < PNS_NTASK; i++) {
+        struct pns_task *t = &pns_tab->t[i];
+        if (t->used && (t->ns == ns || t->child_ns == ns) && (!t->htid || (!t->reaped && pns_alive(t->htid)))) return 1;
+    }
+    return 0;
+}
+/* a new child namespace of `parent`: index, or -errno */
+static int pns_new_ns(int parent) {
+    int level = (parent ? pns_tab->ns[parent].level : 0) + 1;
+    if (level > PNS_MAX_LEVEL) return -ENOSPC;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 1; i < PNS_NNS; i++) {
+            struct pns_ns *n = &pns_tab->ns[i];
+            if (n->used) continue;
+            memset(n, 0, sizeof *n);
+            n->used = 1; n->parent = parent; n->level = level; n->next = 1; n->serial = ++pns_tab->serial;
+            return i;
+        }
+        for (int i = PNS_NNS - 1; i > 0; i--)          /* full: give back dead namespaces nobody refers to */
+            if (i != parent && pns_tab->ns[i].used && pns_tab->ns[i].dead && !pns_ns_in_use(i)) {
+                for (int k = 0; k < PNS_NTASK; k++) if (pns_tab->t[k].used && pns_tab->t[k].ns == i) pns_tab->t[k].used = 0;
+                pns_tab->ns[i].used = 0;
+            }
+    }
+    return -ENOSPC;
+}
+static uint32_t pns_ino(int ns) { return ns ? PNS_INO_BASE + (uint32_t) ns : 0xeffffffcu /* the kernel's initial pid namespace */; }
+
+/* the namespace this process's children are born into */
+static int pns_child_target(void) { return pns_kids >= 0 ? pns_kids : pns_me; }
+
+/* ---- this process's own entry */
+static struct pns_task *pns_self_entry(void) {             /* lock held */
+    int pid = (int) host_getpid();
+    struct pns_task *t = pns_find(pid);
+    if (t && !t->reaped) return t;
+    t = pns_slot(); if (!t) return NULL;
+    t->htid = t->htgid = pid; t->ns = 0;
+    return t;
+}
+static void pns_set_child_ns(int ns) {                     /* lock held */
+    pns_kids = ns;
+    struct pns_task *t = pns_self_entry();
+    if (t) t->child_ns = ns;
+}
+static void pns_load_self(void) {
+    pns_me = 0; pns_mylevel = 0; pns_kids = -1;
+    pns_lock();
+    struct pns_task *t = pns_find((int) host_getpid());
+    if (t && !t->reaped) { pns_me = t->ns; pns_mylevel = pns_me ? pns_tab->ns[pns_me].level : 0; pns_kids = t->child_ns; }
+    int self = (int) host_getpid();                        /* execve: the other threads of the process are gone */
+    for (int i = 0; i < PNS_NTASK; i++) { struct pns_task *o = &pns_tab->t[i]; if (o->used && o->htgid == self && o->htid != self) o->used = 0; }
+    pns_unlock();
+}
+/* called by main(): the first pemu makes the session directory, an execve'd one (--pidns-dir) joins it */
+static void pns_cleanup(void);
+static void pns_start(void) {
+    pns_cleanup_hook = pns_cleanup;
+    if (pns_dir[0]) {                                      /* the table exists only once a namespace was made */
+        char p[PATH_MAX + 8]; struct stat st; snprintf(p, sizeof p, "%s/tab", pns_dir);
+        if (host_stat(p, &st) == 0 && pns_map() == 0) pns_load_self();
+        return;
+    }
+    if (ses_dir("pidns", pns_dir, sizeof pns_dir) == 0) pns_owner = host_getpid(); else pns_dir[0] = 0;
+}
+static void pns_cleanup(void) {                            /* from ph_cleanup(): only the launching pemu */
+    if (pns_dir[0] && pns_owner == host_getpid()) fuse_rmrf(pns_dir);
+}
+/* did anyone in the session make a namespace?  (a process of the initial one then has to look at the table) */
+static int pns_exists(void) {
+    if (pns_tab) return 1;
+    if (!pns_dir[0]) return 0;
+    char p[PATH_MAX + 8]; struct stat st; snprintf(p, sizeof p, "%s/tab", pns_dir);
+    return host_stat(p, &st) == 0 && pns_map() == 0;
+}
+
+/* ---- fork */
+struct pns_fork { struct pns_task *t; int ns, first; };
+/* before host_fork(). newpid: CLONE_NEWPID. 0 or -errno */
+static long pns_fork_prepare(struct pns_fork *f, int newpid) {
+    memset(f, 0, sizeof *f);
+    int target = pns_child_target();
+    if (!newpid && !target) return 0;
+    if (newpid && pns_kids >= 0 && pns_kids != pns_me) return -EINVAL;
+    long e = pns_map(); if (e < 0) return e;
+    pns_lock();
+    if (newpid) { target = pns_new_ns(pns_me); if (target < 0) { pns_unlock(); return target; } }
+    if (!pns_tab->ns[target].init) pns_tab->ns[target].next = 1;      /* the previous attempt to create init failed */
+    f->t = pns_reserve(target, &e);
+    if (!f->t) { if (newpid) pns_tab->ns[target].used = 0; pns_unlock(); return e; }
+    f->ns = target;
+    f->first = f->t->nr[pns_tab->ns[target].level] == 1 && !pns_tab->ns[target].init;
+    if (f->first) pns_tab->ns[target].init = -1;           /* taken: the next one is not init as well */
+    pns_unlock();
+    return 0;
+}
+static void pns_adopt(struct pns_fork *f, int pid) {       /* lock held; run by BOTH sides so neither has to wait for the other */
+    for (int i = 0; i < PNS_NTASK; i++) {                  /* the host reused the pid of an old entry */
+        struct pns_task *o = &pns_tab->t[i];
+        if (o != f->t && o->used && o->htid == pid) o->used = 0;
+    }
+    f->t->htid = f->t->htgid = pid;
+    if (f->first) pns_tab->ns[f->ns].init = pid;
+}
+static void pns_fork_child(struct pns_fork *f) {
+    if (!f->t) {                                           /* stays in the initial namespace */
+        pns_kids = -1;
+        return;
+    }
+    pns_lock(); pns_adopt(f, (int) host_getpid()); pns_unlock();
+    pns_me = f->ns; pns_mylevel = pns_tab->ns[f->ns].level; pns_kids = -1;
+    if (f->first) hs(HOP_prctl, 36 /*PR_SET_CHILD_SUBREAPER*/, 1, 0, 0, 0, 0);
+}
+/* the parent: what fork() returns to the guest */
+static long pns_fork_parent(struct pns_fork *f, long pid) {
+    if (!f->t) {
+        if (pid > 0 && pns_tab) { pns_lock(); for (int i = 0; i < PNS_NTASK; i++) if (pns_tab->t[i].used && pns_tab->t[i].htid == (int) pid) pns_tab->t[i].used = 0; pns_unlock(); }
+        return pid < 0 ? pid : pns_h2v((int) pid);
+    }
+    pns_lock();
+    if (pid < 0) { f->t->used = 0; if (f->first) pns_tab->ns[f->ns].init = 0; }
+    else {
+        if (!f->t->htid) pns_adopt(f, (int) pid);
+        int v = pns_nr_in(f->t, pns_me);
+        pns_unlock();
+        return v;
+    }
+    pns_unlock();
+    return pid;
+}
+
+/* ---- threads: a thread of a task in a namespace has its own number */
+static void pns_thread_start(void) {                       /* in the new thread, before it runs guest code */
+    if (!pns_mylevel) return;
+    pns_lock();
+    long e; struct pns_task *t = pns_reserve(pns_me, &e);
+    if (t) { t->htid = (int) host_syscall_e(HOP_gettid); t->htgid = (int) host_getpid(); }
+    pns_unlock();
+}
+static void pns_thread_exit(void) {
+    if (!pns_mylevel) return;
+    int tid = (int) host_syscall_e(HOP_gettid);
+    if (tid == (int) host_getpid()) return;
+    pns_lock();
+    for (int i = 0; i < PNS_NTASK; i++) if (pns_tab->t[i].used && pns_tab->t[i].htid == tid) pns_tab->t[i].used = 0;
+    pns_unlock();
+}
+
+/* ---- init exit */
+static int pns_init_of(int pid) {                          /* the namespace `pid` is init of, 0 = none; lock held */
+    for (int i = 1; i < PNS_NNS; i++) if (pns_tab->ns[i].used && pns_tab->ns[i].init == pid) return i;
+    return 0;
+}
+/* disable allocation and SIGKILL every task of ns and below, except the caller. Returns how many were still there. Lock held. */
+static int pns_kill_all(int ns) {
+    int self = (int) host_getpid(), n = 0;
+    pns_tab->ns[ns].dead = 1;
+    for (int i = 0; i < PNS_NTASK; i++) {
+        struct pns_task *t = &pns_tab->t[i];
+        if (!t->used || t->reaped || !t->htid || t->htgid == self || !pns_within(t->ns, ns)) continue;
+        if (hs(HOP_kill, t->htgid, SIGKILL, 0, 0, 0, 0) == 0) n++;
+    }
+    return n;
+}
+/* a zombie holds no resources and cannot run: it does not keep init waiting */
+static int pns_running(int pid) {
+    char p[40], b[512]; snprintf(p, sizeof p, "/proc/%d/stat", pid);
+    int fd = host_open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
+    ssize_t k = host_read(fd, b, sizeof b - 1); host_close(fd); if (k <= 0) return 0;
+    b[k] = 0; char *r = strrchr(b, ')');
+    return r && r[1] == ' ' && r[2] != 'Z' && r[2] != 'X';
+}
+/* the process is about to leave with exit_group (zap_pid_ns_processes) */
+static void pns_exit(void) {
+    if (!pns_tab) return;
+    pns_lock(); int ns = pns_init_of((int) host_getpid()); if (ns) pns_kill_all(ns); pns_unlock();
+    if (!ns) return;
+    for (int round = 0; round < 3000; round++) {           /* ~3 s at most: a task in D state must not hang the exit */
+        int st; while (host_waitpid(-1, &st, WNOHANG | 0x40000000 /*__WALL*/) > 0) { }
+        int left = 0, self = (int) host_getpid();
+        pns_lock();
+        pns_kill_all(ns);
+        for (int i = 0; i < PNS_NTASK && !left; i++) {
+            struct pns_task *t = &pns_tab->t[i];
+            if (t->used && !t->reaped && t->htid && t->htgid != self && pns_within(t->ns, ns) && pns_running(t->htgid)) left = 1;
+        }
+        pns_unlock();
+        if (!left) break;
+        usleep(1000);
+    }
+}
+/* a child was reaped by the caller: *status as the guest should see it */
+static void pns_reaped(int hpid, int *status) {
+    if (!pns_tab) return;
+    pns_lock();
+    int ns = pns_init_of(hpid);
+    if (ns) {
+        if (pns_tab->ns[ns].reboot && status) *status = pns_tab->ns[ns].reboot;     /* reboot(2) inside the namespace: init "died" of SIGHUP / SIGINT */
+        pns_kill_all(ns);                                  /* init died without running pns_exit (killed by a signal) */
+        pns_tab->ns[ns].init = -1;
+    }
+    struct pns_task *t = pns_find(hpid);
+    if (t) t->reaped = 1;
+    pns_unlock();
+}
+
+/* ---- signals */
+static int pns_sig_wanted(int pid, int sig) {              /* the target has a handler for sig, or blocks it (sigwait / signalfd) */
+    char p[40], b[4096]; snprintf(p, sizeof p, "/proc/%d/status", pid);
+    int fd = host_open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
+    ssize_t k = host_read(fd, b, sizeof b - 1); host_close(fd); if (k <= 0) return 0;
+    b[k] = 0;
+    unsigned long long m = 0;
+    for (int w = 0; w < 2; w++) {
+        char *l = strstr(b, w ? "\nSigBlk:" : "\nSigCgt:");
+        if (l) m |= strtoull(l + 8, NULL, 16);
+    }
+    return (int) ((m >> (sig - 1)) & 1);
+}
+/* Before a signal goes to host process / thread `h`: 1 = drop it silently (init protection). SIGKILL to an init takes the namespace with it. */
+static int pns_signal(int h, int sig) {
+    if (!pns_tab || sig <= 0 || sig > 64 || h <= 0) return 0;
+    pns_lock();
+    struct pns_task *t = pns_find(h);
+    int tgid = t ? t->htgid : h, ns = pns_init_of(tgid);
+    pns_unlock();
+    if (!ns) return 0;
+    int from_ancestor = pns_me != ns && pns_within(ns, pns_me);
+    if (sig == SIGKILL || sig == SIGSTOP) {
+        if (!from_ancestor) return 1;
+        if (sig == SIGKILL) { pns_lock(); pns_kill_all(ns); pns_unlock(); }
+        return 0;
+    }
+    if (sig == SIGCONT) return 0;
+    return !pns_sig_wanted(tgid, sig);
+}
+/* reboot(2) inside a namespace (reboot_pid_ns): -EINVAL for an unknown command, else does not return */
+static long pns_reboot(unsigned cmd) {
+    int sig;
+    switch (cmd) {
+    case 0x01234567u: case 0xA1B2C3D4u: sig = SIGHUP; break;       /* RESTART, RESTART2 */
+    case 0x4321FEDCu: case 0xCDEF0123u: sig = SIGINT; break;       /* POWER_OFF, HALT */
+    default: return -EINVAL;
+    }
+    pns_lock();
+    int ns = pns_me, init = pns_tab->ns[ns].init;
+    pns_tab->ns[ns].reboot = sig;
+    pns_kill_all(ns);
+    pns_unlock();
+    if (init > 0 && init != (int) host_getpid()) hs(HOP_kill, init, SIGKILL, 0, 0, 0, 0);
+    host_exit(0);
+}
+
+/* si_pid of a signal that is about to reach the guest (frame, sigtimedwait, waitid): the sender as this namespace numbers it */
+static void pns_siginfo(void *info) {
+    if (!pns_mylevel) return;
+    int signo, code, pid;
+    memcpy(&signo, info, 4); memcpy(&code, (char *) info + 8, 4); memcpy(&pid, (char *) info + 16, 4);
+    int has = (code <= 0 && code != -2 /*SI_TIMER*/ && code != -5 /*SI_SIGIO*/) || (signo == SIGCHLD && code >= 1 && code <= 6);
+    if (!has || pid <= 0) return;
+    pid = pns_h2v(pid); memcpy((char *) info + 16, &pid, 4);
+}
