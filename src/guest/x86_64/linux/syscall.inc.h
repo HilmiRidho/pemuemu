@@ -112,7 +112,8 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     case 332: { struct own_ov ov = {0}; long r = callat_ov(HOP_statx, (long) a0, p1, !(a2 & 0x100), (long) a2, (long) a3, (long) a4, 0, &ov);
                 if (r == 0 && fakeroot) { u32 *b = (u32*) a4; b[5] = ov.valid ? ov.uid : PEMU_UID(b[5]); b[6] = ov.valid ? ov.gid : PEMU_GID(b[6]); }
                 RET(r); }
-    case 137: RET(call1(HOP_statfs, p0, 1, (long) a1, 0, 0, 0, 0));
+    case 137: RET(pis_host_sf_fix(call1(HOP_statfs, p0, 1, (long) a1, 0, 0, 0, 0), (u8*) a1));      /* a host path on the image's own host file system reports the image's size */
+    case 138: RET(pis_host_sf_fix(hs(HOP_fstatfs, (long) a0, (long) a1, 0, 0, 0, 0), (u8*) a1));
 #ifdef HOP_setxattr
     case 188: RET(call1(HOP_setxattr, p0, 1, (long) a1, (long) a2, (long) a3, (long) a4, 0));
     case 189: RET(call1(HOP_lsetxattr, p0, 0, (long) a1, (long) a2, (long) a3, (long) a4, 0));

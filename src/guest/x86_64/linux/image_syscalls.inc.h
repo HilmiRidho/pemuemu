@@ -186,6 +186,22 @@ static long pis_fill_statfs(u8 *b) {
     return 0;
 }
 
+/* statfs / fstatfs the HOST answered (r = its result, b = the guest's 120-byte struct statfs) for something that is not an image path or fd.  When it lies on the same
+ * host file system as the image file (a bind such as /dev/shm, a -b directory, the session's run directory), the guest would see the size of the host storage while
+ * `/` shows the image: df, statvfs and free-space checks then disagree about the same disk.  The sizes and counts are replaced by the image's, so every place the
+ * guest can write on this storage reports the one size it has (the image).  Other file systems (devtmpfs, /proc, /sys, a bind on another device) keep the host's numbers. */
+static long pis_host_sf_fix(long r, u8 *b) {
+    if (r != 0 || !img_on || !b || !imgfs.mounted) return r;
+    u8 ih[120]; memset(ih, 0, sizeof ih);
+    if (hs(HOP_fstatfs, imgfs.fd, (long) ih, 0, 0, 0, 0) != 0) return r;                       /* the host file system of the image file */
+    if (!*(u32*) (b + 56) && !*(u32*) (b + 60)) return r;                                      /* fsid 0: a virtual file system (proc, sysfs...), never the one that holds the image */
+    if (*(u64*) (b + 56) != *(u64*) (ih + 56) || *(s64*) b != *(s64*) ih) return r;           /* same f_fsid and f_type = the same host file system */
+    u8 g[120]; if (pis_fill_statfs(g) != 0) return r;                                          /* the image's numbers (-EIO: leave the host's) */
+    memcpy(b + 8, g + 8, 48);                                                                  /* f_bsize, f_blocks, f_bfree, f_bavail, f_files, f_ffree */
+    memcpy(b + 72, g + 72, 8);                                                                 /* f_frsize */
+    return r;
+}
+
 /* fcntl on an image fd: the guest's status flags live in the record (the memfd under it has its own) */
 static long pis_fcntl(long fd, u64 cmd, u64 arg, const struct vfs_rec *rc, int *handled) {
     *handled = 1;
