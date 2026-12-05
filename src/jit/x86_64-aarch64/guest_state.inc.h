@@ -110,9 +110,14 @@ static void a_acq_st(int size, int rt, int rn) { E((u32) size << 30 | 0x089FFC00
  * j_ea_x (codegen) hands it over as an `off` of JEA_RO | index host register << 4 | shift flag, with rn = the base host register; m_ld / m_st recognise it. Only while the guest has one
  * thread (g_jmt == 0): with x86 ordering barriers the address has to be in a single register. */
 #define JEA_RO 0x10000
+/* Unsigned scaled immediate: [rn, #byte offset] with the offset a multiple of the access size below 4096 * size (single thread only, like JEA_RO). j_ea_x hands it over as
+ * an `off` of JEA_UI | byte offset, so a displacement beyond ldur's -256..255 (a field of a big struct, a local far from rsp, a global once its page is in a register) costs
+ * no add of its own. */
+#define JEA_UI 0x20000
 static void a_ldst_ro(int size, int opc, int rt, int rn, int ri, int s) { E((u32) size << 30 | 0x38200800u | (u32) opc << 22 | (u32) ri << 16 | 3u << 13 | (u32) s << 12 | (u32) rn << 5 | (u32) rt); }
 static void m_ld(int sz, int sgn, int sf, int rt, int rn, int off) {      /* guest memory, [rn + off], off in -256..255 (or JEA_RO ...) */
     int size = sz == 1 ? 0 : sz == 2 ? 1 : sz == 4 ? 2 : 3, opc = !sgn ? 1 : (sf ? 2 : 3);
+    if (off >= JEA_UI) { a_ldst_u(size, (size == 3 || (size == 2 && opc == 3)) ? 1 : opc, rt, rn, (u32) off & 0xffff); return; }
     if (off >= JEA_RO) { a_ldst_ro(size, (size == 3 || (size == 2 && opc == 3)) ? 1 : opc, rt, rn, (off >> 4) & 31, off & 1); return; }
     if (j_rc_ok(rt, rn)) {
         if (sz == 1) { a_rc_s(size, opc, rt, rn, off); return; }
@@ -186,6 +191,7 @@ static void f_arith(int t, int sz, int vd, int vn, int vm) {             /* t: 0
 static void f_scvtf(int sz, int src64, int vd, int rn) { E(0x1E220000u | (src64 ? 0x80000000u : 0u) | (sz == 8 ? 1u << 22 : 0u) | (u32) rn << 5 | (u32) vd); }   /* scvtf dd/sd, xn/wn */
 static void m_st(int sz, int rt, int rn, int off) {
     int size = sz == 1 ? 0 : sz == 2 ? 1 : sz == 4 ? 2 : 3;
+    if (off >= JEA_UI) { a_ldst_u(size, 0, rt, rn, (u32) off & 0xffff); return; }
     if (off >= JEA_RO) { a_ldst_ro(size, 0, rt, rn, (off >> 4) & 31, off & 1); return; }
     if (j_rc_ok(rt, rn)) {
         if (sz == 1) { a_rc_s(size, 0, rt, rn, off); return; }

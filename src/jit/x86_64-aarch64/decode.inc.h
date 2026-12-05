@@ -7,6 +7,7 @@ typedef struct {
     u64 ip, imm, target; s64 disp;
     u8 len, op, sz, sz2, t, fr, fw, at, bt, ar, br, rex, lva, lvb, scale, seg, sx, cnt, nost, incdec, mmx, lk, a32, hoff, hq;
     u8 fn;                                /* fuse with an 8/16-bit cmp / test whose jcc reads only Z and C (e/ne/b/ae/be/a): zero-extended operands, no shift into the top bits (j_alu_fused) */
+    u8 cb, cbr, pr;                       /* cb: test r, r / cmp r, 0 folded into the jcc behind it as cbz / cbnz (cb on both; cbr = the host register on the jcc, bit 7 = 64-bit); pr: push / pop pair done by one stp / ldp (1 = does the work, 2 = emits nothing) */
     u8 dt, dn, fuse;                      /* dt / dn: the flags are dead at the taken / fall-through exit (see jflags_dead); fuse: flag producer whose only reader is the next jcc (j_alu_fused) */
     s8 base, index;
 } JI;

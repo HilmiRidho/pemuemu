@@ -38,6 +38,15 @@ static int jflags_dead(u64 ip, const JI *ji, int n) {
 /* Can the flags of an instruction of this kind be left in the host flags and be read by this jcc alone? (the same table jmapcc uses) */
 static int jmap_ok(int kind, int x86cc) { int sv = fl.kind, cc; fl.kind = kind; int m = jmapcc(x86cc, &cc); fl.kind = sv; return m == 0; }
 
+/* host register (bit 7: 64-bit) of the one operand of a test r, r / cmp r, 0 on a pinned register when the jcc behind it (x86 condition x86cc) is je / jne, else -1 */
+static int jcb_reg(const JI *p, int x86cc) {
+    if ((x86cc != 4 && x86cc != 5) || p->op != JO_ALU || p->sz < 4 || p->at != OT_REG || !p->nost) return -1;
+    int r = j_preg(p, 0, p->sz);
+    if (r < 0) return -1;
+    if (p->t == 4 && p->bt == OT_REG && p->br == p->ar) return r | (p->sz == 8 ? 128 : 0);
+    if (p->t == 7 && p->bt == OT_IMM && !(p->imm & szmask(p->sz))) return r | (p->sz == 8 ? 128 : 0);
+    return -1;
+}
 static void jtranslate_one(u64 pc) {                      /* the caller is not active; the block is found with jfind() afterwards */
     JI ji[JMAXI]; int n = 0; u64 ip = pc;
     int sb = !!(g_jopt & JOPT_SB), rsb = !!(g_jopt & JOPT_RSB);
@@ -104,15 +113,28 @@ static void jtranslate_one(u64 pc) {                      /* the caller is not a
         ji[i].lvb = (u8) live;
     }
     for (int i = 0; i + 1 < n; i++) {                                 /* a flag producer read only by the jcc right after it, whose exits all find the flags dead */
-        const JI *c = &ji[i + 1];
+        JI *c = &ji[i + 1];
         if (c->op != JO_JCC || !(g_jopt & JOPT_FUSE)) continue;
         int freeexit = c->cnt ? (!c->lva && c->dt) : (c->dt && c->dn);
         int kind = jfuse_form(&ji[i]);
         if (kind < 0 || !jmap_ok(kind, c->t)) continue;
-        if (freeexit) ji[i].fuse = 1;
+        if (freeexit) {
+            ji[i].fuse = 1;
+            int cbr = jcb_reg(&ji[i], c->t);                              /* test r, r / cmp r, 0 + je / jne: cbz / cbnz */
+            if (cbr >= 0) { ji[i].cb = 1; c->cb = 1; c->cbr = (u8) cbr; }
+        }
         else if (ji[i].sz >= 4) ji[i].fuse = 2;                       /* the exits that may read the flags rebuild them (fl_mat) */
         if (ji[i].fuse == 1 && ji[i].sz < 4 && c->t >= 2 && c->t <= 7) ji[i].fn = 1;      /* b, ae, e, ne, be, a: Z and C only */
     }
+    if (!g_jmt && pin(RSP) >= 0)                                      /* consecutive push / pop of pinned registers (function prologues and epilogues): one stp / ldp for two */
+        for (int i = 0; i + 1 < n; i++) {
+            JI *a = &ji[i], *b = &ji[i + 1];
+            if (a->op != b->op || (a->op != JO_PUSH && a->op != JO_POP) || a->at != OT_REG || b->at != OT_REG) continue;
+            int ra = j_preg(a, 0, 8), rb2 = j_preg(b, 0, 8);
+            if (ra < 0 || rb2 < 0 || a->ar == RSP || b->ar == RSP) continue;
+            if (a->op == JO_POP && ra == rb2) continue;                        /* ldp with the same destination twice is unpredictable */
+            a->pr = 1; b->pr = 2; i++;
+        }
     if (g_jc_verify) jcur += jc_jitter();
     u32 *start = jcur;
     jt_start = start; jt_pc = pc; jnrel = 0; jpers_bad = 0;
