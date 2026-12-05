@@ -75,7 +75,8 @@ enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI };
 #define DF_ 0x400
 #define OF_ 0x800
 
-#define RSB_N 256                                      /* the JIT indexes the ring with the low 8 bits of a free-running counter (add ..., uxtb #4): keep it 256 */
+#define RSB_BITS 9
+#define RSB_N (1 << RSB_BITS)                          /* JIT return stack buffer slots: indexed by (guest rsp >> 4) when rsp is pinned (8 KB of stack), else by the low 8 bits of a free-running counter (add ..., uxtb #4: only the first 256 are used) */
 typedef struct {
     u64 r[16];
     u64 rip, rf, fs, gs;
@@ -84,13 +85,13 @@ typedef struct {
     u64 patch;                                        /* JIT: chain patch site left by an exit stub (bit 0: it is a bl); 1 = interpret one instruction */
     u64 jpp, jic;                                     /* JIT: the running thread's pending-event word and inline cache, stored at every entry into the cache (they used to live in host registers) */
     volatile u64 pw;                                  /* events for the thread that runs this CPU (signals, bit 0 = leave the JIT cache). The JIT polls it with one load off x28 */
-    u64 rsbi; u64 rsb[RSB_N][2];                      /* JIT return stack buffer: ring of (guest return address, host continuation) pairs, filled by call, checked by ret */
-    u64 mm[8];                                        /* MMX registers (kept apart from the x87 stack they alias on real hardware) */
-    V x[16] __attribute__((aligned(16)));
-    u32 mxcsr; u16 fcw, fsw;
-    long double st[8]; int top;
+    u32 mxcsr; u16 fcw, fsw; int top;                 /* (small fields first: the JIT reaches fcw with a halfword immediate, 8190 bytes at most, so nothing big may sit before them) */
     u8 ftw;                                           /* x87 abridged tag word: bit n = physical register n is not empty (0 after reset = all empty) */
     u64 jscr[2];                                      /* JIT: scratch for the helpers that return their result and their flags in two steps (shld / shrd) */
+    u64 rsbi; u64 rsb[RSB_N][2];                      /* JIT return stack buffer: (guest return address, host continuation) pairs, filled by call, checked by ret. OFF_RSB must stay below 512 (ldp immediate) */
+    u64 mm[8];                                        /* MMX registers (kept apart from the x87 stack they alias on real hardware) */
+    V x[16] __attribute__((aligned(16)));
+    long double st[8];
 } CPU;
 
 static CPU cpu;

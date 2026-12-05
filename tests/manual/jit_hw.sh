@@ -13,7 +13,7 @@ set -e
 mode=$1 D=$2
 [ -n "$D" ] || { echo "usage: $0 make DIR | run DIR [PEMU]" >&2; exit 2; }
 cd "$(dirname "$0")/../.."
-GUESTS="sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg"
+GUESTS="sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg mxcsr"
 case "$mode" in
 make)
     [ "$(uname -m)" = x86_64 ] || { echo "jit_hw make: needs an x86_64 machine" >&2; exit 2; }

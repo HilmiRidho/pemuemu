@@ -338,26 +338,42 @@ static void jx_indirect(void) {                        /* guest target in x0 */
 enum { JS_SIDE, JS_CALL, JS_IND };
 typedef struct { int kind; u32 *br[2]; u64 from, target; int fpend, fkind, fsz, live; typeof(fl) fls; } JStub;
 static JStub jstub[2 * JMAXI]; static int jnstub;
-static void jx_ret(void) {                              /* guest return address in x0: predicted by the return stack buffer, then the inline cache */
+/* Return stack buffer, indexed by the guest stack pointer instead of a free-running counter: the entry of a call is slot (rsp >> 4) & (RSB_N - 1) of the rsp the call leaves
+ * (the address of the pushed return address), and the matching ret finds the same rsp before it pops. A call costs ubfx + add + stp (no counter load, increment and store),
+ * a ret ubfx + add + ldp + cmp; there is no counter to restore after a miss, and longjmp / setjmp, calls that are not inline and a stack that is switched all just miss
+ * (the guest return address is always compared) instead of shifting every ret below them. Used only while guest rsp is pinned. */
+static inline int jrsb_sp(void) { return (g_jopt & JOPT_RSB) ? pin(RSP) : -1; }
+static void jrsb_slot(int hs) { a_bfm(1, 0, 3, hs, 4, 3 + RSB_BITS); a_addsh(3, RCPU, 3, 4); }     /* x3 = &rsb[(rsp >> 4) & (RSB_N - 1)] */
+static void jx_ret(int slot3) {                         /* guest return address in x0; slot3: x3 already holds the slot (taken before rsp was popped) */
     if (!(g_jopt & JOPT_RSB)) { jx_indirect(); return; }
-    /* The ring is indexed by the low 8 bits of a free-running counter (add ..., uxtb #4), so there is no mask to apply. A hit returns at once without polling: every
-     * loop has a backward branch or an indirect jump, which poll, and a pending signal is seen there. A miss goes through jx_indirect, which polls. */
+    /* A hit returns at once without polling: every loop has a backward branch or an indirect jump, which poll, and a pending signal is seen there. A miss goes through jx_indirect, which polls. */
+    if (slot3) {
+        a_ldp(4, 30, 3, OFF_RSB);
+        a_addsub(1, 1, 1, 31, 4, 0);                   /* cmp x4, x0 */
+        u32 *s2 = a_bcond_fwd(1);
+        a_ret();                                       /* host ret: the CPU's own return predictor follows the bl of the call */
+        jpatch19(s2);
+        jx_indirect();
+        return;
+    }
+    /* guest rsp not pinned: the old counter scheme (pairs with jrsb_push's) */
     c_ld(2, OFF_RSBI); a_addi(1, 2, 2, 1, 0); c_st(2, OFF_RSBI);
     a_addx(3, RCPU, 2, 0, 4); a_ldp(4, 30, 3, OFF_RSB);
     a_addsub(1, 1, 1, 31, 4, 0);                       /* cmp x4, x0 */
     u32 *s2 = a_bcond_fwd(1);
-    a_ret();                                           /* host ret: the CPU's own return predictor follows the bl of the call */
+    a_ret();
     jpatch19(s2);
-    a_addi(0, 2, 2, 1, 0); c_st(2, OFF_RSBI);          /* a miss: put the entry back, so a ret whose call pushed nothing (a call that is not inline) does not shift every ret below it */
+    a_addi(0, 2, 2, 1, 0); c_st(2, OFF_RSBI);          /* a miss: put the entry back, so a ret whose call pushed nothing does not shift every ret below it */
     jx_indirect();
 }
 static void jrsb_push(u64 retaddr, u32 **adrsite, int x0_has_ret) {    /* uses x2-x5; *adrsite = adr of the host continuation, patched by the caller; x0_has_ret: 1 = x0 already holds retaddr, 2 = x4 does */
-    c_ld(2, OFF_RSBI); a_addx(3, RCPU, 2, 0, 4);
+    int hs = jrsb_sp();
+    if (hs >= 0) jrsb_slot(hs); else { c_ld(2, OFF_RSBI); a_addx(3, RCPU, 2, 0, 4); }
     if (x0_has_ret == 2) { }                            /* the caller left the return address in x4 */
     else if (x0_has_ret) a_mov(4, 0); else a_movia(4, retaddr);
     *adrsite = jcur; E(0);
     a_stp(4, 5, 3, OFF_RSB);
-    a_addi(0, 2, 2, 1, 0); c_st(2, OFF_RSBI);
+    if (hs < 0) { a_addi(0, 2, 2, 1, 0); c_st(2, OFF_RSBI); }
 }
 static void jstub_add(int kind, u32 *b0, u32 *b1, u64 from, u64 target, int live) {
     JStub *t = &jstub[jnstub++]; t->kind = kind; t->br[0] = b0; t->br[1] = b1; t->from = from; t->target = target; t->live = live;
@@ -700,9 +716,13 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         else j_callabs((void*) jh_hci);
         fl.nz = 0;
         break; }
-    case JO_FCW:                                         /* fldcw (t = 0): fcw = [m16]; fnstcw (t = 1): [m16] = fcw. A faulting load leaves fcw unchanged, as in x87() */
+    case JO_FCW:                                         /* (t = 2, 3: ldmxcsr / stmxcsr, below) fldcw (t = 0): fcw = [m16]; fnstcw (t = 1): [m16] = fcw. A faulting load leaves fcw unchanged, as in x87() */
         fl_flush(j->lvb); j_ea(j, &rb, &off);
-        if (j->t) { a_ldst_u(1, 1, 0, RCPU, OFF_FCW); m_st(2, 0, rb, off); }
+        if (j->t >= 2) {                                 /* ldmxcsr (t = 2) / stmxcsr (t = 3): the same with the 32-bit mxcsr; a faulting load leaves it unchanged */
+            if (j->t == 3) { a_ldst_u(2, 1, 0, RCPU, OFF_MXCSR); m_st(4, 0, rb, off); }
+            else { m_ld(4, 0, 0, 0, rb, off); a_ldst_u(2, 0, 0, RCPU, OFF_MXCSR); }
+        }
+        else if (j->t) { a_ldst_u(1, 1, 0, RCPU, OFF_FCW); m_st(2, 0, rb, off); }
         else { m_ld(2, 0, 0, 0, rb, off); a_ldst_u(1, 0, 0, RCPU, OFF_FCW); }
         break;
     case JO_SYSI: fl_flush(j->lvb); j_hc(j, (void*) jh_sysi, j->t); break;
@@ -1432,14 +1452,15 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_RET:
         fl_flush(j->lvb);
         if (pin(RSP) >= 0) {
-            int hs = pin(RSP);
+            int hs = pin(RSP), sl = jrsb_sp() >= 0;
+            if (sl) jrsb_slot(hs);                       /* the slot of the call that pushed this address: from rsp before the pop */
             j_pop(0);                                    /* ldr x0, [rsp], #8 when the guest has one thread */
             if (j->imm) { a_movi(2, j->imm); a_addsh(hs, hs, 2, 0); }
-            jx_ret(); return 1;
+            jx_ret(sl); return 1;
         }
         c_ld(1, OFF_R(RSP)); m_ld(8, 0, 0, 0, 1, 0); a_addi(0, 1, 1, 8, 0);
         if (j->imm) { a_movi(2, j->imm); a_addsh(1, 1, 2, 0); }
-        c_st(1, OFF_R(RSP)); jx_ret(); return 1;
+        c_st(1, OFF_R(RSP)); jx_ret(0); return 1;
     case JO_JMPI: case JO_CALLI:
         fl_flush(j->lvb);
         if (j->at == OT_MEM) { j_ea_x(j, 8, &rb, &off); m_ld(8, 0, 0, 0, rb, off); } else g_ld(0, j->ar, 8, 0);

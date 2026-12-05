@@ -20,7 +20,7 @@ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_EMBED -c tests/oracle/aarch64/oracle.c -
 $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
 $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
 rc=0
-for g in sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw; do
+for g in sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr; do
     case $g in sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
     if [ $g = pin ]; then
         command -v python3 >/dev/null || { echo "jit_embed pin: python3 missing, skipping"; continue; }
@@ -87,4 +87,9 @@ if ! grep -q 'interpreter fallbacks executed' "$T/stats-seg"; then echo "jit_emb
 elif grep 'interpreter fallbacks executed' "$T/stats-seg" | grep -E ' (8c|8e) x' > /dev/null || [ "$(grep 'interpreter fallbacks executed' "$T/stats-seg" | grep -oE ' 8f x[0-9]+' | sed 's/.* x//' | head -1 | grep . || echo 0)" -gt 1 ]; then
     grep 'interpreter fallbacks executed' "$T/stats-seg"; echo "jit_embed: pop r/m64 / mov Sreg still fall back: FAILED"; rc=1
 else echo "jit_embed: pop r/m64 / mov r/m16,Sreg / mov Sreg,r/m16 no longer fall back: ok"; fi
+# ldmxcsr / stmxcsr are a word load / store against the CPU struct (JO_FCW, t = 2 / 3): libm's sin / log / exp / floor save and restore mxcsr on every call, so they must not run through a C helper
+if ! grep -q 'run through a C helper' "$T/stats-mxcsr"; then echo "jit_embed: no helper statistics for the mxcsr guest: FAILED"; rc=1
+elif grep 'run through a C helper' "$T/stats-mxcsr" | grep -q '\[p0 c4 ae\]'; then
+    grep 'run through a C helper' "$T/stats-mxcsr"; echo "jit_embed: ldmxcsr / stmxcsr still run through a C helper: FAILED"; rc=1
+else echo "jit_embed: ldmxcsr / stmxcsr are translated: ok"; fi
 exit $rc

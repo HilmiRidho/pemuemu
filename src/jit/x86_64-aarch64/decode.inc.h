@@ -373,6 +373,11 @@ static int jdecode(JI *j, u64 ip) {
             j->op = JO_SHD; j->sz = (u8) opsz; j->t = (u8)(o2 >= 0xAC); SETRM(m, 0); j->bt = OT_REG; j->br = (u8) m.reg;
             if (o2 & 1) j->cnt = 2; else j->imm = (u8) *p++ & (opsz == 8 ? 63 : 31);
             break;
+        case 0xAE: {                                         /* ldmxcsr m32 (/2) / stmxcsr m32 (/3): a word between memory and mxcsr (the emulator keeps no more than the value, see jh_hci) */
+            int ext = (*p >> 3) & 7;
+            if (!(g_jopt & JOPT_X87) || (ext != 2 && ext != 3) || p66 || pf3 || pf2) FB();
+            jmodrm(&p, j, &m, 0); if (BADM(m) || !m.ismem) FB();
+            j->op = JO_FCW; j->t = (u8)(2 + (ext == 3)); SETRM(m, 0); break; }
         case 0xA2: case 0x31:                                /* cpuid, rdtsc: touch rax rbx rcx rdx only, no flags, no memory */
             if (!(g_jopt & JOPT_HC) || lock) FB();
             j->op = JO_SYSI; j->t = o2 == 0xA2 ? 0 : 1; break;
