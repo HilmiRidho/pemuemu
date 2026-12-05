@@ -1,0 +1,309 @@
+diff --git a/src/guest/x86_64/linux/guest.inc.h b/src/guest/x86_64/linux/guest.inc.h
+--- a/src/guest/x86_64/linux/guest.inc.h	2026-12-05 08:12:22.498839219 +0000
++++ b/src/guest/x86_64/linux/guest.inc.h	2026-12-05 08:12:22.510722277 +0000
+@@ -21,6 +21,11 @@
+     cpu.r[RSP] = sp; cpu.rip = entry; cpu.rf = 0x202; cpu.mxcsr = 0x1f80; cpu.fcw = 0x37f; cpu.fsw = 0; cpu.top = 0;
+ }
+ #define GUEST_PC(c) ((c)->rip)                                  /* guest program counter, for the fault log */
++#define GUEST_INSN_MAX 8                                        /* bytes of code shown at the pc in the fault log */
++static void guest_fault_regs(const CPU *c, char *b, size_t n) {   /* registers for the fault log (the JIT has put the pinned ones back into the CPU struct) */
++    snprintf(b, n, "rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx rbp=%llx rsp=%llx", (unsigned long long) c->r[RAX], (unsigned long long) c->r[RBX], (unsigned long long) c->r[RCX],
++             (unsigned long long) c->r[RDX], (unsigned long long) c->r[RSI], (unsigned long long) c->r[RDI], (unsigned long long) c->r[RBP], (unsigned long long) c->r[RSP]);
++}
+ static inline void guest_set_sp(CPU*c, u64 sp) { c->r[RSP] = sp; }        /* clone: stack of the child */
+ static inline void guest_set_tls(CPU*c, u64 tls) { c->fs = tls; }         /* clone: CLONE_SETTLS */
+ static inline void guest_set_retval(CPU*c, u64 v) { c->r[RAX] = v; }      /* clone: the child sees 0 */
+diff --git a/src/jit/x86_64-aarch64/codegen.inc.h b/src/jit/x86_64-aarch64/codegen.inc.h
+--- a/src/jit/x86_64-aarch64/codegen.inc.h	2026-12-05 08:12:22.499731338 +0000
++++ b/src/jit/x86_64-aarch64/codegen.inc.h	2026-12-05 08:12:22.510920742 +0000
+@@ -1437,6 +1437,13 @@
+         else if (m == 2) jx_direct(j->ip, next);
+         else { u32 *bt = a_bcond_fwd(cc); jx_direct(j->ip, next); jpatch19(bt); jx_direct(j->ip, j->target); }
+         return 1; }
++    case JO_JRCXZ: {                                     /* jrcxz / jecxz: no flag is read; both exits chain, the flags are written back for the code they lead to */
++        u64 next = j->ip + j->len;
++        fl_flush(1);
++        g_ld(0, RCX, j->a32 ? 4 : 8, 0);                 /* zero-extended, so a 64-bit cbz tests ecx too */
++        u32 *bt = a_cbz_fwd(0, 0);                       /* cbz x0, target */
++        jx_direct(j->ip, next); jpatch19(bt); jx_direct(j->ip, j->target);
++        return 1; }
+     case JO_CALL:
+         fl_flush(j->lvb);
+         if (!j->cnt) { a_movia(0, j->imm); j_push(0); jx_direct(j->ip, j->target); return 1; }
+diff --git a/src/jit/x86_64-aarch64/decode.inc.h b/src/jit/x86_64-aarch64/decode.inc.h
+--- a/src/jit/x86_64-aarch64/decode.inc.h	2026-12-05 08:12:22.499773166 +0000
++++ b/src/jit/x86_64-aarch64/decode.inc.h	2026-12-05 08:12:22.510953668 +0000
+@@ -2,7 +2,7 @@
+ /* ------------------------------------------------------------ decoder (static, no guest state) */
+ enum { OT_NONE, OT_REG, OT_MEM, OT_IMM };
+ enum { JO_FB, JO_FBT, JO_NOP, JO_MOV, JO_MOVX, JO_LEA, JO_PUSH, JO_POP, JO_ALU, JO_NOT, JO_NEG, JO_SHIFT, JO_IMUL,
+-       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_FCW, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI };
++       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_FCW, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_JRCXZ };
+ typedef struct {
+     u64 ip, imm, target; s64 disp;
+     u8 len, op, sz, sz2, t, fr, fw, at, bt, ar, br, rex, lva, lvb, scale, seg, sx, cnt, nost, incdec, mmx, lk, a32, hoff, hq;
+@@ -117,7 +117,10 @@
+ static int jfb_bydesign(const u8 *q) {
+     while (*q == 0x66 || *q == 0xF3 || *q == 0xF2 || *q == 0x64 || *q == 0x65 || *q == 0x67 || *q == 0xF0 || (*q & 0xE7) == 0x26) q++;
+     if ((*q & 0xF0) == 0x40) q++;
+-    if (*q == 0x0F) return q[1] == 0x05 || q[1] == 0x0B || q[1] == 0xB9 || q[1] == 0xFF;       /* syscall, ud2, ud1, ud0 */
++    if (*q == 0x0F) {
++        if (q[1] == 0xC7 && (q[2] >> 6) == 3 && ((q[2] >> 3) & 7) >= 6) return 1;                /* rdrand / rdseed: cpuid does not advertise them, so the interpreter raises #UD (SIGILL), as on a CPU without them */
++        return q[1] == 0x05 || q[1] == 0x0B || q[1] == 0xB9 || q[1] == 0xFF;       /* syscall, ud2, ud1, ud0 */
++    }
+     return *q == 0xF4 || *q == 0xCC || *q == 0xC4 || *q == 0xC5 || *q == 0x62 || *q == 0xCF || (*q >= 0xE4 && *q <= 0xE7) || (*q >= 0xEC && *q <= 0xEF) || *q == 0xFA || *q == 0xFB;
+ }
+ 
+@@ -335,6 +338,9 @@
+         s32 rel = rd32s(p); p += 4; j->len = (u8)(p - s);
+         j->op = op == 0xE8 ? JO_CALL : JO_JMP; j->target = ip + j->len + (u64)(s64) rel; j->imm = ip + j->len; return 1; }
+     case 0xEB: { s8 rel = (s8) *p++; j->len = (u8)(p - s); j->op = JO_JMP; j->target = ip + j->len + (u64)(s64) rel; return 1; }
++    case 0xE3: {                                             /* jrcxz / jecxz (0x67): jump when rcx / ecx is zero; reads and writes no flag, ends the block with two chained exits */
++        if (lock) FB();
++        s8 rel = (s8) *p++; j->len = (u8)(p - s); j->op = JO_JRCXZ; j->a32 = (u8) a32; j->target = ip + j->len + (u64)(s64) rel; return 1; }
+     case 0xF6: case 0xF7: {
+         int ext = (*p >> 3) & 7, sz = (op & 1) ? opsz : 1;
+         jmodrm(&p, j, &m, ext < 2 ? (sz == 1 ? 1 : (opsz == 2 ? 2 : 4)) : 0);
+diff --git a/src/os/linux/signal.inc.h b/src/os/linux/signal.inc.h
+--- a/src/os/linux/signal.inc.h	2026-12-05 08:12:22.499995011 +0000
++++ b/src/os/linux/signal.inc.h	2026-12-05 08:12:22.511162571 +0000
+@@ -56,6 +56,64 @@
+ #endif
+ }
+ static void hsig(int s, siginfo_t*si, void*u) { (void) u; if (si) pinfo[s] = *si; __atomic_or_fetch(PENDP(), 1ULL << s, __ATOMIC_SEQ_CST); }
++/* Where an address of the guest lives: the mapping that holds it, its file and the offset in that file, read from /proc/self/maps (the guest is mapped 1:1 into
++ * pemu's address space). Raw host calls only, no malloc and no stdio: a fatal fault may come with a lock held, and a hang would be worse than no detail. */
++static const char *fault_hex(const char *q, u64 *v) {
++    u64 x = 0; int n = 0;
++    for (;; q++, n++) { char c = *q; int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1; if (d < 0) break; x = x << 4 | (u64) d; }
++    *v = x; return n ? q : NULL;
++}
++/* one line of /proc/self/maps ("lo-hi perms offset dev inode [path]"): when it holds a, write "<file> +0xoffset (perms)" or "anonymous (perms)" to out */
++static int fault_line(const char *ln, u64 a, char *out, size_t on, int *readable) {
++    u64 lo, hi, off; const char *q = fault_hex(ln, &lo);
++    if (!q || *q != '-' || !(q = fault_hex(q + 1, &hi)) || *q != ' ' || a < lo || a >= hi) return 0;
++    char pm[5] = { q[1], q[2], q[3], q[4], 0 }; q += 5;
++    if (!pm[3] || *q != ' ' || !(q = fault_hex(q + 1, &off))) return 0;
++    for (int k = 0; k < 2; k++) { while (*q == ' ') q++; while (*q && *q != ' ') q++; }     /* dev, inode */
++    while (*q == ' ') q++;
++    *readable = pm[0] == 'r';
++    if (*q) snprintf(out, on, "%s +%#llx (%s)", q, (unsigned long long)(off + (a - lo)), pm); else snprintf(out, on, "anonymous (%s)", pm);
++    return 1;
++}
++static int fault_map(u64 a, char *out, size_t on) {       /* returns 1 when the mapping that holds a is readable */
++    char buf[2048]; size_t have = 0; int rd = 0, fd = host_open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
++    if (fd < 0) { snprintf(out, on, "unknown"); return 0; }
++    snprintf(out, on, "unmapped");
++    for (;;) {
++        ssize_t r = host_read(fd, buf + have, sizeof buf - 1 - have); int eof = r <= 0;
++        if (!eof) have += (size_t) r;
++        size_t pos = 0;
++        while (pos < have) {
++            char *nl = memchr(buf + pos, '\n', have - pos); if (!nl) break;
++            *nl = 0; if (fault_line(buf + pos, a, out, on, &rd)) { host_close(fd); return rd; }
++            pos = (size_t)(nl - buf) + 1;
++        }
++        if (eof) { if (pos < have) { buf[have] = 0; if (fault_line(buf + pos, a, out, on, &rd)) { host_close(fd); return rd; } } break; }
++        have -= pos; memmove(buf, buf + pos, have);
++        if (have >= sizeof buf - 1) have = 0;              /* a line longer than the buffer: drop it */
++    }
++    host_close(fd); return 0;
++}
++/* the fatal-fault detail, a few more lines in the log (what is where and the registers): a crash report then says which library and which instruction */
++static void fault_detail(siginfo_t *si, u64 pc) {
++    char w[190]; int rd = fault_map(pc, w, sizeof w);
++    log_ev("guest-fault", 0, "  pc in %s", w);
++    if (rd) {                                                  /* the code at pc, only from readable memory; the 8 bytes stop at a page end that is not readable */
++        char ins[3 * GUEST_INSN_MAX + 1]; int n = 0;
++        for (int i = 0; i < GUEST_INSN_MAX; i++) {
++            u64 a = pc + (u64) i; if (i && !(a & 0xfff)) { char t[16]; if (!fault_map(a, t, sizeof t)) break; }
++            n += snprintf(ins + n, sizeof ins - (size_t) n, "%s%02x", i ? " " : "", *(volatile u8*) a);
++        }
++        log_ev("guest-fault", 0, "  code at pc: %s", ins);
++    }
++    if (si && si->si_signo == SIGSEGV) {
++        u64 fa = (u64) si->si_addr; char m[190];
++        if (fa < 0x10000) snprintf(m, sizeof m, "null page"); else fault_map(fa, m, sizeof m);
++        log_ev("guest-fault", 0, "  fault address %#llx: %s", (unsigned long long) fa, m);
++    }
++    char rg[190]; guest_fault_regs(g_cur, rg, sizeof rg);
++    log_ev("guest-fault", 0, "  %s", rg);
++}
+ static void hsegv(int s, siginfo_t*si, void*u) {
+ #ifdef HAVE_JIT
+     if (g_jit_on) jit_fault(u, g_cur);                                     /* fault inside translated code: recover the guest rip */
+@@ -69,6 +127,7 @@
+     }
+     if (gsa[s].handler > 1) { g_fwrite = fault_was_write(u); g_fault = s; g_faddr = (u64) si->si_addr; pinfo[s] = *si; siglongjmp(g_jb, 1); }
+     log_ev("guest-fault", 0, "fatal signal %d (%s) at addr=%p rip=%#llx, no guest handler", s, strsignal(s), si->si_addr, (unsigned long long) GUEST_PC(g_cur));
++    fault_detail(si, GUEST_PC(g_cur));
+     log_summary();
+     core_tr("pemu: guest fault (signal %d) at addr=%p rip=%#llx\n", s, si->si_addr, (unsigned long long) GUEST_PC(g_cur));
+     signal(s, SIG_DFL); host_raise(s);
+diff --git a/src/proot/log.inc.h b/src/proot/log.inc.h
+--- a/src/proot/log.inc.h	2026-12-05 08:12:22.500547409 +0000
++++ b/src/proot/log.inc.h	2026-12-05 08:12:22.511568074 +0000
+@@ -7,7 +7,8 @@
+  *   host-seccomp          the HOST's seccomp filter (Android, containers) blocked a syscall that pemu forwarded
+  *   unsupported-insn      an instruction the interpreter does not implement (the guest gets SIGILL)
+  *   jit-fallback          an instruction the JIT does not translate and hands to the interpreter (slower, but correct)
+- *   guest-fault           a fatal fault or signal in the guest that no guest handler caught
++ *   guest-fault           a fatal fault or signal in the guest that no guest handler caught; a SIGSEGV is followed by indented lines: the mapping (file +offset)
++ *                         that holds the pc, the code bytes there, the fault address and the registers (signal.inc.h, fault_detail)
+  *   error                 a startup / load / exec / rootfs error, and pemu's own warnings
+  * It is always on: there is no switch, option or environment variable for it, and it never writes to the guest's stdout / stderr.
+  *
+diff --git a/tests/guests/fault_guest.c b/tests/guests/fault_guest.c
+--- a/tests/guests/fault_guest.c	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/guests/fault_guest.c	2026-12-05 08:12:22.512694787 +0000
+@@ -0,0 +1,12 @@
++/* tests/guests/fault_guest.c - a fatal SIGSEGV with no handler, for tests/integration/fault_log.sh.
++ * "null": a load from null + 0x28 (a field of a null struct), "call": a call through a null function pointer, "high": a load from an address no mapping holds.
++ * SPDX-License-Identifier: Apache-2.0 */
++#include <string.h>
++typedef void (*fn)(void);
++int main(int argc, char **argv) {
++    volatile long *p = (volatile long *) 0;
++    if (argc > 1 && !strcmp(argv[1], "call")) { volatile fn f = 0; f(); return 0; }
++    if (argc > 1 && !strcmp(argv[1], "high")) p = (volatile long *) 0x7fff00001000L;
++    __asm__ volatile("mov $0x1234, %%rbx\n mov 0x28(%0), %%rax" :: "r"(p) : "rax", "rbx");
++    return 0;
++}
+diff --git a/tests/guests/jit_jrcxz.c b/tests/guests/jit_jrcxz.c
+--- a/tests/guests/jit_jrcxz.c	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/guests/jit_jrcxz.c	2026-12-05 08:12:22.512684718 +0000
+@@ -0,0 +1,63 @@
++/* tests/guests/jit_jrcxz.c - jrcxz / jecxz (guest for tests/integration/jit_embed.sh).
++ * Taken and not taken, with rcx whose low half is zero and whose high half is not (jrcxz falls through, jecxz jumps), every arithmetic flag state before the
++ * jump (neither jump may change them), the jump as the head of a counted loop, and rax / rdx untouched on the path not taken. Interpreter, JIT and native must agree.
++ * Also: rdrand / rdseed in code that is never run.
++ * SPDX-License-Identifier: Apache-2.0 */
++#include <stdio.h>
++#include <stdint.h>
++typedef uint64_t u64;
++#define FLM 0x8d5ULL                                   /* CF PF AF ZF SF OF */
++static __attribute__((noinline)) u64 jr(u64 rcx, u64 fl, u64 *res) {
++    u64 out, r;
++    __asm__ volatile("push %[fl]\n popfq\n"
++                     "jrcxz 1f\n mov $1, %[r]\n jmp 2f\n"
++                     "1: mov $2, %[r]\n"
++                     "2: pushfq\n pop %[o]\n"
++                     : [o] "=&r"(out), [r] "=&r"(r) : [fl] "r"(fl & FLM), "c"(rcx) : "cc", "memory");
++    *res = r; return out & FLM;
++}
++static __attribute__((noinline)) u64 je(u64 rcx, u64 fl, u64 *res) {
++    u64 out, r;
++    __asm__ volatile("push %[fl]\n popfq\n"
++                     "jecxz 1f\n mov $1, %[r]\n jmp 2f\n"
++                     "1: mov $2, %[r]\n"
++                     "2: pushfq\n pop %[o]\n"
++                     : [o] "=&r"(out), [r] "=&r"(r) : [fl] "r"(fl & FLM), "c"(rcx) : "cc", "memory");
++    *res = r; return out & FLM;
++}
++static __attribute__((noinline)) u64 loop(u64 n) {      /* jrcxz at the head of a counted loop: the taken exit leaves it */
++    u64 acc = 0;
++    __asm__ volatile("1: jrcxz 2f\n add %[s], %[a]\n add $3, %[a]\n dec %%rcx\n jmp 1b\n 2:"
++                     : [a] "+r"(acc), "+c"(n) : [s] "r"((u64) 0) : "cc");
++    return acc;
++}
++/* the flags are live at the exit that is taken: adc reads the CF that cmp set before the jump */
++static __attribute__((noinline)) u64 live(u64 rcx) {
++    u64 r = 0, z = 0;
++    __asm__ volatile("cmp $1, %[z]\n jrcxz 1f\n adc $10, %[r]\n jmp 2f\n 1: adc $20, %[r]\n 2:"
++                     : [r] "+r"(r) : "c"(rcx), [z] "r"(z) : "cc");
++    return r;
++}
++/* rdrand / rdseed behind a branch that is never taken (cpuid does not advertise them): the JIT decodes ahead into them but they must not be logged as jit-fallback */
++static __attribute__((noinline)) u64 guarded(volatile int on) {
++    u64 v = 0;
++    if (on) __asm__ volatile("rdrand %0\n rdseed %%rdx\n add %%rdx, %0" : "+r"(v) :: "rdx", "cc");
++    return v;
++}
++static unsigned long long rng = 88172645463325252ULL;
++static u64 rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
++int main(void) {
++    static const u64 cv[] = { 0, 1, 0xff, 0x100, 0xffffffffULL, 0x100000000ULL, 0x100000001ULL, 0x8000000000000000ULL, 0xffffffff00000000ULL, ~0ULL, 0x00000000ffff0000ULL };
++    u64 h = 1469598103934665603ULL, res;
++    for (unsigned i = 0; i < sizeof cv / sizeof cv[0]; i++)
++        for (int k = 0; k < 8; k++) {
++            u64 fl = k == 0 ? 0 : k == 1 ? FLM : rnd();
++            u64 o = jr(cv[i], fl, &res); printf("jrcxz rcx=%016llx fl=%03llx -> %llu fl=%03llx\n", (unsigned long long) cv[i], (unsigned long long) (fl & FLM), (unsigned long long) res, (unsigned long long) o);
++            o = je(cv[i], fl, &res);     printf("jecxz rcx=%016llx fl=%03llx -> %llu fl=%03llx\n", (unsigned long long) cv[i], (unsigned long long) (fl & FLM), (unsigned long long) res, (unsigned long long) o);
++        }
++    for (int n = 0; n < 40; n++) h = (h ^ loop((u64) n)) * 1099511628211ULL;
++    printf("loop %016llx\n", (unsigned long long) h);
++    for (unsigned i = 0; i < sizeof cv / sizeof cv[0]; i++) printf("live rcx=%016llx -> %llu\n", (unsigned long long) cv[i], (unsigned long long) live(cv[i]));
++    printf("guarded %llu\n", (unsigned long long) guarded(0));
++    return 0;
++}
+diff --git a/tests/integration/fault_log.sh b/tests/integration/fault_log.sh
+--- a/tests/integration/fault_log.sh	1970-01-01 00:00:00.000000000 +0000
++++ b/tests/integration/fault_log.sh	2026-12-05 08:12:22.513185845 +0000
+@@ -0,0 +1,30 @@
++#!/bin/sh
++# The detail that a fatal guest fault leaves in the log (src/os/linux/signal.inc.h, fault_detail): the mapping that holds the pc (file and offset), the code bytes
++# at the pc, what the fault address is, and the registers, so a crash report says which library and which instruction. Three faults (tests/guests/fault_guest.c):
++# a load from null + 0x28, a call through a null pointer (pc 0: no mapping, so no code bytes), a load from an address that nothing maps.
++# x86_64 host with gcc and a static libc.  usage: tests/integration/fault_log.sh [BUILD_DIR]
++set -e
++cd "$(dirname "$0")/../.."
++B=${1:-build}
++[ "$(uname -m)" = x86_64 ] || { echo "fault_log: x86_64 host required, skipping"; exit 0; }
++CC=${CC:-gcc}
++T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
++$CC -O1 -w -static -o "$T/g" tests/guests/fault_guest.c 2>/dev/null || { echo "fault_log: no static libc, skipping"; exit 0; }
++rc=0
++chk() { grep -q -- "$2" "$T/$1/.pemu/pemu.log" || { echo "fault_log $1: FAILED, no line matching: $2"; sed 's/^/    /' "$T/$1/.pemu/pemu.log" >&2; rc=1; }; }
++run() { mkdir -p "$T/$1"; HOME="$T/$1" timeout 60 "$B/pemu" "$T/g" $1 > /dev/null 2>&1 || true; }
++run null; run call; run high
++chk null ' guest-fault: fatal signal 11 .* at addr=0x28 '
++chk null ' guest-fault:   pc in .* +0x[0-9a-f]* ('
++chk null ' guest-fault:   code at pc: 48 8b [0-9a-f][0-9a-f] 28 '
++chk null ' guest-fault:   fault address 0x28: null page'
++chk null ' guest-fault:   rax=0 rbx=1234 '
++chk call ' guest-fault: fatal signal 11 .* rip=0, no guest handler'
++chk call ' guest-fault:   pc in unmapped'
++chk call ' guest-fault:   fault address 0: null page'
++chk call ' guest-fault:   rax=0 '
++if grep -q 'code at pc' "$T/call/.pemu/pemu.log"; then echo "fault_log call: FAILED, code bytes read at an unmapped pc"; rc=1; fi
++chk high ' guest-fault:   fault address 0x7fff00001028: unmapped'
++chk high ' guest-fault:   code at pc: 48 8b '
++[ $rc = 0 ] && echo "fault_log: a fatal fault logs the pc mapping, the code, the fault address and the registers: ok"
++exit $rc
+diff --git a/tests/integration/jit_embed.sh b/tests/integration/jit_embed.sh
+--- a/tests/integration/jit_embed.sh	2026-12-05 08:12:22.501976894 +0000
++++ b/tests/integration/jit_embed.sh	2026-12-05 08:12:22.512940906 +0000
+@@ -5,6 +5,7 @@
+ # pin: guest r8..r15 pinned to host registers: ~9000 generated cases (tests/guests/jit_pin_gen.py, needs python3) with every register live and different, native vs interpreter vs JIT.
+ # JIT tests for translations that have no AArch64 hardware in the loop: the 66 0F 38 instructions (tests/guests/jit_sse4_*.c), imul / rol / ror with live flags (tests/guests/jit_alu.c)
+ # cvttss2si / cvttsd2si (tests/guests/jit_cvt.c) pmuludq (tests/guests/jit_pmul.c) and packed float arithmetic (tests/guests/jit_pfp.c).
++# jrcxz / jecxz in every flag state and as a loop head, rdrand / rdseed behind a branch never taken (tests/guests/jit_jrcxz.c).
+ # fldcw / fnstcw m16 in every addressing form, with the effect on rounding and precision and a faulting access (tests/guests/jit_fcw.c).
+ # Each guest is run natively, under the interpreter (-nojit) and under the AArch64 JIT, whose generated code is executed by the interpreter of tests/oracle/aarch64/ (-DPEMU_JIT_EMBED,
+ # see tests/oracle/aarch64/embed_hook.inc.h). Interpreter and JIT must agree on every line; the native run only on the lines without a leading '~' (flags that the SDM calls undefined).
+@@ -20,7 +21,7 @@
+ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
+ $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
+ rc=0
+-for g in sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr; do
++for g in sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz; do
+     case $g in sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
+     if [ $g = pin ]; then
+         command -v python3 >/dev/null || { echo "jit_embed pin: python3 missing, skipping"; continue; }
+@@ -87,6 +88,16 @@
+ elif grep 'interpreter fallbacks executed' "$T/stats-seg" | grep -E ' (8c|8e) x' > /dev/null || [ "$(grep 'interpreter fallbacks executed' "$T/stats-seg" | grep -oE ' 8f x[0-9]+' | sed 's/.* x//' | head -1 | grep . || echo 0)" -gt 1 ]; then
+     grep 'interpreter fallbacks executed' "$T/stats-seg"; echo "jit_embed: pop r/m64 / mov Sreg still fall back: FAILED"; rc=1
+ else echo "jit_embed: pop r/m64 / mov r/m16,Sreg / mov Sreg,r/m16 no longer fall back: ok"; fi
++# jrcxz / jecxz (e3) are a cbz on the register with two chained exits: they used to end the block and run through the interpreter on every execution.
++# rdrand / rdseed are not advertised by cpuid, so code behind their feature test is never run, but the JIT decodes into it: that must not be logged as jit-fallback.
++if ! grep -q 'interpreter fallbacks executed' "$T/stats-jrcxz"; then echo "jit_embed: no fallback statistics for the jrcxz guest: FAILED"; rc=1
++elif grep 'interpreter fallbacks executed' "$T/stats-jrcxz" | grep -E ' e3 x' > /dev/null; then
++    grep 'interpreter fallbacks executed' "$T/stats-jrcxz"; echo "jit_embed: jrcxz / jecxz still fall back: FAILED"; rc=1
++else echo "jit_embed: jrcxz / jecxz no longer fall back: ok"; fi
++H=$T/home-jrcxz; mkdir -p "$H"; HOME=$H timeout 300 "$T/core_embed" "$T/g_jrcxz" > /dev/null 2>&1 || true
++if grep -E 'jit-fallback.*instruction \[(67 )?e3\]|jit-fallback.*0f c7' "$H/.pemu/pemu.log" > /dev/null 2>&1; then
++    grep jit-fallback "$H/.pemu/pemu.log"; echo "jit_embed: jrcxz / rdrand / rdseed are logged as jit-fallback: FAILED"; rc=1
++else echo "jit_embed: jrcxz / rdrand / rdseed are not logged as jit-fallback: ok"; fi
+ # ldmxcsr / stmxcsr are a word load / store against the CPU struct (JO_FCW, t = 2 / 3): libm's sin / log / exp / floor save and restore mxcsr on every call, so they must not run through a C helper
+ if ! grep -q 'run through a C helper' "$T/stats-mxcsr"; then echo "jit_embed: no helper statistics for the mxcsr guest: FAILED"; rc=1
+ elif grep 'run through a C helper' "$T/stats-mxcsr" | grep -q '\[p0 c4 ae\]'; then
