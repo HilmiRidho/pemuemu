@@ -1,0 +1,114 @@
+diff --git a/README.md b/README.md
+index 31bd6a2..ae13c96 100644
+--- a/README.md
++++ b/README.md
+@@ -49,9 +49,10 @@ The version is read from `VERSION` (`pemu --version`).
+     pemu install                                    list downloadable rootfs
+     pemu install NAME [SIZE] [--release R]          download NAME into NAME.img
+     pemu install NAME TARBALL [SIZE] [--strip N]    unpack a tarball into NAME.img
++    (SIZE can also be written --size SIZE; options take --name=value too)
+     pemu resize NAME SIZE|+SIZE|-SIZE               set (20G), grow (+10G) or shrink (-500M)
+     pemu list                                       list installed rootfs
+-    pemu remove NAME [-y]                           delete NAME.img (asks first)
++    pemu remove NAME [-y | --yes]                   delete NAME.img (asks first)
+     pemu [-strace] [-nojit] program [args...]       run one program, no rootfs
+     pemu --version | -h | --help
+ 
+@@ -82,6 +83,15 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
+ | `-v, --verbose N` | log level |
+ | `-strace`, `-nojit` | trace syscalls / disable the JIT |
+ 
++### Install and remove options
++
++| command | option | meaning |
++|---|---|---|
++| `install` | `--release R` | release to download; a terminal asks when there are several, scripts must pass it |
++| `install` | `--size SIZE` | image size, same as the positional `SIZE` (default 8G; a bare number is MiB here, bytes for `resize`) |
++| `install` | `--strip N` | drop `N` leading path components when unpacking a tarball (0 to 64) |
++| `remove` | `-y`, `--yes` | delete without asking |
++
+ ## What works
+ 
+ - Rootfs path handling (symlinks and `..` cannot escape), `execve`, `#!` scripts, Unix sockets, `mount -o bind`.
+@@ -166,8 +176,13 @@ The log is always on, rotates at 8 MiB (`pemu.log.1`) and records requests pemu
+ | `PEMU_FUSE_CACHE_MAX=N` | FUSE cache limit per mount (MiB, or a number with `k`/`m`/`g`; default 1024; `0` = unlimited) |
+ | `PEMU_FUSE_TIMEOUT=S` | seconds one FUSE request may take (default 60) |
+ | `PEMU_FUSE_EVICT_GRACE=S` | files used in the last S seconds are not evicted from the FUSE cache (default 5) |
++| `PEMU_VCPUS=N` | number of virtual CPUs the guest sees through `sched_getaffinity` and `getcpu`, 1 to 64 (default 4) |
++| `PEMU_VRAM_MB=N` | RAM the guest sees in `sysinfo`, in MiB (default 2048) |
++| `PEMU_HOST_SYS=1` | answer `uname`, `sysinfo`, `sched_{get,set}affinity` and `getcpu` from the host kernel instead of pemu's virtual machine |
++| `PEMU_JIT_STATS=1\|/path` | print JIT statistics at exit, to stderr or to `/path.<pid>` (one file per process) |
++| `PEMU_HOST_STATS=1\|/path` | print how often pemu called the host kernel, at exit, to stderr or to `/path.<pid>` |
+ 
+-`login` starts the guest with a clean environment (`HOME`, `USER`, `PATH`, plus `TERM`, `COLORTERM`, `LANG` from your shell). Only the `PEMU_*` settings above are kept, except `PEMU_ROOTFS_DIR` and `PEMU_SET_ENV`, which are not passed on (`PEMU_SET_ENV` is applied to the guest).
++`login` starts the guest with a clean environment (`HOME`, `USER`, `PATH`, plus `TERM`, `COLORTERM`, `LANG` from your shell). Only the `PEMU_*` settings above are kept, except `PEMU_ROOTFS_DIR`, `PEMU_TMPDIR` and `PEMU_SET_ENV`, which are not passed on as such (`PEMU_SET_ENV` is applied to the guest).
+ `PEMU_SECURE_OPEN`, `PEMU_PID_FENCE` and `PEMU_JIT_CACHE` are read once by the session's first pemu, so a guest cannot change them through `execve`.
+ 
+ ## Translation cache
+diff --git a/src/proot/subcmd.inc.h b/src/proot/subcmd.inc.h
+index a0cb5c1..d998afe 100644
+--- a/src/proot/subcmd.inc.h
++++ b/src/proot/subcmd.inc.h
+@@ -73,6 +73,11 @@ static void core_usage(FILE *f) {
+           "      --host-uring           io_uring to the host kernel (no rootfs)\n"
+           "  -v, --verbose N            log level\n"
+           "  -strace, -nojit            trace syscalls / disable the JIT\n\n"
++          "Install and remove options:\n"
++          "  install  --release R       choose a release (scripts: no prompt)\n"
++          "  install  --size SIZE       image size (default 8G)\n"
++          "  install  --strip N         drop N leading path parts of a tarball\n"
++          "  remove   -y, --yes         do not ask first\n\n"
+           "Environment:\n"
+           "  PEMU_ROOTFS_DIR       folder for root filesystems\n"
+           "  PEMU_TMPDIR=DIR       temp dir (default ~/.pemu/tmp)\n"
+@@ -88,7 +93,12 @@ static void core_usage(FILE *f) {
+           "  PEMU_PID_FENCE=0      disable the PID fence\n"
+           "  PEMU_FUSE_CACHE_MAX   FUSE cache limit (MiB, k/m/g)\n"
+           "  PEMU_FUSE_TIMEOUT=S   seconds per FUSE request\n"
+-          "  PEMU_FUSE_EVICT_GRACE=S  spare recent files (seconds)\n\n"
++          "  PEMU_FUSE_EVICT_GRACE=S  spare recent files (seconds)\n"
++          "  PEMU_VCPUS=N          virtual CPUs the guest sees, 1-64 (4)\n"
++          "  PEMU_VRAM_MB=N        RAM the guest sees, in MiB (2048)\n"
++          "  PEMU_HOST_SYS=1       uname/sysinfo/affinity from the host\n"
++          "  PEMU_JIT_STATS=1|/F   print JIT statistics at exit (to /F.PID)\n"
++          "  PEMU_HOST_STATS=1|/F  count calls into the host kernel\n\n"
+           "Files:\n"
+           "  ~/.pemu/rootfs/NAME.img    images\n"
+           "  ~/.pemu/pemu.log           problem log\n", f);
+@@ -232,7 +242,7 @@ static int core_login(int *pargc, char ***pargv) {
+     char termv[128], ctv[64], langv[64];
+     snprintf(termv, sizeof termv, "%s", term && *term ? term : "xterm-256color"); snprintf(ctv, sizeof ctv, "%s", ct ? ct : ""); snprintf(langv, sizeof langv, "%s", lang && *lang ? lang : "C.UTF-8");
+     char ps[1024] = ""; { const char *v = getenv("PEMU_SET_ENV"); if (v) snprintf(ps, sizeof ps, "%s", v); }
+-    static const char *keep[] = { "PEMU_SECURE_OPEN", "PEMU_FAKE_PROC", "PEMU_JIT", "PEMU_JIT_STATS", "PEMU_HOST_STATS", "PEMU_JIT_OPT", "PEMU_JIT_CACHE", "PEMU_STRACE", "PEMU_STRACE_FILE", "PEMU_FAKE_OWNER", "PEMU_PID_FENCE", "PEMU_FUSE_TIMEOUT", "PEMU_FUSE_CACHE_MAX", "PEMU_FUSE_EVICT_GRACE", "PEMU_MMAP_CACHE" };   /* pemu's own settings survive clearenv */
++    static const char *keep[] = { "PEMU_SECURE_OPEN", "PEMU_FAKE_PROC", "PEMU_JIT", "PEMU_JIT_STATS", "PEMU_HOST_STATS", "PEMU_JIT_OPT", "PEMU_JIT_CACHE", "PEMU_STRACE", "PEMU_STRACE_FILE", "PEMU_FAKE_OWNER", "PEMU_PID_FENCE", "PEMU_FUSE_TIMEOUT", "PEMU_FUSE_CACHE_MAX", "PEMU_FUSE_EVICT_GRACE", "PEMU_MMAP_CACHE", "PEMU_VCPUS", "PEMU_VRAM_MB", "PEMU_HOST_SYS" };   /* pemu's own settings survive clearenv */
+     char kv[sizeof keep / sizeof *keep][256]; int kh[sizeof keep / sizeof *keep];
+     for (unsigned q = 0; q < sizeof keep / sizeof *keep; q++) { const char *v = getenv(keep[q]); kh[q] = v != NULL; if (v) snprintf(kv[q], sizeof kv[q], "%s", v); }
+     (void) core_secure();                                 /* decide "openat2 on/off" while ANDROID_ROOT is still there; clearenv() drops it */
+diff --git a/tests/README.md b/tests/README.md
+index b63a018..35a5e98 100644
+--- a/tests/README.md
++++ b/tests/README.md
+@@ -17,7 +17,7 @@ Tests run with a temporary `HOME`, so `~/.pemu/pemu.log` is untouched. `CC` sele
+ | `unit/rt_libc_test.c` | source of `integration/rt_libc.sh` (same output against `host/rt/` and the system libc) | no |
+ | `integration/*.sh` | end to end (x86_64 guest under `$OUT/pemu`) and static checks; argument: build dir | yes |
+ | `guests/`, `data/` | guest programs and expected outputs | - |
+-| `oracle/aarch64/` | AArch64 interpreter (never linked into pemu) that runs JIT output on x86_64 | by `jit_*`, `acq` |
++| `oracle/aarch64/` | AArch64 interpreter (never linked into pemu) that runs the JIT's output on x86_64; built with the system libc and `-DPEMU_JIT_EMBED`; it cannot show real-CPU behaviour (memory ordering, cache maintenance, FPCR/FPSR), which `manual/jit_hw.sh` covers | by `jit_*`, `acq` |
+ | `manual/` | `jit_hw.sh` (real aarch64), `clang_check.sh` (clang + lld), `rt_math.sh` (vs glibc libm) | no |
+ 
+ ## Adding a test
+diff --git a/tests/oracle/aarch64/README.md b/tests/oracle/aarch64/README.md
+deleted file mode 100644
+index 8135c89..0000000
+--- a/tests/oracle/aarch64/README.md
++++ /dev/null
+@@ -1,9 +0,0 @@
+-# tests/oracle/aarch64
+-
+-A small AArch64 interpreter used to test the JIT on machines without an aarch64 CPU. It is not a pemu guest and is never linked into `pemu`.
+-
+-The JIT (`src/jit/x86_64-aarch64/`) translates x86_64 to AArch64 machine code. The JIT tests build `src/pemu.c` with `-DPEMU_JIT_EMBED`; every block the JIT emits is run by this interpreter (`embed_hook.inc.h`). It is compiled with the system libc (`-DPEMU_UNIT_TEST_LIBC -DPEMU_EMBED`).
+-
+-Used by `tests/integration/jit_embed.sh`, `jit_cache.sh`, `jit_mprotect.sh` and `acq.sh`.
+-
+-It cannot show real-CPU behaviour (memory ordering, cache maintenance, FPCR/FPSR corners); `tests/manual/jit_hw.sh` covers that on a device.
