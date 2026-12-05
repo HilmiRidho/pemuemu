@@ -20,7 +20,7 @@ static int opt_kernel(const char *s, int internal) {
         core_hwcap = hw;
         snprintf(kmach, sizeof kmach, "%s", u.machine);     /* empty: keep the guest architecture */
     } else {
-        if (uname(&u) < 0) return -1;
+        if (ks_on()) ks_uname_base(&u); else if (uname(&u) < 0) return -1;
         size_t n = strlen(s); if (n > 64) n = 64;
         memcpy(u.release, s, n); u.release[n] = 0;
         core_hwcap = -1; kmach[0] = 0;

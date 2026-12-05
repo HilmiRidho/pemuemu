@@ -176,6 +176,7 @@ static long gsys_raw(CPU*c, int*noset) {
     if (sysv_hook(n, a0, a1, a2, a3, a4, &r)) return r;                           /* System V shm / semaphores / message queues: answered here, not by the host kernel, with or without a rootfs (shm.inc.h, sysv_ipc.inc.h) */
     if (aud_on && aud_sys(n, a0, a1, a2, a3, a4, &r)) return r;                  /* --audio: ALSA /dev/snd (proot/audio.inc.h) */
     if ((core_on || fakeroot || kset) && core_sys(n, a0, a1, a2, a3, a4, a5, &r)) return r;
+    if (ksys_call(n, a0, a1, a2, &r)) return r;       /* answered by pemu, not by the host kernel */
     switch (n) {
 #ifdef HAVE_JIT
     case 231: jit_report(); exit_hook(); return hs(HOP_exit_group, (long) a0, 0, 0, 0, 0, 0);

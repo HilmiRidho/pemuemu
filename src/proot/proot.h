@@ -97,6 +97,7 @@ static void wm_stat(uint32_t ino);
 #include "exec.inc.h"
 #include "mount.inc.h"
 #include "fake_id.inc.h"
+#include "ksys.inc.h"            /* system calls answered inside pemu (uname, sysinfo, virtual CPUs, getrandom) */
 #include "kernel_release.inc.h"
 #include "exit.inc.h"
 #include "setup.inc.h"
