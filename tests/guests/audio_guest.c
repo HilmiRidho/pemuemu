@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -103,7 +104,7 @@ int main(void) {
         CHECK(ioctl(c, 0xc0505510, el) == 0 && *(uint32_t*) (el + 8) == 2 && !strcmp((char*) ids + 16, "Capture Volume"), "ELEM_LIST with an offset");
         uint8_t in[272]; memset(in, 0, sizeof in); elem_id(in, "Master Playback Volume");
         CHECK(ioctl(c, 0xc1105511, in) == 0, "ELEM_INFO by name");
-        CHECK(*(uint32_t*) in == 1 && *(int*) (in + 64) == 2 && *(uint32_t*) (in + 68) == 3 && *(uint32_t*) (in + 72) == 2 && *(int64_t*) (in + 88) == 100, "volume: integer, read+write, 2 channels, 0..100");
+        CHECK(*(uint32_t*) in == 1 && *(int*) (in + 64) == 2 && *(uint32_t*) (in + 68) == 0x13 && *(uint32_t*) (in + 72) == 2 && *(int64_t*) (in + 88) == 100, "volume: integer, read+write, 2 channels, 0..100");
         memset(in, 0, sizeof in); *(uint32_t*) in = 4; CHECK(ioctl(c, 0xc1105511, in) == 0 && *(int*) (in + 64) == 1 && *(int64_t*) (in + 88) == 1, "ELEM_INFO by numid: the Capture Switch is a boolean");
         memset(in, 0, sizeof in); elem_id(in, "Nope"); errno = 0; CHECK(ioctl(c, 0xc1105511, in) < 0 && errno == ENOENT, "an unknown element is ENOENT");
         int64_t l = 0, rr = 0;
@@ -116,6 +117,32 @@ int main(void) {
         CHECK(elem_write(c, "Capture Switch", 0, 1) == 1 && elem_read(c, "Capture Switch", &l, &rr) == 0 && l == 0 && rr == 1, "a switch");
         int hw = 0; CHECK(ioctl(c, 0xc0045520 /* HWDEP_NEXT_DEVICE */, &hw) == 0 && hw == -1, "HWDEP_NEXT_DEVICE: no device");
         hw = -1; CHECK(ioctl(c, 0x80045530 /* PCM_NEXT_DEVICE */, &hw) == 0 && hw == 0, "PCM_NEXT_DEVICE: device 0");
+    }
+
+    /* dB data, mixer events, select */
+    if (c >= 0) {              /* without the card (the run without --audio) fd_set must not see fd -1 */
+        uint32_t tlv[6] = { 1, 16 };
+        CHECK(ioctl(c, 0xc008551a, tlv) == 0 && tlv[2] == 1 && tlv[3] == 8 && (int) tlv[4] == -5000 && tlv[5] == (50 | 0x10000), "TLV_READ of the volume: dB scale");
+        tlv[0] = 2; tlv[1] = 16; errno = 0; CHECK(ioctl(c, 0xc008551a, tlv) < 0 && errno == ENXIO, "a switch has no dB data");
+        tlv[0] = 1; tlv[1] = 8; errno = 0; CHECK(ioctl(c, 0xc008551a, tlv) < 0 && errno == ENOMEM, "TLV buffer too small");
+        int m = open("/dev/snd/controlC0", O_RDWR | O_NONBLOCK), on = 1, ask = -1; uint8_t ev[72 * 4];
+        CHECK(m >= 0 && ioctl(m, 0xc0045516, &on) == 0 && ioctl(m, 0xc0045516, &ask) == 0 && ask == 1, "SUBSCRIBE_EVENTS");
+        struct pollfd pf = { m, POLLIN, 0 }; CHECK(poll(&pf, 1, 0) == 0, "no event yet");
+        CHECK(elem_write(c, "Capture Volume", 30, 30) == 1, "change an element");
+        CHECK(poll(&pf, 1, 0) == 1 && (pf.revents & POLLIN), "the event makes the descriptor readable");
+        CHECK(read(m, ev, sizeof ev) == 72 && *(int*) ev == 0 && *(uint32_t*) (ev + 4) == 1 && !strcmp((char*) ev + 8 + 16, "Capture Volume"), "the value event names the element");
+        errno = 0; CHECK(read(m, ev, sizeof ev) < 0 && errno == EAGAIN, "read once");
+        CHECK(elem_write(c, "Capture Volume", 30, 30) == 0 && poll(&pf, 1, 0) == 0, "an unchanged value makes no event");
+        fd_set rs; struct timeval tv = { 0, 100000 }; FD_ZERO(&rs); FD_SET(m, &rs); double t0 = now();
+        CHECK(select(m + 1, &rs, NULL, NULL, &tv) == 0 && !FD_ISSET(m, &rs) && now() - t0 > 0.08, "select: timeout without an event");
+        close(m);
+        int sp = open("/dev/snd/pcmC0D0p", O_WRONLY | O_NONBLOCK); CHECK(sp >= 0 && setup(sp, 8000) == 0, "playback for select"); sw_availmin(sp, 160);
+        static int16_t full[640 * 2]; CHECK(write(sp, full, sizeof full) == (ssize_t) sizeof full, "fill the buffer");
+        fd_set ws; FD_ZERO(&ws); FD_SET(sp, &ws); struct timespec z = { 0, 0 };
+        CHECK(pselect(sp + 1, NULL, &ws, NULL, &z, NULL) == 0, "pselect: a full buffer is not writable");
+        FD_SET(sp, &ws); tv.tv_sec = 2; tv.tv_usec = 0; t0 = now();
+        CHECK(select(sp + 1, NULL, &ws, NULL, &tv) == 1 && FD_ISSET(sp, &ws) && now() - t0 > 0.005 && now() - t0 < 0.5, "select returns when there is room");
+        close(sp);
     }
 
     /* dup: the new descriptor is the same card state; the original can go */
@@ -170,6 +197,7 @@ int main(void) {
         struct stat st; CHECK(stat("/dev/snd", &st) == 0 && S_ISDIR(st.st_mode), "stat /dev/snd: a directory");
         CHECK(stat("/dev/snd/controlC0", &st) == 0 && S_ISCHR(st.st_mode), "stat controlC0: a character device");
         CHECK(stat("/proc/asound", &st) == 0 && S_ISDIR(st.st_mode) && stat("/proc/asound/cards", &st) == 0 && S_ISREG(st.st_mode), "stat /proc/asound and cards");
+        CHECK(stat("/proc/asound/card0", &st) == 0 && S_ISDIR(st.st_mode), "stat card0");
         int seen = 0; DIR *dd = opendir("/dev/snd"); CHECK(dd != NULL, "opendir /dev/snd");
         if (dd) {
             struct dirent *de; int dfd = dirfd(dd);
@@ -191,7 +219,12 @@ int main(void) {
         fd = open("/proc/asound/version", O_RDONLY); k = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1; CHECK(k > 0, "/proc/asound/version"); if (fd >= 0) close(fd);
         fd = open("/proc/asound/pcm", O_RDONLY); k = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1; CHECK(k > 0 && (buf[k] = 0, strstr(buf, "playback 1")), "/proc/asound/pcm"); if (fd >= 0) close(fd);
         errno = 0; CHECK(open("/proc/asound/cards", O_WRONLY) < 0 && errno == EACCES, "/proc/asound/cards is read-only");
-        errno = 0; CHECK(open("/proc/asound/card0", O_RDONLY) < 0 && errno == ENOENT, "no card0 directory");
+        errno = 0; CHECK(open("/proc/asound/card1", O_RDONLY) < 0 && errno == ENOENT, "no card1 directory");
+        fd = open("/proc/asound/card0/id", O_RDONLY); k = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1; CHECK(k == 5 && !memcmp(buf, "Pemu\n", 5), "card0/id"); if (fd >= 0) close(fd);
+        fd = open("/proc/asound/card0/pcm0c/info", O_RDONLY); k = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1; CHECK(k > 0 && (buf[k] = 0, strstr(buf, "stream: CAPTURE")), "card0/pcm0c/info"); if (fd >= 0) close(fd);
+        DIR *cd = opendir("/proc/asound/card0"); int cn = 0; CHECK(cd != NULL, "opendir card0");
+        if (cd) { while (readdir(cd)) cn++; CHECK(fstatat(dirfd(cd), "pcm0p/info", &st, 0) == 0 && S_ISREG(st.st_mode), "pcm0p/info relative to card0"); closedir(cd); }
+        CHECK(cn == 5, "card0 lists id, pcm0c, pcm0p");
         errno = 0; CHECK(open("/dev/snd", O_WRONLY) < 0 && errno == EISDIR, "a directory cannot be opened for writing");
     }
 

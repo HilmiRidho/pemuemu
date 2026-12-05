@@ -71,7 +71,7 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 | `--no-root-id` | do not fake root |
 | `-l, --link2symlink` | emulate hard links with symlinks |
 | `--no-default-binds` | do not share `/dev`, `/proc`, `/sys` (and no private `/dev/shm`) |
-| `--audio` | a dummy ALSA card `/dev/snd/*` for the guest (`controlC0`, `pcmC0D0p` playback, `pcmC0D0c` capture), like `snd-dummy`: `aplay`, `arecord`, SDL, ffmpeg and other ALSA clients open it without error; playback is discarded and capture is silence, both at the real-time pace of the sample rate |
+| `--audio` | a dummy ALSA card `/dev/snd/*` for the guest (`controlC0`, `pcmC0D0p` playback, `pcmC0D0c` capture), like `snd-dummy`: `aplay`, `arecord`, SDL, ffmpeg and other ALSA clients open it without error; playback is discarded and capture is silence, both at the real-time pace of the sample rate; mixer with dB data and change events (per process), `select`/`poll` readiness, `/proc/asound`. No `/dev/snd/timer` or `seq`, no `epoll` |
 | `--host-shm` | use the host's `/dev/shm` (default: a per-session directory) |
 | `--host-ipc` | send System V IPC to the host kernel (default: handled by pemu, one key space per session) |
 | `--no-uring` | `io_uring` answers `ENOSYS`, so programs fall back to plain system calls |
