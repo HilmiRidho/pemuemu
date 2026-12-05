@@ -1,0 +1,272 @@
+diff -ruN -x build /home/claude/work/pemu.orig/docs/ARCHITECTURE.md pemuemu-main/docs/ARCHITECTURE.md
+--- /home/claude/work/pemu.orig/docs/ARCHITECTURE.md	2026-12-05 20:22:01.111433503 +0700
++++ pemuemu-main/docs/ARCHITECTURE.md	2026-12-05 20:23:21.868885620 +0700
+@@ -64,6 +64,7 @@
+ | `exec` | `execve`: `#!` expansion, re-exec options |
+ | `mount` | `mount(MS_BIND)`, `umount2`, `chroot`, `fanotify_mark` |
+ | `fake_id` | fake identity (`-0`, `-i`) |
++| `ksys` | system calls answered inside pemu in plain C: `uname`, `sysinfo`, `sched_{get,set}affinity`, `getcpu`, `sched_get_priority_{max,min}`, `getrandom` (ChaCha20); virtual, so `PEMU_HOST_SYS=1` forwards them to the host again; `PEMU_VCPUS`, `PEMU_VRAM_MB`. x86_64 numbers: `guest/x86_64/linux/ksys_dispatch.inc.h`; test `integration/ksys.sh` |
+ | `kernel_release` | `-k RELEASE`: fake `uname` release |
+ | `exit` | wait for the guest process tree |
+ | `setup` | placeholders, user binds |
+diff -ruN -x build /home/claude/work/pemu.orig/src/guest/x86_64/linux/all.inc.h pemuemu-main/src/guest/x86_64/linux/all.inc.h
+--- /home/claude/work/pemu.orig/src/guest/x86_64/linux/all.inc.h	2026-12-05 20:22:01.112750143 +0700
++++ pemuemu-main/src/guest/x86_64/linux/all.inc.h	2026-12-05 20:22:57.051645473 +0700
+@@ -15,6 +15,7 @@
+ #include "procfake.inc.h"                         /* /proc/cpuinfo, /proc/self/exe patching, getdents */
+ #include "image_syscalls.inc.h"                         /* image rootfs (--img): syscalls on image paths and image fds, mmap; used first by core_sys */
+ #include "uring.inc.h"                           /* io_uring emulated in userspace (io_uring_setup / enter / register); runs ring operations through gsys_body */
++#include "ksys_dispatch.inc.h"                   /* calls pemu answers itself (src/proot/ksys.inc.h) */
+ #include "syscall.inc.h"                          /* dispatch: core_sys, gsys, do_syscall */
+ #include "pidns_sys.inc.h"                        /* PID namespaces: gsys_body() around gsys_raw() */
+ #include "cpu_loop.inc.h"
+diff -ruN -x build /home/claude/work/pemu.orig/src/guest/x86_64/linux/ksys_dispatch.inc.h pemuemu-main/src/guest/x86_64/linux/ksys_dispatch.inc.h
+--- /home/claude/work/pemu.orig/src/guest/x86_64/linux/ksys_dispatch.inc.h	1970-01-01 07:00:00.000000000 +0700
++++ pemuemu-main/src/guest/x86_64/linux/ksys_dispatch.inc.h	2026-12-05 20:22:57.027353825 +0700
+@@ -0,0 +1,52 @@
++/* src/guest/x86_64/linux/ksys_dispatch.inc.h - x86_64 numbers of the calls pemu answers itself (src/proot/ksys.inc.h). SPDX-License-Identifier: Apache-2.0
++ * Returns 1 and sets *res when handled, 0 to let the host translation run. */
++static int ksys_call(u64 n, u64 a0, u64 a1, u64 a2, long *res) {
++#define KRET(x) do { *res = (x); return 1; } while (0)
++    if (!ks_on()) return 0;
++    switch (n) {
++    case 63: {                                                  /* uname */
++        struct utsname u; ks_uname_base(&u); uname_fix(&u, "x86_64");
++        KRET(guest_copy(1, (void*) a0, &u, sizeof u)); }
++    case 99: { struct sysinfo si; ks_sysinfo(&si); KRET(guest_copy(1, (void*) a0, &si, sizeof si)); }
++    case 146: case 147:                                         /* sched_get_priority_max / min */
++        switch ((int) a0) {
++        case 1: case 2: KRET(n == 146 ? 99 : 1);                /* FIFO, RR */
++        case 0: case 3: case 5: case 6: case 7: KRET(0);        /* NORMAL, BATCH, IDLE, DEADLINE, EXT */
++        default: KRET(-EINVAL);
++        }
++    case 203: case 204: {                                       /* sched_setaffinity / sched_getaffinity(pid, len, mask) */
++        u64 len = (u32) a1, m = 0; int pid = (int) a0, self = pid == 0 || pid == (int) host_syscall_e(HOP_gettid); long r;
++        if (n == 204 && (len & 7 || !len)) KRET(-EINVAL);
++        if (!self) {                                            /* another task: only the host knows whether it exists */
++            u64 probe[16];
++            if (host_syscall_e(HOP_sched_getaffinity, pid, sizeof probe, probe) < 0) KRET(-errno);
++        }
++        if (n == 204) {
++            m = self ? ks_cpu_mask() : ks_cpu_all();
++            r = guest_copy(1, (void*) a2, &m, 8); KRET(r < 0 ? r : 8);
++        }
++        if (len && (r = guest_copy(0, (void*) a2, &m, len < 8 ? len : 8)) < 0) KRET(r);
++        if (!(m & ks_cpu_all())) KRET(-EINVAL);
++        if (self) ks_affinity = m;
++        KRET(0); }
++    case 309: {                                                 /* getcpu(cpu*, node*, unused) */
++        u32 cpu = (u32) __builtin_ctzll(ks_cpu_mask()), node = 0;
++        if (a0 && guest_copy(1, (void*) a0, &cpu, 4) < 0) KRET(-EFAULT);
++        if (a1 && guest_copy(1, (void*) a1, &node, 4) < 0) KRET(-EFAULT);
++        KRET(0); }
++    case 318: {                                                 /* getrandom(buf, len, flags): GRND_NONBLOCK 1, GRND_RANDOM 2, GRND_INSECURE 4 */
++        if (a2 & ~7ULL || (a2 & 6) == 6) KRET(-EINVAL);
++        u8 tmp[4096]; u64 len = a1 > 0x1ffffff ? 0x1ffffff : a1, done = 0;     /* short reads are allowed */
++        while (done < len) {
++            size_t k = len - done < sizeof tmp ? (size_t)(len - done) : sizeof tmp;
++            if (!ks_random(tmp, k)) { if (done) break; return 0; }
++            if (guest_copy(1, (void*)(a0 + done), tmp, k) < 0) { if (done) break; KRET(-EFAULT); }
++            done += k;
++            if (*PENDP()) break;                                /* a signal is waiting: return what we have */
++        }
++        memset(tmp, 0, sizeof tmp);
++        KRET((long) done); }
++    }
++    return 0;
++#undef KRET
++}
+diff -ruN -x build /home/claude/work/pemu.orig/src/guest/x86_64/linux/syscall.inc.h pemuemu-main/src/guest/x86_64/linux/syscall.inc.h
+--- /home/claude/work/pemu.orig/src/guest/x86_64/linux/syscall.inc.h	2026-12-05 20:22:01.112855725 +0700
++++ pemuemu-main/src/guest/x86_64/linux/syscall.inc.h	2026-12-05 20:22:57.053399603 +0700
+@@ -176,6 +176,7 @@
+     if (sysv_hook(n, a0, a1, a2, a3, a4, &r)) return r;                           /* System V shm / semaphores / message queues: answered here, not by the host kernel, with or without a rootfs (shm.inc.h, sysv_ipc.inc.h) */
+     if (aud_on && aud_sys(n, a0, a1, a2, a3, a4, &r)) return r;                  /* --audio: ALSA /dev/snd (proot/audio.inc.h) */
+     if ((core_on || fakeroot || kset) && core_sys(n, a0, a1, a2, a3, a4, a5, &r)) return r;
++    if (ksys_call(n, a0, a1, a2, &r)) return r;       /* answered by pemu, not by the host kernel */
+     switch (n) {
+ #ifdef HAVE_JIT
+     case 231: jit_report(); exit_hook(); return hs(HOP_exit_group, (long) a0, 0, 0, 0, 0, 0);
+diff -ruN -x build /home/claude/work/pemu.orig/src/proot/kernel_release.inc.h pemuemu-main/src/proot/kernel_release.inc.h
+--- /home/claude/work/pemu.orig/src/proot/kernel_release.inc.h	2026-12-05 20:22:01.113925088 +0700
++++ pemuemu-main/src/proot/kernel_release.inc.h	2026-12-05 20:22:57.051359654 +0700
+@@ -20,7 +20,7 @@
+         core_hwcap = hw;
+         snprintf(kmach, sizeof kmach, "%s", u.machine);     /* empty: keep the guest architecture */
+     } else {
+-        if (uname(&u) < 0) return -1;
++        if (ks_on()) ks_uname_base(&u); else if (uname(&u) < 0) return -1;
+         size_t n = strlen(s); if (n > 64) n = 64;
+         memcpy(u.release, s, n); u.release[n] = 0;
+         core_hwcap = -1; kmach[0] = 0;
+diff -ruN -x build /home/claude/work/pemu.orig/src/proot/ksys.inc.h pemuemu-main/src/proot/ksys.inc.h
+--- /home/claude/work/pemu.orig/src/proot/ksys.inc.h	1970-01-01 07:00:00.000000000 +0700
++++ pemuemu-main/src/proot/ksys.inc.h	2026-12-05 20:32:32.252810036 +0700
+@@ -0,0 +1,93 @@
++/* src/proot/ksys.inc.h - system calls answered inside pemu, in plain C, from pemu's own state: the host kernel is not asked for the
++ * result. Arch neutral (the guest numbers are in guest/<arch>/linux/ksys_dispatch.inc.h). Fragment of proot.h. SPDX-License-Identifier: Apache-2.0
++ *
++ *   uname, sysinfo                          a virtual machine description (-k and sethostname still apply: uname_fix)
++ *   sched_{get,set}affinity, getcpu         a virtual CPU set; the affinity mask is per thread and does NOT pin the host thread
++ *   sched_get_priority_{max,min}            constants of the Linux ABI
++ *   getrandom                               ChaCha20 generator with fast key erasure, seeded from the host once per process
++ *
++ * Still the host's: the node and domain name a session starts with, the memory check of guest pointers (guest_copy), the seed, the monotonic clock behind sysinfo.uptime, and the
++ * existence check of another thread / process named in sched_{get,set}affinity.
++ * Environment: PEMU_HOST_SYS=1 forwards all of these to the host as before; PEMU_VCPUS=1..64 (default 4); PEMU_VRAM_MB (default 2048). */
++#include <sys/sysinfo.h>
++#include <time.h>
++static int guest_copy(int to_guest, void *guest, void *priv, size_t len);      /* deny.inc.h */
++
++static long ks_env(const char *name, long def, long lo, long hi) {
++    const char *s = getenv(name); if (!s || !*s) return def;
++    long v = strtol(s, NULL, 10); return v < lo ? lo : v > hi ? hi : v;
++}
++static int ks_on(void) {
++    static int on = -1;
++    if (on < 0) on = !ks_env("PEMU_HOST_SYS", 0, 0, 1);
++    return on;
++}
++
++/* ---- uname */
++static void ks_uname_base(struct utsname *u) {
++    struct utsname h; memset(u, 0, sizeof *u);
++    strcpy(u->sysname, "Linux"); strcpy(u->release, "6.1.0-pemu");
++    strcpy(u->version, "#1 SMP pemu"); strcpy(u->domainname, "(none)");
++    strcpy(u->nodename, "pemu");
++    if (uname(&h) == 0) { memcpy(u->nodename, h.nodename, sizeof u->nodename); memcpy(u->domainname, h.domainname, sizeof u->domainname); }   /* a session starts with the host's names */
++}
++
++/* ---- virtual CPUs */
++static __thread uint64_t ks_affinity;                          /* 0 = never set: every virtual CPU */
++static uint64_t ks_cpu_all(void) { long n = ks_env("PEMU_VCPUS", 4, 1, 64); return n == 64 ? ~0ULL : (1ULL << n) - 1; }
++static uint64_t ks_cpu_mask(void) { uint64_t m = ks_affinity & ks_cpu_all(); return m ? m : ks_cpu_all(); }
++
++/* ---- sysinfo */
++static void ks_sysinfo(struct sysinfo *si) {
++    struct timespec ts = {0, 0};
++    uint64_t ram = (uint64_t) ks_env("PEMU_VRAM_MB", 2048, 64, 1L << 20) << 20;
++    memset(si, 0, sizeof *si);
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    si->uptime = ts.tv_sec; si->totalram = ram; si->freeram = ram / 2; si->procs = 1; si->mem_unit = 1;
++}
++
++/* ---- getrandom: ChaCha20 (RFC 8439 block function) with fast key erasure. The state lives in a page marked MADV_WIPEONFORK, so a child
++ * made by any kind of fork finds it zeroed (lock included) and seeds again. Without such a page ks_random() returns 0: the caller forwards. */
++#ifndef MADV_WIPEONFORK
++#define MADV_WIPEONFORK 18
++#endif
++struct ks_rng { volatile int lock; int seeded; uint32_t key[8]; };
++static struct ks_rng *ks_rng_page;
++static uint32_t ks_rotl(uint32_t v, int n) { return v << n | v >> (32 - n); }
++#define KS_QR(a, b, c, d) (a += b, d = ks_rotl(d ^ a, 16), c += d, b = ks_rotl(b ^ c, 12), a += b, d = ks_rotl(d ^ a, 8), c += d, b = ks_rotl(b ^ c, 7))
++static void ks_chacha(const uint32_t in[16], uint32_t out[16]) {
++    uint32_t x[16]; memcpy(x, in, sizeof x);
++    for (int i = 0; i < 10; i++) {
++        KS_QR(x[0], x[4], x[8],  x[12]); KS_QR(x[1], x[5], x[9],  x[13]); KS_QR(x[2], x[6], x[10], x[14]); KS_QR(x[3], x[7], x[11], x[15]);
++        KS_QR(x[0], x[5], x[10], x[15]); KS_QR(x[1], x[6], x[11], x[12]); KS_QR(x[2], x[7], x[8],  x[13]); KS_QR(x[3], x[4], x[9],  x[14]);
++    }
++    for (int i = 0; i < 16; i++) out[i] = x[i] + in[i];
++}
++static struct ks_rng *ks_rng_get(void) {
++    struct ks_rng *p = __atomic_load_n(&ks_rng_page, __ATOMIC_ACQUIRE);
++    if (p) return p;
++    void *m = host_mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (m == MAP_FAILED) return NULL;
++    if (host_madvise(m, 4096, MADV_WIPEONFORK) != 0) { host_munmap(m, 4096); return NULL; }
++    struct ks_rng *none = NULL;
++    if (!__atomic_compare_exchange_n(&ks_rng_page, &none, (struct ks_rng *) m, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { host_munmap(m, 4096); return none; }
++    return m;
++}
++/* fill out[0..n), n <= 4096. 1 = done, 0 = no generator here */
++static int ks_random(uint8_t *out, size_t n) {
++    struct ks_rng *r = ks_rng_get(); if (!r) return 0;
++    uint32_t st[16] = { 0x61707865, 0x3320646e, 0x79622d32, 0x6b206574 }, blk[16];
++    while (__atomic_exchange_n(&r->lock, 1, __ATOMIC_ACQUIRE)) sched_yield();
++    if (!r->seeded) {
++        if (host_syscall_e(HOP_getrandom, r->key, sizeof r->key, 0) != (long) sizeof r->key) { __atomic_store_n(&r->lock, 0, __ATOMIC_RELEASE); return 0; }
++        r->seeded = 1;
++    }
++    memcpy(st + 4, r->key, sizeof r->key);
++    ks_chacha(st, blk); memcpy(r->key, blk, sizeof r->key);       /* block 0 replaces the key before anything is handed out */
++    __atomic_store_n(&r->lock, 0, __ATOMIC_RELEASE);
++    for (st[12] = 1; n; st[12]++) {
++        size_t k = n < sizeof blk ? n : sizeof blk;
++        ks_chacha(st, blk); memcpy(out, blk, k); out += k; n -= k;
++    }
++    return 1;
++}
+diff -ruN -x build /home/claude/work/pemu.orig/src/proot/proot.h pemuemu-main/src/proot/proot.h
+--- /home/claude/work/pemu.orig/src/proot/proot.h	2026-12-05 20:22:01.114027073 +0700
++++ pemuemu-main/src/proot/proot.h	2026-12-05 20:22:57.050856014 +0700
+@@ -97,6 +97,7 @@
+ #include "exec.inc.h"
+ #include "mount.inc.h"
+ #include "fake_id.inc.h"
++#include "ksys.inc.h"            /* system calls answered inside pemu (uname, sysinfo, virtual CPUs, getrandom) */
+ #include "kernel_release.inc.h"
+ #include "exit.inc.h"
+ #include "setup.inc.h"
+diff -ruN -x build /home/claude/work/pemu.orig/tests/guests/ksys_guest.c pemuemu-main/tests/guests/ksys_guest.c
+--- /home/claude/work/pemu.orig/tests/guests/ksys_guest.c	1970-01-01 07:00:00.000000000 +0700
++++ pemuemu-main/tests/guests/ksys_guest.c	2026-12-05 20:22:57.059033381 +0700
+@@ -0,0 +1,39 @@
++/* tests/guests/ksys_guest.c - guest of tests/integration/ksys.sh: the calls pemu answers itself. */
++#define _GNU_SOURCE
++#include <stdio.h>
++#include <string.h>
++#include <errno.h>
++#include <sched.h>
++#include <unistd.h>
++#include <sys/syscall.h>
++#include <sys/sysinfo.h>
++#include <sys/utsname.h>
++#include <sys/random.h>
++#include <sys/wait.h>
++#define CHECK(x) do { if (!(x)) { printf("FAIL line %d errno %d\n", __LINE__, errno); return 1; } } while (0)
++#define ERR(x, e) CHECK((x) == -1 && errno == (e))
++int main(void) {
++    struct utsname u; CHECK(!uname(&u)); printf("uname %s %s %s %s\n", u.sysname, u.nodename, u.release, u.machine);
++    ERR(syscall(SYS_uname, 8L), EFAULT);
++    struct sysinfo si; CHECK(!sysinfo(&si)); printf("ram %lu MB\n", (unsigned long)(si.totalram * si.mem_unit >> 20));
++    ERR(syscall(SYS_sysinfo, 8L), EFAULT);
++    cpu_set_t s; CHECK(!sched_getaffinity(0, sizeof s, &s)); printf("cpus %d\n", CPU_COUNT(&s));
++    ERR(syscall(SYS_sched_getaffinity, 0, 3, &s), EINVAL);
++    ERR(syscall(SYS_sched_getaffinity, 0x7ffffff0, sizeof s, &s), ESRCH);
++    CPU_ZERO(&s); CPU_SET(1, &s); CHECK(!sched_setaffinity(0, sizeof s, &s));
++    unsigned c = 99; CHECK(!syscall(SYS_getcpu, &c, NULL, NULL)); printf("cpu %u\n", c);
++    CPU_ZERO(&s); ERR(sched_setaffinity(0, sizeof s, &s), EINVAL);
++    CHECK(sched_get_priority_max(SCHED_FIFO) == 99 && sched_get_priority_min(SCHED_RR) == 1 && sched_get_priority_max(SCHED_OTHER) == 0);
++    ERR(sched_get_priority_max(1234), EINVAL);
++    static unsigned char a[100000], b[100000];
++    CHECK(getrandom(a, sizeof a, 0) == sizeof a); CHECK(getrandom(b, sizeof b, 0) == sizeof b); CHECK(memcmp(a, b, sizeof a));
++    long bits = 0; for (size_t i = 0; i < sizeof a; i++) bits += __builtin_popcount(a[i]);
++    CHECK(bits > 396000 && bits < 404000);
++    ERR(syscall(SYS_getrandom, 8L, 16, 0), EFAULT); ERR(syscall(SYS_getrandom, a, 16, 8), EINVAL);
++    int p[2]; CHECK(!pipe(p));
++    pid_t k = fork(); CHECK(k >= 0);
++    if (!k) { getrandom(a, 32, 0); write(p[1], a, 32); _exit(0); }
++    CHECK(getrandom(a, 32, 0) == 32); CHECK(read(p[0], b, 32) == 32); CHECK(memcmp(a, b, 32)); waitpid(k, 0, 0);
++    puts("ksys ok");
++    return 0;
++}
+diff -ruN -x build /home/claude/work/pemu.orig/tests/integration/ksys.sh pemuemu-main/tests/integration/ksys.sh
+--- /home/claude/work/pemu.orig/tests/integration/ksys.sh	1970-01-01 07:00:00.000000000 +0700
++++ pemuemu-main/tests/integration/ksys.sh	2026-12-05 20:32:32.252981794 +0700
+@@ -0,0 +1,16 @@
++#!/bin/sh
++# tests/integration/ksys.sh - system calls answered inside pemu (src/proot/ksys.inc.h). usage: ksys.sh OUT
++cd "$(dirname "$0")/../.." || exit 2
++OUT=${1:-build}; CC=${CC:-gcc}
++[ "$(uname -m)" = x86_64 ] || { echo "ksys: x86_64 host required, skipping"; exit 0; }
++$CC -O1 -static -o "$OUT/ksys_guest" tests/guests/ksys_guest.c 2>/dev/null || { [ -n "$PEMU_REQUIRE_TESTS" ] && exit 1; echo "ksys: no static libc, skipping"; exit 0; }
++fail() { echo "ksys: FAIL: $*"; exit 1; }
++for jit in "" -nojit; do
++  r=$(env -u PEMU_HOST_SYS -u PEMU_VCPUS -u PEMU_VRAM_MB "$OUT/pemu" $jit "$OUT/ksys_guest") || fail "$r"
++  for want in "uname Linux $(uname -n) 6.1.0-pemu x86_64" "ram 2048 MB" "cpus 4" "cpu 1" "ksys ok"; do
++    echo "$r" | grep -qx "$want" || fail "missing '$want' in: $r"
++  done
++done
++r=$(PEMU_VCPUS=2 PEMU_VRAM_MB=512 "$OUT/pemu" "$OUT/ksys_guest") || fail "$r"
++echo "$r" | grep -qx "cpus 2" && echo "$r" | grep -qx "ram 512 MB" || fail "settings ignored: $r"
++echo "ksys: ok"
