@@ -28,7 +28,7 @@ Server itu menggambar dengan GPU ponsel lewat EGL/GLES; guest (x86_64) memakai d
 - Jalankan `virgl` sebelum `pemu login`; bila server tidak berjalan, guest memakai render software seperti biasa.
 - `MESA_GL_VERSION_OVERRIDE=4.0` ikut diset; opsi `-e` yang kamu beri sendiri menang.
 - Log server: `~/.pemu/virgl/log`.
-- Variabel build: `VIRGL_SRC` (pohon sumber sendiri), `VIRGL_REF` (tag/branch; isi dengan tag/commit supaya tetap), `EPOXY_REF`, `ANDROID_API` (default 24). Perlu `meson` dan `ninja`.
+- Sumber virglrenderer: folder `third_party/virglrenderer` bila ada (disarankan, supaya build sama persis); kalau tidak ada, di-clone dari fork github.com/Container-On-Android/virglrenderer (cabang main). Variabel build: `VIRGL_SRC` (pohon sumber sendiri), `VIRGL_REF` (tag/branch; isi dengan tag/commit supaya tetap), `EPOXY_REF`, `ANDROID_API` (default 24). Perlu `meson` dan `ninja`.
 
 ## Catatan
 - `libpemu.so` adalah binary pemu itu sendiri (hanya arm64); dinamai `.so` supaya Android mau mengekstrak dan menjalankannya. Tidak disimpan di git.

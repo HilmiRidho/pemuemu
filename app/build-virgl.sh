@@ -8,7 +8,7 @@
 # Usage: app/build-virgl.sh
 # Needs: ANDROID_NDK_HOME (or ANDROID_NDK_LATEST_HOME), meson, ninja, python3, git (git only when a source is not given).
 # Environment (all optional):
-#   VIRGL_SRC    virglrenderer source tree (default: shallow clone of VIRGL_REF into build-virgl/src)
+#   VIRGL_SRC    virglrenderer source tree (default: third_party/virglrenderer if present, else a shallow clone of VIRGL_REF)
 #   VIRGL_REF    branch or tag to clone (default: main; give a tag or commit to pin it)
 #   VIRGL_URL    where to clone it from (default: gitlab.freedesktop.org/virgl/virglrenderer)
 #   EPOXY_SRC    libepoxy source tree (default: shallow clone of EPOXY_REF)
@@ -22,7 +22,7 @@ NDK=${ANDROID_NDK_HOME:-$ANDROID_NDK_LATEST_HOME}
 for t in meson ninja python3; do command -v "$t" >/dev/null || { echo "$t not found" >&2; exit 1; }; done
 API=${ANDROID_API:-24}
 VIRGL_REF=${VIRGL_REF:-main}
-VIRGL_URL=${VIRGL_URL:-https://gitlab.freedesktop.org/virgl/virglrenderer.git}
+VIRGL_URL=${VIRGL_URL:-https://github.com/Container-On-Android/virglrenderer.git}
 EPOXY_REF=${EPOXY_REF:-1.5.10}
 EPOXY_URL=${EPOXY_URL:-https://github.com/anholt/libepoxy.git}
 bin="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -35,6 +35,8 @@ clone() {   # clone URL REF DIR
     git clone -q --depth 1 --branch "$2" "$1" "$3"
 }
 mkdir -p "$W"
+# the copy kept in the repo (third_party/virglrenderer) is used when it is there; else upstream is cloned
+if [ -z "$VIRGL_SRC" ] && [ -f "$ROOT/third_party/virglrenderer/meson.build" ]; then VIRGL_SRC=$ROOT/third_party/virglrenderer; fi
 [ -n "$VIRGL_SRC" ] || { VIRGL_SRC=$W/src/virglrenderer; clone "$VIRGL_URL" "$VIRGL_REF" "$VIRGL_SRC"; }
 [ -n "$EPOXY_SRC" ] || { EPOXY_SRC=$W/src/libepoxy; clone "$EPOXY_URL" "$EPOXY_REF" "$EPOXY_SRC"; }
 [ -f "$VIRGL_SRC/meson.build" ] || { echo "no meson.build in VIRGL_SRC=$VIRGL_SRC" >&2; exit 1; }
