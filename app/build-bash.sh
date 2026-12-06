@@ -60,13 +60,16 @@ static inline int bash_compat_mblen(const char *s, size_t n)
 }
 #define mblen bash_compat_mblen
 MBLEN_EOF
-CFLAGS="-O2 -include $W/mblen-compat.h" CPPFLAGS="-I$W/prefix-android/include" LDFLAGS="-L$W/prefix-android/lib" ./configure \
+# NB: the -include of the compat header (it pulls in string.h) must NOT be in CFLAGS while configure runs: autoconf 2.72 checks that
+# `(void) strchr;` FAILS to compile (to learn how the compiler reports undeclared functions), and with string.h force-included it
+# compiles, giving "cannot detect ... report undeclared builtins". So it is only added at make time, below.
+CFLAGS="-O2" CPPFLAGS="-I$W/prefix-android/include" LDFLAGS="-L$W/prefix-android/lib" ./configure \
   --host=aarch64-linux-android --build="$(gcc -dumpmachine)" \
   --without-bash-malloc --with-curses --disable-nls --disable-rpath --enable-multibyte --disable-progcomp \
   ac_cv_header_grp_h=no bash_cv_termcap_lib=libncurses \
   bash_cv_job_control_missing=present bash_cv_sys_siglist=yes bash_cv_func_sigsetjmp=present \
   bash_cv_unusable_rtsigs=no bash_cv_dev_fd=whacky bash_cv_getcwd_malloc=yes
-make -j"$(nproc)"
+make -j"$(nproc)" CFLAGS="-O2 -include $W/mblen-compat.h"
 
 cd "$ROOT"
 mkdir -p app/src/main/jniLibs/arm64-v8a
