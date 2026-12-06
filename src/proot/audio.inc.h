@@ -253,6 +253,15 @@ static int64_t aud_queued(struct aud_dev *d) {                                  
     int64_t n = aud_mono(); if (d->kind != AUD_PCM || d->dl <= n) return 0;
     uint64_t f = (uint64_t) (d->dl - n) * d->rate / 1000000000ull; return f > d->bs ? (int64_t) d->bs : (int64_t) f;
 }
+/* The hardware pointer alsa-lib reads (SYNC_PTR / STATUS): playback frames the device has consumed so far = written - still queued. It used to equal the
+ * application pointer, so avail was always the whole buffer, which alsa-lib reads as "the buffer ran dry" (avail >= stop_threshold): it issued XRUN and
+ * returned -EPIPE from snd_pcm_avail_update / writei, and every client printed "underrun occurred". A running stream keeps at least one frame queued: the card
+ * is a dummy, a guest that is slow under emulation has nothing to hear, so a dry clock is not an error (the next write simply starts the clock again). */
+static uint64_t aud_hwptr(struct aud_dev *d) {
+    if (d->kind != AUD_PCM || (d->st != AS_RUNNING && d->st != AS_DRAINING)) return d->appl;
+    uint64_t q = (uint64_t) aud_queued(d); if (q < 1) q = 1;
+    return d->appl > q ? d->appl - q : 0;
+}
 /* `frames` frames written by the guest are taken and dropped, at the pace of the device; returns frames or a negative errno */
 static long aud_frames(struct aud_dev *d, const uint8_t *in, size_t frames) {
     (void) in;
@@ -316,14 +325,15 @@ static long aud_ioctl_pcm(struct aud_dev *d, uint32_t cmd, long arg) {
         d->availmin = *(uint64_t*) (b + 16); *(uint64_t*) (b + 64) = d->boundary; return 0;
     case 0x80984120: case 0xc0984124:                                                     /* STATUS, STATUS_EXT */
         memset(b, 0, 152); *(int*) b = d->st; aud_now(d, b + 24); *(int64_t*) (b + 56) = aud_queued(d);   /* delay */
-        *(uint64_t*) (b + 40) = d->appl; *(uint64_t*) (b + 48) = d->appl; *(uint64_t*) (b + 64) = d->bs; *(uint64_t*) (b + 72) = d->bs; return 0;
+        { uint64_t hw = aud_hwptr(d), av = d->kind == AUD_PCM ? (d->bs > d->appl - hw ? d->bs - (d->appl - hw) : 0) : d->bs;
+          *(uint64_t*) (b + 40) = d->appl; *(uint64_t*) (b + 48) = hw; *(uint64_t*) (b + 64) = av; *(uint64_t*) (b + 72) = d->bs; } return 0;
     case 0x80084121: *(int64_t*) b = aud_queued(d); return 0;                             /* DELAY: what is still queued */
     case 0x4122: return 0;                                                                /* HWSYNC */
     case 0xc0884123: {                                                                    /* SYNC_PTR: flags @0, status @8, control @72 */
         uint32_t fl = *(uint32_t*) b;
         if (fl & 2) d->appl = *(uint64_t*) (b + 72);
         if (fl & 4) d->availmin = *(uint64_t*) (b + 80);
-        memset(b + 8, 0, 64); *(int*) (b + 8) = d->st; *(uint64_t*) (b + 16) = d->appl; aud_now(d, b + 24);
+        memset(b + 8, 0, 64); *(int*) (b + 8) = d->st; *(uint64_t*) (b + 16) = aud_hwptr(d); aud_now(d, b + 24);
         *(uint64_t*) (b + 72) = d->appl; *(uint64_t*) (b + 80) = d->availmin; return 0; }
     case 0x4140: if (d->st == AS_OPEN) return -EBADFD; d->st = AS_PREPARED; d->appl = 0; d->acc = 0; d->dl = 0; return 0;   /* PREPARE */
     case 0x4141: if (d->st == AS_OPEN) return -EBADFD; d->appl = 0; d->dl = 0; return 0;             /* RESET */
