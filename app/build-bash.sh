@@ -41,7 +41,26 @@ export CC_FOR_BUILD=gcc BUILD_CC=gcc
 # 3. bash, linked with that ncurses
 # the bash_cv_* values are what configure cannot test when cross-compiling (same answers as Termux's bash package)
 cd "$W/src"
-CPPFLAGS="-I$W/prefix-android/include" LDFLAGS="-L$W/prefix-android/lib" ./configure \
+# bionic declares mblen() only from a higher API level than 24, and bash's locale.c calls it (clang rejects undeclared functions):
+# provide it from mbrtowc, which bionic has
+cat > "$W/mblen-compat.h" <<'MBLEN_EOF'
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+static inline int bash_compat_mblen(const char *s, size_t n)
+{
+  mbstate_t st;
+  size_t r;
+  if (s == NULL) return 0;
+  if (n == 0) return -1;
+  memset(&st, 0, sizeof st);
+  r = mbrtowc(NULL, s, n, &st);
+  if (r == (size_t)-1 || r == (size_t)-2) return -1;
+  return (int)r;
+}
+#define mblen bash_compat_mblen
+MBLEN_EOF
+CFLAGS="-O2 -include $W/mblen-compat.h" CPPFLAGS="-I$W/prefix-android/include" LDFLAGS="-L$W/prefix-android/lib" ./configure \
   --host=aarch64-linux-android --build="$(gcc -dumpmachine)" \
   --without-bash-malloc --with-curses --disable-nls --disable-rpath --enable-multibyte --disable-progcomp \
   ac_cv_header_grp_h=no bash_cv_termcap_lib=libncurses \
