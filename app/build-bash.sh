@@ -3,13 +3,13 @@
 #   app/src/main/jniLibs/arm64-v8a/libbash.so      the shell
 #   app/src/main/assets/terminfo/                  the terminfo database (Android has none; the app unpacks it and sets TERMINFO)
 # Usage: app/build-bash.sh [bash-5.3.tar.gz [ncurses-6.6.tar.gz]]   (downloaded from ftp.gnu.org when not given)
-# Needs ANDROID_NDK_HOME (or ANDROID_NDK_LATEST_HOME), a host gcc and make. Then: gradle assembleDebug
+# Needs ANDROID_NDK_HOME (or ANDROID_NDK_LATEST_HOME; ANDROID_NDK_HOME wins so a pinned NDK is honoured), a host gcc and make. Then: gradle assembleDebug
 set -e
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 BASH_VER=5.3
 NC_VER=6.6
-NDK=${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}
+NDK=${ANDROID_NDK_HOME:-$ANDROID_NDK_LATEST_HOME}
 [ -n "$NDK" ] || { echo "set ANDROID_NDK_HOME" >&2; exit 1; }
 bin="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 W=$ROOT/build-bash
