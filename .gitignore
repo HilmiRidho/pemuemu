@@ -8,5 +8,10 @@ dist/
 local.properties
 # libpemu.so is built from src/ by CI / app/build-native.sh, never committed
 app/src/main/jniLibs/arm64-v8a/libpemu.so
+# libbash.so is built by CI / app/build-bash.sh
+app/src/main/jniLibs/arm64-v8a/libbash.so
+build-bash/
+# the terminfo database of the terminal is compiled by app/build-bash.sh
+app/src/main/assets/terminfo/
 # the XKB keyboard data of the X server is added by CI (xkb-data package), see .github/workflows
 app/src/main/assets/xkb.zip

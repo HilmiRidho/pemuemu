@@ -40,6 +40,26 @@ public class PemuService extends Service {
 
     private PowerManager.WakeLock wakeLock;
 
+    /** Copies an asset folder (or file) to disk, recursively. */
+    private static void copyAssets(android.content.res.AssetManager am, String path, File dst) {
+        try {
+            String[] list = am.list(path);
+            if (list != null && list.length > 0) {
+                dst.mkdirs();
+                for (String name : list) copyAssets(am, path + "/" + name, new File(dst, name));
+            } else {
+                try (java.io.InputStream in = am.open(path);
+                     java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+            }
+        } catch (Throwable t) {
+            Log.e("pemuemu", "cannot copy asset " + path, t);
+        }
+    }
+
     // ------------------------------------------------------------------ session
 
     /** Creates the session if there is none; called from MainActivity. */
@@ -49,13 +69,17 @@ public class PemuService extends Service {
         File files = ctx.getFilesDir();
         File home = new File(files, "home");
         File bin = new File(files, "bin");
-        File rc = new File(files, "mkshrc");
+        File bashRc = new File(files, "bashrc");
+        // terminfo database (compiled by app/build-bash.sh): Android has none, and bash's readline needs it for the cursor keys and line editing
+        File terminfo = new File(files, "terminfo");
+        // libbash.so = GNU bash built by app/build-bash.sh (extracted by Android into the native lib folder, like libpemu.so)
+        File bashBin = new File(ctx.getApplicationInfo().nativeLibraryDir, "libbash.so");
         home.mkdirs();
         bin.mkdirs();
         // ~/.pemu is where pemu keeps its rootfs images and temp files
         new File(home, ".pemu/rootfs").mkdirs();
         new File(home, ".pemu/tmp").mkdirs();
-        // X11: the socket directory is shared with the guest as /tmp/.X11-unix (see mkshrc)
+        // X11: the socket directory is shared with the guest as /tmp/.X11-unix (see bashrc)
         File x11 = X11Service.x11Dir(ctx);
         new File(x11, ".X11-unix").mkdirs();
 
@@ -69,18 +93,20 @@ public class PemuService extends Service {
             android.system.Os.symlink(pemuBin, link.getAbsolutePath());
         } catch (Throwable ignored) { }
 
-        // shell config (prompt, line editing, startup output)
+        // shell config (prompt, startup output)
         try {
-            java.io.InputStream in = ctx.getAssets().open("mkshrc");
-            java.io.FileOutputStream out = new java.io.FileOutputStream(rc);
+            java.io.InputStream in = ctx.getAssets().open("bashrc");
+            java.io.FileOutputStream out = new java.io.FileOutputStream(bashRc);
             byte[] buf = new byte[4096];
             int n;
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
             out.close();
             in.close();
         } catch (Throwable t) {
-            Log.e("pemuemu", "cannot write mkshrc", t);
+            Log.e("pemuemu", "cannot write bashrc", t);
         }
+
+        copyAssets(ctx.getAssets(), "terminfo", terminfo);
 
         ArrayList<String> env = new ArrayList<>();
         env.add("TERM=xterm-256color");
@@ -89,16 +115,16 @@ public class PemuService extends Service {
         env.add("HOME=" + home.getAbsolutePath());
         env.add("PWD=" + home.getAbsolutePath());
         env.add("USER=pemu");
-        env.add("SHELL=/system/bin/sh");
+        env.add("SHELL=" + bashBin.getAbsolutePath());
         env.add("PATH=" + bin.getAbsolutePath() + ":/system/bin:/system/xbin");
         env.add("TMPDIR=" + ctx.getCacheDir().getAbsolutePath());
-        env.add("ENV=" + rc.getAbsolutePath());
-        env.add("HISTFILE=" + new File(files, "mksh_history").getAbsolutePath());
+        env.add("HISTFILE=" + new File(files, "bash_history").getAbsolutePath());
+        env.add("TERMINFO=" + terminfo.getAbsolutePath());
         env.add("PEMU_BIN=" + pemuBin);
         env.add("PEMU_X11_DIR=" + x11.getAbsolutePath());
 
-        String[] args = new String[]{"sh", "-i"};
-        session = new TerminalSession("/system/bin/sh", home.getAbsolutePath(), args,
+        String[] args = new String[]{"bash", "--noprofile", "--rcfile", bashRc.getAbsolutePath(), "-i"};
+        session = new TerminalSession(bashBin.getAbsolutePath(), home.getAbsolutePath(), args,
                 env.toArray(new String[0]), 2000, CLIENT);
         return session;
     }
@@ -131,7 +157,7 @@ public class PemuService extends Service {
             if (a != null) a.onScreenChanged();
         }
         public void onTitleChanged(TerminalSession s) {
-            // the `x11` command of mkshrc sets the title "pemuemu-x11-<number>"
+            // the `x11` command of bashrc sets the title "pemuemu-x11-<number>"
             String t = s.getTitle();
             MainActivity a = listener;
             if (t != null && t.startsWith("pemuemu-x11-") && a != null) a.startX11();

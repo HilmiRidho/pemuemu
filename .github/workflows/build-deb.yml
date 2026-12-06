@@ -146,6 +146,9 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "cmake;3.22.1" > /dev/null
           sudo apt-get update && sudo apt-get install -y --no-install-recommends bison zip
+      # GNU bash (the terminal's shell) cross-built with the NDK, renamed libbash.so like libpemu.so; the app needs it
+      - name: Build bash
+        run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" app/build-bash.sh
       # the keyboard data of the X server (XKB), unpacked by the app on first use (X11Service)
       - name: XKB data
         run: |

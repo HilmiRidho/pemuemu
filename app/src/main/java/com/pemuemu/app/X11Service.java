@@ -25,7 +25,7 @@ import java.util.zip.ZipInputStream;
 /**
  * The X server (Termux:X11's "lorie"), in its own process (":x11", see the manifest): the server ends the process
  * when it stops, and its state is global. Its socket is x11Dir()/.X11-unix/X0, which `pemu login` shares with the guest
- * as /tmp/.X11-unix/X0 (mkshrc), so a guest program with DISPLAY=:0 connects like on any Linux.
+ * as /tmp/.X11-unix/X0 (bashrc), so a guest program with DISPLAY=:0 connects like on any Linux.
  * Termux:X11's Activity (com.termux.x11.MainActivity) shows the screen; it finds the server through a broadcast.
  */
 public class X11Service extends Service {
