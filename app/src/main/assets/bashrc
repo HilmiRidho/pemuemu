@@ -21,7 +21,7 @@ x11() {
 # Start it before `pemu login`; the guest then uses it through Mesa's virpipe driver (see pemu below). It needs the X server (x11) to show anything.
 virgl() {
   local _d=$PEMU_VIRGL_DIR _s=$PEMU_VIRGL_DIR/.virgl_test _p
-  [ -x "$PEMU_VIRGL_BIN" ] || { echo "virgl: this APK was built without the virgl server" >&2; return 1; }
+  [ -f "$PEMU_VIRGL_BIN" ] || { echo "virgl: this APK was built without the virgl server" >&2; return 1; }
   [ -f "$_d/pid" ] && _p=$(cat "$_d/pid")
   if [ "$1" = stop ]; then
     [ -n "$_p" ] && kill "$_p" 2>/dev/null
