@@ -1,0 +1,12 @@
+build/
+dist/
+*.deb
+*.o
+*.orig
+*.rej
+.gradle/
+local.properties
+# libpemu.so is built from src/ by CI / app/build-native.sh, never committed
+app/src/main/jniLibs/arm64-v8a/libpemu.so
+# the XKB keyboard data of the X server is added by CI (xkb-data package), see .github/workflows
+app/src/main/assets/xkb.zip

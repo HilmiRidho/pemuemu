@@ -1,0 +1,23 @@
+/* src/guest/x86_64/linux/all.inc.h - manifest: Linux layer for an x86_64 guest. SPDX-License-Identifier: Apache-2.0
+ * Comes after the CPU core (guest/x86_64/cpu/) and the JIT, which it drives. src/os/linux/ holds what every 64-bit guest shares (host syscall hook-up, signal state
+ * and host handlers, brk, ELF loader, execve, threads / clone, /proc/self, main); the files here are the x86_64 part. Order matters: each file uses what the ones above it define. */
+#include "../../../os/linux/host_syscall.inc.h"   /* also pulls in the arch-neutral built-in proot (src/proot/) */
+#include "guest.inc.h"                            /* x86_64 hooks for the shared files: ELF machine, auxv, registers, thread / clone, fault pc */
+#include "../../../os/linux/signal.inc.h"
+#include "sigframe.inc.h"                         /* x86_64 signal frame (deliver_sig, rt_sigreturn) */
+#include "abi.inc.h"                              /* open flags, struct stat, MAP_32BIT; includes os/linux/brk.inc.h */
+#include "../../../os/linux/pidns.inc.h"           /* PID namespaces: table, numbering, init exit */
+#include "../../../os/linux/pidns_futex.inc.h"     /* PI and robust futexes inside a PID namespace */
+#include "../../../os/linux/execve.inc.h"
+#include "sysnum.inc.h"                           /* x86_64 syscall numbers that pass through */
+#include "../../../os/linux/thread.inc.h"
+#include "../../../os/linux/procself.inc.h"
+#include "procfake.inc.h"                         /* /proc/cpuinfo, /proc/self/exe patching, getdents */
+#include "image_syscalls.inc.h"                         /* image rootfs (--img): syscalls on image paths and image fds, mmap; used first by core_sys */
+#include "uring.inc.h"                           /* io_uring emulated in userspace (io_uring_setup / enter / register); runs ring operations through gsys_body */
+#include "ksys_dispatch.inc.h"                   /* calls pemu answers itself (src/proot/ksys.inc.h) */
+#include "syscall.inc.h"                          /* dispatch: core_sys, gsys, do_syscall */
+#include "pidns_sys.inc.h"                        /* PID namespaces: gsys_body() around gsys_raw() */
+#include "cpu_loop.inc.h"
+#include "../../../os/linux/elfload.inc.h"
+#include "../../../os/linux/main.inc.h"

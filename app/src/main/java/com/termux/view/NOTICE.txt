@@ -1,0 +1,4 @@
+The sources in package com.termux.view are copied from Termux (https://github.com/termux/termux-app,
+terminal-view module, Apache-2.0).
+Changes: TerminalView.onFling uses postOnAnimation() so the fling follows the display frame clock;
+adapted to the terminal-emulator v0.118.0 API (no Sixel, no auto-scroll-disabled flag, no emulator-side top row).

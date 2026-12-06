@@ -1,0 +1,23 @@
+pluginManagement {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+        maven { url 'https://jitpack.io' }
+    }
+}
+rootProject.name = 'pemuemu'
+include ':app'
+
+// X11 (Termux:X11, GPL-3.0): the "lorie" X server + Activity, taken from the git submodule x11/termux-x11
+//   git submodule add https://github.com/termux/termux-x11 x11/termux-x11 && git submodule update --init --recursive
+// (the submodule pins the exact versions of xserver, pixman, libx11 ... that its patches apply to)
+include ':shell-loader:stub'
+include ':lorie'
+// the parent ':shell-loader' only exists to give the stub its path; its own build.gradle (companion package, needs :lorie-app) is not used
+project(':shell-loader').projectDir = file('x11')
+project(':shell-loader:stub').projectDir = file('x11/termux-x11/shell-loader/stub')
+project(':lorie').projectDir = file('x11/termux-x11/lorie')
