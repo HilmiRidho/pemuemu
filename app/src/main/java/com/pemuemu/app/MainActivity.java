@@ -6,7 +6,6 @@ import android.content.ClipboardManager;
 import android.Manifest;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.graphics.Color;
@@ -190,7 +189,6 @@ public class MainActivity extends Activity implements TerminalViewClient {
         r1.addView(key("END", () -> sendKey(KeyEvent.KEYCODE_MOVE_END)));
         r1.addView(repeatKey("PGUP", () -> sendKey(KeyEvent.KEYCODE_PAGE_UP)));
         r1.addView(key("|", () -> writeText("|")));
-        r1.addView(key("X11", this::startX11));
 
         LinearLayout r2 = row();
         r2.addView(key("TAB", () -> sendKey(KeyEvent.KEYCODE_TAB)));

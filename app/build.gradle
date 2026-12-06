@@ -30,6 +30,16 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
+    // metadata blobs that only Play uses, and library leftovers that do nothing at run time
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+    packaging.resources.excludes += [
+        'META-INF/*.version', 'META-INF/*.kotlin_module', 'META-INF/LICENSE*', 'META-INF/NOTICE*',
+        'META-INF/AL2.0', 'META-INF/LGPL2.1', 'kotlin/**', 'DebugProbesKt.bin'
+    ]
+
     lint {
         checkReleaseBuilds false    // CI build does not fail on lint warnings
         abortOnError false

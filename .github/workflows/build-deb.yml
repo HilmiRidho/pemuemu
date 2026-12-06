@@ -153,7 +153,7 @@ jobs:
           (cd xkb-pkg && apt-get download xkb-data && dpkg-deb -x xkb-data_*.deb .)
           d=$(dirname "$(dirname "$(find xkb-pkg -path '*/rules/evdev' | head -1)")")
           test -d "$d/symbols" || { echo "xkb data not found"; exit 1; }
-          (cd "$d" && zip -qr -9 "$GITHUB_WORKSPACE/app/src/main/assets/xkb.zip" .)
+          (cd "$d" && zip -qr -9 -X "$GITHUB_WORKSPACE/app/src/main/assets/xkb.zip" . -x 'rules/*.xml' 'rules/*.lst' 'rules/*.dtd' '*README*' 'docs/*')
           ls -l app/src/main/assets/xkb.zip
       - uses: gradle/actions/setup-gradle@v4
         with:
