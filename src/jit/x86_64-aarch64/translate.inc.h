@@ -384,7 +384,16 @@ static int jit_init(void) {
     jh = jmap(sizeof(JEnt) << JH_BITS); jpg = jmap(sizeof(u64) << JPG_BITS);
     jm_off = jmap(4ul * JMAP_CAP); jm_pc = jmap(8ul * JMAP_CAP);
     if (!jh || !jpg || !jm_off || !jm_pc) return -1;
-    { const char *eo = getenv("PEMU_JIT_OPT"); if (eo && *eo) g_jopt = (unsigned) strtoul(eo, NULL, 0); }
+    { const char *eo = getenv("PEMU_JIT_OPT");                /* a bad value used to become 0 = every option off = nearly everything a jit-fallback */
+      if (eo && *eo) {
+          char *end = NULL; unsigned long v; unsigned def = g_jopt;
+          errno = 0; v = strtoul(eo, &end, 0);
+          if (errno || end == eo || *end || v > 0xffffffffUL) PEMU_NEG("error", 6, "PEMU_JIT_OPT=%.40s is not a number: ignored, the default mask %#x is used", eo, def);
+          else {
+              g_jopt = (unsigned) v;
+              if (g_jopt != def) PEMU_NEG("error", 7, "PEMU_JIT_OPT=%#x overrides the default %#x: options off %#x run in the interpreter (jit-fallback). Unset it to translate them", g_jopt, def, def & ~g_jopt);
+          }
+      } }
     for (int i = 0; i < 8; i++) {                                 /* the register map: see tcg_target.inc.h */
         jpin_map[i] = (g_jopt & JOPT_PIN) ? (s8) jpin_base[i] : -1;
         jpin_map[8 + i] = (g_jopt & JOPT_PIN16) ? (s8) jpin_ext[i] : -1;
