@@ -5,16 +5,18 @@ plugins {
 def pemuVersion = file("../VERSION").text.trim()
 
 android {
-    namespace 'com.pemuemu.app'
-    compileSdk 34
+    namespace = 'com.pemuemu.app'
+    compileSdk = 34
+    // the NDK is needed by AGP to strip libXlorie.so / libtermux.so ("Unable to strip the following libraries")
+    ndkVersion = '29.0.14206865'
 
     defaultConfig {
-        applicationId 'com.pemuemu.app'
-        minSdk 24
-        targetSdk 34          // 34: Android allows executing binaries from the native lib folder
+        applicationId = 'com.pemuemu.app'
+        minSdk = 24
+        targetSdk = 34          // 34: Android allows executing binaries from the native lib folder
         // auto-increments in CI so a new APK can be installed over the old one
-        versionCode Math.max(2, (System.getenv('GITHUB_RUN_NUMBER') ?: '0') as int)
-        versionName pemuVersion
+        versionCode = Math.max(2, (System.getenv('GITHUB_RUN_NUMBER') ?: '0') as int)
+        versionName = pemuVersion
         ndk { abiFilters 'arm64-v8a' }   // pemu = aarch64
     }
 
@@ -26,8 +28,8 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_17
-        targetCompatibility JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
 
     // metadata blobs that only Play uses, and library leftovers that do nothing at run time
@@ -41,25 +43,25 @@ android {
     ]
 
     lint {
-        checkReleaseBuilds false    // CI build does not fail on lint warnings
-        abortOnError false
+        checkReleaseBuilds = false    // CI build does not fail on lint warnings
+        abortOnError = false
     }
 
     signingConfigs {
         pemuemu {
-            storeFile file("pemuemu.keystore")
-            storePassword "pemuemu123"
-            keyAlias "pemuemu"
-            keyPassword "pemuemu123"
+            storeFile = file("pemuemu.keystore")
+            storePassword = "pemuemu123"
+            keyAlias = "pemuemu"
+            keyPassword = "pemuemu123"
         }
     }
     buildTypes {
-        debug { signingConfig signingConfigs.pemuemu }
+        debug { signingConfig = signingConfigs.pemuemu }
         release {
-            minifyEnabled true          // R8: remove unused code
-            shrinkResources true        // remove unused resources
+            minifyEnabled = true          // R8: remove unused code
+            shrinkResources = true        // remove unused resources
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig signingConfigs.pemuemu
+            signingConfig = signingConfigs.pemuemu
         }
     }
 }

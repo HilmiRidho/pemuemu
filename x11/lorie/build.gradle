@@ -3,23 +3,23 @@
 apply plugin: 'com.android.library'
 
 android {
-    namespace 'com.termux.x11'
-    compileSdk 34
-    ndkVersion "29.0.14206865"      // the NDK the X server is built and tested with upstream
+    namespace = 'com.termux.x11'
+    compileSdk = 34
+    ndkVersion = "29.0.14206865"      // the NDK the X server is built and tested with upstream
 
     defaultConfig {
-        minSdk 24
+        minSdk = 24
         ndk { abiFilters 'arm64-v8a' }      // pemu is aarch64 only: do not build the X server four times
         consumerProguardFiles 'proguard-rules.pro'
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_17
-        targetCompatibility JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
-    externalNativeBuild.cmake.path "src/main/cpp/CMakeLists.txt"
-    packagingOptions.jniLibs.useLegacyPackaging false
-    buildFeatures.aidl true
+    externalNativeBuild.cmake.path = "src/main/cpp/CMakeLists.txt"
+    packaging.jniLibs.useLegacyPackaging = false
+    buildFeatures.aidl = true
 }
 
 dependencies {

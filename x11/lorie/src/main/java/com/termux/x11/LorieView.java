@@ -456,6 +456,7 @@ public class LorieView extends FrameLayout implements InputStub {
             mIMM.hideSoftInputFromWindow(getWindowToken(), 0);
     }
 
+    @SuppressWarnings("deprecation")      // toggleSoftInput is only used below API 30
     public void toggleKeyboardVisible() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             WindowInsets insets = getRootWindowInsets();

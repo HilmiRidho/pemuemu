@@ -16,10 +16,17 @@ bind '^[[4~=end-of-line'
 bind '^[[3~=delete-char-forward'
 } 2>/dev/null
 
+# start in $HOME as the shell itself sees it, so $PWD and $HOME are the same text (the real path may be /data/user/0/... or /data/data/...)
+cd "$HOME" 2>/dev/null
+
+# prompt like Termux: "~ $" in the home folder, "~/dir $" below it, the full path elsewhere
 PS1='${|
-  local d=${PWD:-?}/ p=${HOME:-/}
-  [[ $p = ?(*/) ]] || d=${d/#$p\//\~/}
-  d=${d%/}
+  local d=${PWD:-?}
+  if [ "$d" = "$HOME" ]; then
+    d=\~
+  elif [ "${d#"$HOME"/}" != "$d" ]; then
+    d=\~/${d#"$HOME"/}
+  fi
   REPLY="$d $ "
 }'
 

@@ -279,6 +279,7 @@ public class MainActivity extends Activity {
 
     // ---- used by LorieView / the input handlers ---------------------------------------------------
 
+    @SuppressWarnings("deprecation")      // Display.getRealMetrics: the replacement needs API 30, minSdk is 24
     public void getRealMetrics(DisplayMetrics m) {
         if (lorieView != null && lorieView.getDisplay() != null)
             lorieView.getDisplay().getRealMetrics(m);

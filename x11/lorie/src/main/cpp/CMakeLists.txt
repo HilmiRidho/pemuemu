@@ -83,6 +83,15 @@ foreach (option ${test_compile_options})
 endforeach ()
 set(CMAKE_REQUIRED_QUIET ${CMAKE_REQUIRED_QUIET_OLD})
 
+# lorie.h uses C99 array designators in C++ files: not an error with clang, silence the warning there only
+set_source_files_properties(
+        lorie/renderer.cpp lorie/activity/activity.cpp lorie/cmdentrypoint.cpp lorie/workqueue.cpp
+        PROPERTIES COMPILE_OPTIONS "-Wno-c99-designator")
+# third-party sources (fetched by fetch-deps.sh, not edited): known harmless warnings, silenced per file
+set_source_files_properties(libxfont/src/bitmap/bitscale.c PROPERTIES COMPILE_OPTIONS "-Wno-format")
+set_source_files_properties(xserver/os/rpcauth.c PROPERTIES COMPILE_OPTIONS "-Wno-tautological-constant-out-of-range-compare")
+set_source_files_properties(libx11/src/Xrm.c PROPERTIES COMPILE_OPTIONS "-Wno-logical-not-parentheses")
+
 foreach(project xorgproto fontenc md pixman tirpc xshmfence Xdmcp Xau Xfont2 xkbcomp xserver)
     include(recipes/${project}.cmake)
 endforeach()

@@ -87,6 +87,7 @@ public class PemuService extends Service {
         env.add("COLORTERM=truecolor");
         env.add("LANG=en_US.UTF-8");
         env.add("HOME=" + home.getAbsolutePath());
+        env.add("PWD=" + home.getAbsolutePath());
         env.add("USER=pemu");
         env.add("SHELL=/system/bin/sh");
         env.add("PATH=" + bin.getAbsolutePath() + ":/system/bin:/system/xbin");
@@ -187,7 +188,7 @@ public class PemuService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_EXIT.equals(intent.getAction())) {
             killSession();
-            stopForeground(true);
+            stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
         }

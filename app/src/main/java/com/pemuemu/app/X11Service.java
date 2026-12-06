@@ -46,7 +46,7 @@ public class X11Service extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            stopForeground(true);
+            stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             Process.killProcess(Process.myPid());      // the X server cannot be stopped any other way
             return START_NOT_STICKY;
@@ -65,7 +65,7 @@ public class X11Service extends Service {
                 startServer();
             } catch (Throwable t) {
                 Log.e(TAG, "cannot start the X server", t);
-                stopForeground(true);
+                stopForeground(STOP_FOREGROUND_REMOVE);
                 stopSelf();
                 Process.killProcess(Process.myPid());
             }
