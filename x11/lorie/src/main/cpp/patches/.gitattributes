@@ -1,0 +1,2 @@
+# Context lines of a patch file are " " + the line, so blank context lines end in a space: not whitespace errors.
+* -whitespace

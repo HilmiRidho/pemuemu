@@ -233,7 +233,7 @@ Tested on x86_64; other hosts are cross-compiled only (their `host/rt/` assembly
 The APK contains Termux:X11's X server ("lorie"), so graphical programs of a rootfs can show their windows without Termux.
 **This makes the APK a combined work with GPL-3.0 code (Termux:X11); the APK is therefore distributed under GPL-3.0.** The rest of the repository stays Apache-2.0.
 
-- Start it with the **X11** key under the terminal, or the command `x11`. The X server runs in its own process (`:x11`), the screen is Termux:X11's Activity.
+- Start it with the **X11** key under the terminal, or the command `x11`. The X server runs in its own process (`:x11`), the screen is the Activity of `x11/lorie` (Termux:X11's, trimmed).
 - `pemu login NAME` (in the app's shell) shares the socket directory of the server as `/tmp/.X11-unix` and sets `DISPLAY=:0`. Start the X server before the login.
 - Then, in the rootfs: `apt install xterm` and `xterm &`.
-- Source: the git submodule `x11/termux-x11` (add it once: `git submodule add https://github.com/termux/termux-x11 x11/termux-x11 && git submodule update --init --recursive`). `src/` (pemu itself) is not touched.
+- Source: `x11/lorie`, a trimmed copy of Termux:X11's X server and screen; see [x11/README.md](x11/README.md) for what was kept and how to fetch the X server's third-party sources (`x11/fetch-deps.sh`). `src/` (pemu itself) is not touched.

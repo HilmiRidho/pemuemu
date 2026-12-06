@@ -1,0 +1,33 @@
+// "lorie": the X server of Termux:X11 (native, built with CMake) and the Activity that shows its screen.
+// Trimmed copy of upstream's :lorie module (see x11/README.md). GPL-3.0.
+apply plugin: 'com.android.library'
+
+android {
+    namespace 'com.termux.x11'
+    compileSdk 34
+    ndkVersion "29.0.14206865"      // the NDK the X server is built and tested with upstream
+
+    defaultConfig {
+        minSdk 24
+        ndk { abiFilters 'arm64-v8a' }      // pemu is aarch64 only: do not build the X server four times
+        consumerProguardFiles 'proguard-rules.pro'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    externalNativeBuild.cmake.path "src/main/cpp/CMakeLists.txt"
+    packagingOptions.jniLibs.useLegacyPackaging false
+    buildFeatures.aidl true
+}
+
+dependencies {
+    implementation 'androidx.annotation:annotation:1.9.0'
+    implementation 'androidx.core:core:1.13.1'      // MathUtils
+}
+
+// The release variant reuses the native libraries built for debug (they are built with RelWithDebInfo anyway).
+android.sourceSets.release.jniLibs.srcDir layout.buildDirectory.dir('intermediates/merged_native_libs/debug/mergeDebugNativeLibs/out/lib').get().asFile
+tasks.matching { it.name ==~ /(configure|build)CMakeRelWithDebInfo.*/ }.configureEach { enabled = false }
+tasks.matching { it.name == 'mergeReleaseJniLibFolders' }.configureEach { dependsOn 'mergeDebugNativeLibs' }

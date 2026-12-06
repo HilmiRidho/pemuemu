@@ -1,0 +1,5 @@
+<resources>
+    <string name="not_connected">Not connected</string>
+    <string name="no_server_signal">X server stalled</string>
+    <string name="exit_button_text">Exit</string>
+</resources>

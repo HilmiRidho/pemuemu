@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <application
+        android:name=".LorieApp"
+        android:allowBackup="false"
+        tools:ignore="DataExtractionRules,GoogleAppIndexingWarning">
+
+        <!-- The screen of the X server. Started by the host app (no launcher icon), in a task of its own. -->
+        <activity
+            android:name=".MainActivity"
+            android:taskAffinity=".MainActivity"
+            android:theme="@style/LorieAppTheme"
+            android:launchMode="singleInstance"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="stateHidden|adjustNothing"
+            android:configChanges="fontScale|orientation|screenSize|keyboard|keyboardHidden|layoutDirection|locale|mcc|mnc|navigation|screenLayout|touchscreen|uiMode|smallestScreenSize|density"
+            android:exported="false" />
+
+        <!-- "The X server is ready" (sent by the server process of this app, same uid). -->
+        <receiver android:name=".LorieApp$Receiver" android:exported="false">
+            <intent-filter>
+                <action android:name="com.termux.x11.CmdEntryPoint.ACTION_START" />
+                <action android:name="com.termux.x11.ACTION_STOP" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

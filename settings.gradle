@@ -12,12 +12,8 @@ dependencyResolutionManagement {
 rootProject.name = 'pemuemu'
 include ':app'
 
-// X11 (Termux:X11, GPL-3.0): the "lorie" X server + Activity, taken from the git submodule x11/termux-x11
-//   git submodule add https://github.com/termux/termux-x11 x11/termux-x11 && git submodule update --init --recursive
-// (the submodule pins the exact versions of xserver, pixman, libx11 ... that its patches apply to)
-include ':shell-loader:stub'
+// X11 (Termux:X11, GPL-3.0): the "lorie" X server + the Activity that shows its screen, trimmed copy in x11/lorie
+// (what is kept and what is dropped: x11/README.md). The third-party sources it is built from (xserver, pixman,
+// libx11 ...) are fetched at the commits Termux:X11 pins: x11/fetch-deps.sh
 include ':lorie'
-// the parent ':shell-loader' only exists to give the stub its path; its own build.gradle (companion package, needs :lorie-app) is not used
-project(':shell-loader').projectDir = file('x11')
-project(':shell-loader:stub').projectDir = file('x11/termux-x11/shell-loader/stub')
-project(':lorie').projectDir = file('x11/termux-x11/lorie')
+project(':lorie').projectDir = file('x11/lorie')

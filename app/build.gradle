@@ -55,7 +55,7 @@ android {
 }
 
 dependencies {
-    // the X server and its screen (Termux:X11, GPL-3.0); see settings.gradle
+    // the X server and its screen (Termux:X11 trimmed, GPL-3.0): x11/lorie, see settings.gradle
     implementation project(':lorie')
     // Termux terminal emulator (Apache-2.0). Its view classes (com.termux.view) are copied into
     // app/src/main/java/com/termux/view so the fling can be stepped on the display's frame clock.

@@ -1,3 +1,0 @@
-[submodule "x11/termux-x11"]
-	path = x11/termux-x11
-	url = https://github.com/termux/termux-x11

@@ -1,0 +1,19 @@
+build/
+.cxx/
+# third-party sources of the X server: fetched at pinned commits by ../fetch-deps.sh, not committed
+src/main/cpp/libtirpc/
+src/main/cpp/pixman/
+src/main/cpp/libfontenc/
+src/main/cpp/libxau/
+src/main/cpp/libxdmcp/
+src/main/cpp/libxfont/
+src/main/cpp/libxkbfile/
+src/main/cpp/libxshmfence/
+src/main/cpp/libxtrans/
+src/main/cpp/libepoxy/
+src/main/cpp/libxcvt/
+src/main/cpp/libx11/
+src/main/cpp/xorgproto/
+src/main/cpp/xkbcomp/
+src/main/cpp/xserver/
+src/main/cpp/bzip2/

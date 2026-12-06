@@ -115,10 +115,10 @@ jobs:
     needs: android
     runs-on: ubuntu-24.04
     steps:
-      # x11/termux-x11 is a git submodule (Termux:X11, with its own submodules: xserver, pixman, libx11 ...)
       - uses: actions/checkout@v7
-        with:
-          submodules: recursive
+      # the third-party sources of the X server (xserver, pixman, libx11 ...), at the commits Termux:X11 pins
+      - name: X server sources
+        run: x11/fetch-deps.sh
       - name: Version
         id: v
         run: |
@@ -141,7 +141,7 @@ jobs:
           java-version: '17'
       - name: Accept Android licenses
         run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-      # the X server (lorie) is built with CMake from source: NDK / CMake of Termux:X11, bison (xkbcomp parser), python3 (already there)
+      # the X server (lorie) is built with CMake from source: NDK / CMake as Termux:X11 uses them, bison (xkbcomp parser), python3 (already there)
       - name: Install NDK, CMake, bison
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865" "cmake;3.22.1" > /dev/null
