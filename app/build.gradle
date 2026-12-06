@@ -24,6 +24,7 @@ android {
         jniLibs {
             useLegacyPackaging = true               // extract libpemu.so to disk so it can be exec'd
             keepDebugSymbols += '**/libpemu.so'     // do not strip/modify
+            keepDebugSymbols += '**/libvirgl_test_server.so'    // the virgl server: an executable too (already stripped by app/build-virgl.sh)
         }
     }
 

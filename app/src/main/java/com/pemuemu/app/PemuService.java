@@ -82,6 +82,9 @@ public class PemuService extends Service {
         // X11: the socket directory is shared with the guest as /tmp/.X11-unix (see bashrc)
         File x11 = X11Service.x11Dir(ctx);
         new File(x11, ".X11-unix").mkdirs();
+        // virgl (GPU for guests): the vtest server's socket and pid file live here; `pemu login` shares the socket as /tmp/.virgl_test (see bashrc)
+        File virgl = new File(home, ".pemu/virgl");
+        virgl.mkdirs();
 
         // libpemu.so = the pemu binary (extracted by Android into the native lib folder, executable)
         String pemuBin = ctx.getApplicationInfo().nativeLibraryDir + "/libpemu.so";
@@ -122,6 +125,9 @@ public class PemuService extends Service {
         env.add("TERMINFO=" + terminfo.getAbsolutePath());
         env.add("PEMU_BIN=" + pemuBin);
         env.add("PEMU_X11_DIR=" + x11.getAbsolutePath());
+        // libvirgl_test_server.so = virglrenderer's vtest server (extracted by Android into the native lib folder, like libpemu.so)
+        env.add("PEMU_VIRGL_BIN=" + ctx.getApplicationInfo().nativeLibraryDir + "/libvirgl_test_server.so");
+        env.add("PEMU_VIRGL_DIR=" + virgl.getAbsolutePath());
 
         String[] args = new String[]{"bash", "--noprofile", "--rcfile", bashRc.getAbsolutePath(), "-i"};
         session = new TerminalSession(bashBin.getAbsolutePath(), home.getAbsolutePath(), args,

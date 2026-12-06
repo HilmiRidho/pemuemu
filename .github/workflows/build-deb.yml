@@ -149,6 +149,11 @@ jobs:
       # GNU bash (the terminal's shell) cross-built with the NDK, renamed libbash.so like libpemu.so; the app needs it
       - name: Build bash
         run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" app/build-bash.sh
+      # virglrenderer's vtest server (+ libepoxy), cross-built with the NDK, renamed libvirgl_test_server.so; gives guests the phone's GPU (bashrc: virgl)
+      - name: Build virgl server
+        run: |
+          sudo apt-get install -y --no-install-recommends meson ninja-build
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" sh app/build-virgl.sh
       # the keyboard data of the X server (XKB), unpacked by the app on first use (X11Service)
       - name: XKB data
         run: |

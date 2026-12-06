@@ -15,6 +15,21 @@ Job `apk` memakai binary pemu hasil job `android` (NDK, arm64-v8a, API 24) sebag
     app/build-native.sh        # build pemu -> app/src/main/jniLibs/arm64-v8a/libpemu.so
     gradle assembleRelease     # Gradle 8.9+, JDK 17, Android SDK 34 (hasil: app/build/outputs/apk/release/app-release.apk)
 
+## GPU untuk guest (virgl)
+
+APK membawa server vtest dari virglrenderer (`libvirgl_test_server.so`, dibangun oleh `app/build-virgl.sh`; di CI langkah *Build virgl server*).
+Server itu menggambar dengan GPU ponsel lewat EGL/GLES; guest (x86_64) memakai driver `virpipe` dari Mesa. `pemu` sendiri tidak diubah.
+
+    x11                          # server X (layar)
+    virgl                        # server virgl; `virgl stop` untuk menghentikan
+    pemu login debian            # soket muncul sebagai /tmp/.virgl_test, GALLIUM_DRIVER=virpipe diset otomatis
+    apt install mesa-utils && glxinfo -B     # di guest: "virgl" / "virpipe" di OpenGL renderer
+
+- Jalankan `virgl` sebelum `pemu login`; bila server tidak berjalan, guest memakai render software seperti biasa.
+- `MESA_GL_VERSION_OVERRIDE=4.0` ikut diset; opsi `-e` yang kamu beri sendiri menang.
+- Log server: `~/.pemu/virgl/log`.
+- Variabel build: `VIRGL_SRC` (pohon sumber sendiri), `VIRGL_REF` (tag/branch; isi dengan tag/commit supaya tetap), `EPOXY_REF`, `ANDROID_API` (default 24). Perlu `meson` dan `ninja`.
+
 ## Catatan
 - `libpemu.so` adalah binary pemu itu sendiri (hanya arm64); dinamai `.so` supaya Android mau mengekstrak dan menjalankannya. Tidak disimpan di git.
 - APK release (R8 + shrinkResources), ditandatangani dengan kunci yang sama seperti sebelumnya, jadi bisa dipasang di atas versi lama. Aturan R8 ada di `app/proguard-rules.pro`.
