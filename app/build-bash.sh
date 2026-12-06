@@ -69,7 +69,8 @@ CFLAGS="-O2" CPPFLAGS="-I$W/prefix-android/include" LDFLAGS="-L$W/prefix-android
   ac_cv_header_grp_h=no bash_cv_termcap_lib=libncurses \
   bash_cv_job_control_missing=present bash_cv_sys_siglist=yes bash_cv_func_sigsetjmp=present \
   bash_cv_unusable_rtsigs=no bash_cv_dev_fd=whacky bash_cv_getcwd_malloc=yes
-make -j"$(nproc)" CFLAGS="-O2 -include $W/mblen-compat.h"
+# -w: bash is third-party code; its (harmless) warnings were hundreds of lines of CI log
+make -j"$(nproc)" CFLAGS="-O2 -w -include $W/mblen-compat.h"
 
 cd "$ROOT"
 mkdir -p app/src/main/jniLibs/arm64-v8a

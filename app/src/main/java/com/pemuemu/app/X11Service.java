@@ -121,6 +121,7 @@ public class X11Service extends Service {
         f.delete();
     }
 
+    @SuppressWarnings("deprecation")      // Notification.Builder(Context): needed below API 26 (minSdk is 24)
     private Notification buildNotification() {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= 26 && nm != null) {

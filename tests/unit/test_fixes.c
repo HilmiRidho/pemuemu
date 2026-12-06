@@ -410,6 +410,10 @@ static void t_owner_suid_lock(void) {
     CHECK(ownlk == 0, "the fork child releases the owner lock");
 }
 int main(void) {
+    /* pemu's temp dir defaults to $HOME/.pemu/tmp. It is chosen once per process, as root, and t_open_priv later runs as "nobody" in a child that
+     * inherits that choice, so "FUSE off: cannot create ...: Permission denied" was printed. Use a directory both can write (mk_tree does not touch it). */
+    mkdir("/tmp/pemu-fixes-htmp", 0777); chmod("/tmp/pemu-fixes-htmp", 0777);
+    setenv("PEMU_TMPDIR", "/tmp/pemu-fixes-htmp", 1);
     mk_tree();
     t_secure_default();
     mk_tree(); base_table();
@@ -423,6 +427,7 @@ int main(void) {
     mk_tree(); t_top_level();
     mk_tree(); t_fdcache(); t_noxa(); t_fake_owner();
     mk_tree(); t_owner_suid_lock();
+    if (system("rm -rf /tmp/pemu-fixes-htmp") != 0) { }
     printf(fails ? "%d FAILURES\n" : "all round-2 fix tests passed\n", fails);
     return fails != 0;
 }

@@ -228,6 +228,7 @@ public class PemuService extends Service {
         return START_NOT_STICKY;   // the session lives in process memory; it cannot be restored if the process dies
     }
 
+    @SuppressWarnings("deprecation")      // Notification.Builder(Context): needed below API 26 (minSdk is 24)
     private Notification buildNotification() {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (Build.VERSION.SDK_INT >= 26 && nm != null) {
