@@ -61,6 +61,7 @@ set(test_compile_options
         "-Wno-unused-function"
         "-Wno-missing-prototypes"
         "-Wno-macro-redefined"
+        "-Wno-c99-designator"
         "-Wno-uninitialized"
         "-Wno-shadow")
 
