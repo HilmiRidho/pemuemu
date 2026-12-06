@@ -19,12 +19,15 @@ bind '^[[3~=delete-char-forward'
 # start in $HOME as the shell itself sees it, so $PWD and $HOME are the same text (the real path may be /data/user/0/... or /data/data/...)
 cd "$HOME" 2>/dev/null
 
+# NOTE: no "!" anywhere in PS1: mksh replaces it with the history number ("!=" became "12=")
 # prompt like Termux: "~ $" in the home folder, "~/dir $" below it, the full path elsewhere
 PS1='${|
   local d=${PWD:-?}
   if [ "$d" = "$HOME" ]; then
     d=\~
-  elif [ "${d#"$HOME"/}" != "$d" ]; then
+  elif [ "${d#"$HOME"/}" = "$d" ]; then
+    :
+  else
     d=\~/${d#"$HOME"/}
   fi
   REPLY="$d $ "
