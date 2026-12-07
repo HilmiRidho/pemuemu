@@ -83,6 +83,30 @@ int main(void) {
     CHECK(n2 < 0 && e2 == EAGAIN, "the next one gets EAGAIN: the buffer is ahead of the clock");
     close(p);
 
+    /* SYNC_PTR as alsa-lib uses it (it cannot mmap the control page): the kernel's APPL / AVAIL_MIN flags mean "get from the driver", so a sync with flags 6
+     * and a stale control (appl_ptr 0) must report the driver's appl_ptr and leave it alone; with the flags clear the caller's values are applied.  The bug this
+     * guards: every sync reset appl to 0, avail = hw + buffer - appl reached the buffer size and alsa-lib answered -EPIPE ("underrun occurred"). */
+    {
+        int sp = open("/dev/snd/pcmC0D0p", O_WRONLY); CHECK(sp >= 0 && setup(sp, 8000) == 0, "playback for SYNC_PTR");
+        static int16_t fr[160 * 2]; CHECK(write(sp, fr, sizeof fr) == (ssize_t) sizeof fr, "write 160 frames");
+        uint8_t sy[136]; memset(sy, 0, sizeof sy); *(uint32_t*) sy = 2 | 4;
+        CHECK(ioctl(sp, 0xc0884123, sy) == 0, "SYNC_PTR, flags APPL|AVAIL_MIN");
+        uint64_t hw = *(uint64_t*) (sy + 16), ap = *(uint64_t*) (sy + 72);
+        CHECK(*(int*) (sy + 8) == 3, "the stream is RUNNING");
+        CHECK(ap == 160, "a stale appl_ptr from the caller does not rewind the driver's (flags APPL set: get)");
+        CHECK(hw <= ap && 640 + hw - ap < 640, "avail < buffer: not an underrun for alsa-lib (avail >= stop_threshold)");
+        usleep(250000);                                                                         /* the 80 ms buffer ran dry: still not an underrun */
+        memset(sy, 0, sizeof sy); *(uint32_t*) sy = 2 | 4;
+        CHECK(ioctl(sp, 0xc0884123, sy) == 0 && *(int*) (sy + 8) == 3, "SYNC_PTR after the buffer ran dry");
+        hw = *(uint64_t*) (sy + 16); ap = *(uint64_t*) (sy + 72);
+        CHECK(ap == 160 && hw <= ap && 640 + hw - ap < 640, "a dry buffer reads as avail < buffer (the card is a dummy), not as an xrun");
+        memset(sy, 0, sizeof sy); *(uint64_t*) (sy + 72) = 200; *(uint64_t*) (sy + 80) = 77;     /* flags clear: the caller's values are applied */
+        CHECK(ioctl(sp, 0xc0884123, sy) == 0 && *(uint64_t*) (sy + 72) == 200 && *(uint64_t*) (sy + 80) == 77, "SYNC_PTR, flags clear: appl_ptr and avail_min are applied");
+        memset(sy, 0, sizeof sy); *(uint32_t*) sy = 2 | 4;
+        CHECK(ioctl(sp, 0xc0884123, sy) == 0 && *(uint64_t*) (sy + 72) == 200 && *(uint64_t*) (sy + 80) == 77, "and a later get returns them");
+        close(sp);
+    }
+
     /* capture: silence, delivered in real time (0.5 s of audio takes about 0.5 s) */
     int r = open("/dev/snd/pcmC0D0c", O_RDONLY);
     CHECK(r >= 0, "open pcmC0D0c");

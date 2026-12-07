@@ -330,9 +330,13 @@ static long aud_ioctl_pcm(struct aud_dev *d, uint32_t cmd, long arg) {
     case 0x80084121: *(int64_t*) b = aud_queued(d); return 0;                             /* DELAY: what is still queued */
     case 0x4122: return 0;                                                                /* HWSYNC */
     case 0xc0884123: {                                                                    /* SYNC_PTR: flags @0, status @8, control @72 */
+        /* The kernel's flags mean "get from the driver": SNDRV_PCM_SYNC_PTR_APPL (2) / _AVAIL_MIN (4) SET = report the driver's value and ignore the caller's,
+         * CLEAR = apply the caller's.  alsa-lib, which cannot mmap the control page here, sends 6 with its own appl_ptr (stale: WRITEI_FRAMES advanced ours) on
+         * every sync.  Taking that value reset appl to 0 after each write, so avail = hw + buffer - appl reached the buffer size, alsa-lib read "the buffer ran
+         * dry" and answered -EPIPE ("underrun occurred") from snd_pcm_avail_update / snd_pcm_wait / writei in a poll + avail_update + writei loop. */
         uint32_t fl = *(uint32_t*) b;
-        if (fl & 2) d->appl = *(uint64_t*) (b + 72);
-        if (fl & 4) d->availmin = *(uint64_t*) (b + 80);
+        if (!(fl & 2)) d->appl = *(uint64_t*) (b + 72);
+        if (!(fl & 4)) d->availmin = *(uint64_t*) (b + 80);
         memset(b + 8, 0, 64); *(int*) (b + 8) = d->st; *(uint64_t*) (b + 16) = aud_hwptr(d); aud_now(d, b + 24);
         *(uint64_t*) (b + 72) = d->appl; *(uint64_t*) (b + 80) = d->availmin; return 0; }
     case 0x4140: if (d->st == AS_OPEN) return -EBADFD; d->st = AS_PREPARED; d->appl = 0; d->acc = 0; d->dl = 0; return 0;   /* PREPARE */
