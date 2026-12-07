@@ -10,6 +10,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -146,6 +147,15 @@ int main(void) {
         FD_SET(sp, &ws); tv.tv_sec = 2; tv.tv_usec = 0; t0 = now();
         CHECK(select(sp + 1, NULL, &ws, NULL, &tv) == 1 && FD_ISSET(sp, &ws) && now() - t0 > 0.005 && now() - t0 < 0.5, "select returns when there is room");
         close(sp);
+    }
+
+    /* mmap: the status / control pages of a PCM are refused (alsa-lib falls back to SYNC_PTR), but an anonymous mapping ignores its fd argument */
+    {
+        int pm = open("/dev/snd/pcmC0D0p", O_WRONLY); CHECK(pm >= 0, "playback for mmap");
+        errno = 0; CHECK(mmap(NULL, 4096, PROT_READ, MAP_SHARED, pm, 0) == MAP_FAILED && errno == ENODEV, "mmap of the PCM descriptor: ENODEV");
+        void *an = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, pm, 0);
+        CHECK(an != MAP_FAILED, "anonymous mmap whose (ignored) fd argument is an audio descriptor"); if (an != MAP_FAILED) munmap(an, 4096);
+        close(pm);
     }
 
     /* dup: the new descriptor is the same card state; the original can go */

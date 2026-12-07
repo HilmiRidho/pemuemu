@@ -683,7 +683,8 @@ static int aud_sys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a
                 for (uint64_t i = 0; i < a2; i++) { long w = aud_write(d, v[i].b, v[i].l); if (w < 0) { if (!t) t = w; break; } t += w; }
                 *res = t; return 1; }
     case 16:  if (!(d = aud_find((int) a0))) return 0; *res = aud_ioctl(d, a1, (long) a2); return 1;
-    case 9:   if (!aud_find((int) a4)) return 0; *res = -ENODEV; return 1;      /* mmap of the status / control pages: alsa-lib then uses SYNC_PTR */
+    case 9:   if ((a3 & 0x20 /* MAP_ANONYMOUS: the fd argument is ignored, whatever number it holds */) || !aud_find((int) a4)) return 0;
+              *res = -ENODEV; return 1;                                                /* mmap of the status / control pages: alsa-lib then uses SYNC_PTR */
     case 4: case 6:   if (!(k = aud_path((const char*) a0))) return 0; if (k < 0) *res = -ENOENT; else { aud_stat((uint8_t*) a1, k); *res = 0; } return 1;
     case 262: if ((a3 & 0x1000 /* AT_EMPTY_PATH */) && a1 && !*(const char*) a1 && (d = aud_find((int) a0))) { aud_stat((uint8_t*) a2, d->kind); *res = 0; return 1; }
               if (!(k = aud_path_at((int) a0, (const char*) a1))) return 0;
