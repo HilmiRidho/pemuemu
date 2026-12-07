@@ -20,6 +20,7 @@ static long do_execve(const char*path, char**argv, char**envp) {
         if (img_on && img_is(hp)) return -ENOEXEC;       /* a file of the image that is neither a guest ELF nor a #! script: the host cannot run it */
         if (PEMU_SC_ACTIVE()) return PLOG_REFUSE(ENOEXEC, "execve of a program that is not a guest binary under a guest seccomp filter: it would run unfiltered (ENOEXEC)");
         lk_exec_prepare();
+        host_stats_exec();                               /* PEMU_HOST_STATS: see the other execve below */
         return hs(HOP_execve, (long) hp, (long) av, (long) envp, 0, 0, 0);
     }
     int n = 0; while (av && av[n]) n++;
@@ -84,6 +85,7 @@ static long do_execve(const char*path, char**argv, char**envp) {
     wm_exit();                                            /* the new image has no map of this one: write back the shared maps of image files (image_wmap.inc.h) */
     lk_exec_prepare();                                    /* image rootfs: the locks follow their descriptors over the exec (image_lock.inc.h) */
     pns_robust_exit(1);
+    host_stats_exec();                                    /* PEMU_HOST_STATS: what this image did, before the exec replaces it (host/host.h) */
     long r = hs(HOP_execve, (long) g_self, (long) nv, (long) nenv, 0, 0, 0);
     exec_ids_undo(&ids);                                  /* still here: the exec failed */
     if (keep >= 0) host_close(keep);

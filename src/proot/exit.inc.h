@@ -84,11 +84,11 @@ static void exit_hook(void) {
     wm_exit();                                                      /* what this process stored through a writable shared map of an image file reaches the image (image_wmap.inc.h) */
     lk_exit();                                                      /* image rootfs: this process's locks go now, not when it stops waiting below (image_lock.inc.h) */
     log_summary();                                                  /* .pemu/pemu.log: events that repeated in this process */
-    host_stats_dump();                                               /* PEMU_HOST_STATS: how often this process called the host kernel (host/host.h) */
     if (core_wait && host_getpid() == core_top) {
         if (killall) kill_and_reap();
         int st; pid_t w;
         do { w = host_waitpid(-1, &st, 0); } while (w > 0 || (w < 0 && errno == EINTR));
     }
     ph_cleanup();
+    host_stats_dump();                                               /* PEMU_HOST_STATS: how often this process called the host kernel (host/host.h); last, so the clean-up above is counted too */
 }

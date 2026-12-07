@@ -548,6 +548,7 @@ static int pns_session(void) {
         if (w == g && !done) { done = 1; fst = st; pns_init_first = 0; if (killall) break; }
     }
     pns_exit();                                    /* --kill-on-exit: whatever is left in the namespace goes with init */
+    host_stats_dump();                             /* PEMU_HOST_STATS: this monitor's own calls (host/host.h) */
     if (tty) hs(HOP_ioctl, 0, 0x5410 /*TIOCSPGRP*/, (long) &mine, 0, 0, 0);              /* a guest shell with job control cannot name our group: give the terminal back */
     if (WIFSIGNALED(fst)) { signal(WTERMSIG(fst), SIG_DFL); host_raise(WTERMSIG(fst)); host_exit(128 + WTERMSIG(fst)); }
     host_exit(WEXITSTATUS(fst));

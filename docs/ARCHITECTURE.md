@@ -29,6 +29,7 @@ tests/  packaging/  .github/  tests (tests/README.md), .deb packaging, CI
 | `src/` never calls the kernel directly (`mmap`, `fork`, `open`, `syscall`...); only via `host/host.h` | `tools/check_host_seam.py` |
 | `src/` never names a syscall number (`SYS_openat`, literals); it uses `HOP_openat`, and only `host/` maps it to a number | `check_host_seam.py`; `integration/hop_scramble.sh` (build with non-Linux `HOP_` values) |
 | `host/hop.h` lists every `HOP_` name used in `src/` | `tools/gen_hop.py --check` (in `build.sh`) |
+| the kinds of `HOP_` operation and the host-call counts of two workloads only go down (`docs/HOST-BASELINE.md`) | `tools/check_hop_baseline.py` (in `build.sh`); `integration/host_baseline.sh` |
 | no libc symbol or system header | `integration/nolibc_headers.sh` |
 | `host/abi/include` layouts equal the system's | `integration/abi_layout.sh` |
 | `src/` includes nothing from `tests/` | convention (JIT profiler: `src/jit/x86_64-aarch64/prof.inc.h`) |

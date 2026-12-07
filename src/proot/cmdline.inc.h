@@ -168,6 +168,7 @@ static int start_monitor(void) {
         }
     }
     ph_cleanup();
+    host_stats_dump();                                        /* PEMU_HOST_STATS: the monitor's own calls (host/host.h) */
     if (WIFSIGNALED(fst)) { signal(WTERMSIG(fst), SIG_DFL); host_raise(WTERMSIG(fst)); host_exit(128 + WTERMSIG(fst)); }
     host_exit(WEXITSTATUS(fst));
 }

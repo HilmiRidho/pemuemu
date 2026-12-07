@@ -65,6 +65,9 @@ VERDEF="-DPEMU_RELEASE=\"$(tr -d ' \n' < VERSION)\""   # single source of truth:
 mkdir -p "$OUT"
 # host/hop.h (the table of HOP_ host operations) is generated from the names src/ uses: it must be current
 if command -v python3 >/dev/null 2>&1; then python3 tools/gen_hop.py --check || exit 1; fi
+# the kinds of host operation can only go down: a new HOP_ needs a written reason in tests/data/hop_allow.txt (tools/check_hop_baseline.py)
+if command -v python3 >/dev/null 2>&1; then python3 tools/check_hop_baseline.py || exit 1
+elif [ -n "$PEMU_REQUIRE_TESTS" ]; then echo "build.sh: python3 missing, tools/check_hop_baseline.py cannot run (PEMU_REQUIRE_TESTS is set)" >&2; exit 1; fi
 HOPDEF=""; [ -n "$PEMU_HOP_SCRAMBLE" ] && HOPDEF="-DPEMU_HOP_SCRAMBLE=1"
 $CC $OPT $VERDEF $HOPDEF -DPEMU_GUEST_$GUEST=1 $LDS -o "$OUT/pemu" src/pemu.c $MATH
 # the CPU core (src/guest/x86_64/cpu/ + src/jit/x86_64-aarch64/) must not depend on src/guest/x86_64/linux/: compile it alone. Anything it needs from the OS goes through

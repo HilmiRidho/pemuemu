@@ -12,10 +12,13 @@
  *   host_fork / host_waitpid / host_thread_create / host_thread_exit    processes and threads.
  *   host_getpid / host_kill / host_raise / host_exit / host_mkdir / host_unlink / host_rmdir / host_rename / host_chdir / host_getcwd / host_dup2 / host_pipe2 / host_fcntl
  *
- * PEMU_HOST_STATS=/abs/path (a file per process, <path>.<pid>) or PEMU_HOST_STATS=1 (stderr) prints, when the guest exits, how often each
- * host call was made.  This is the number the road map drives to zero.  NOT counted yet: the libc calls pemu makes for itself that are not
- * behind this header (signals, stdio, execvp, getenv, ...); they move behind it in step 2.  Counted: open, read, write, pread,
- * lseek, close, stat, lstat, fstat.
+ * PEMU_HOST_STATS=/abs/path (a file per process, <path>.<pid>) or PEMU_HOST_STATS=1 (stderr) prints how often each host call was made.  This is
+ * the number the road map drives to zero.  Every syscall that goes through host_raw() is counted, which is every one made from C, also by the libc-named
+ * functions of host/rt/.  A process prints when it exits (guest exit_group, a monitor leaving) and before an execve that replaces its image
+ * (host_stats_exec); a dump is "since the last dump", and a forked child starts at zero, so the files of one run add up.  NOT counted: the asm stubs of
+ * host/rt/rt_core.h (clone, thread exit, sigreturn; clone shows as the fork() / thread create lines), the dump's own I/O, the last exit_group, crash exits.
+ * tests/integration/host_baseline.sh locks the numbers of two workloads; tests/manual/host_stats_truth.sh compares them with ptrace (tools/syscall_count.c).
+ * tools/check_hop_baseline.py locks the kinds of HOP_ operation src/ may use (tests/data/hop_allow.txt).
  *
  * tools/check_host_seam.py fails the build when code outside this file calls mmap / fork / syscall ... directly again. */
 #ifndef PEMU_HOST_H
@@ -38,22 +41,26 @@
 
 /* ---- counters: one slot per host syscall number, then the process / thread calls that are not a plain syscall */
 #define HOST_NR_MAX 512
-enum { HK_BIG = HOST_NR_MAX, HK_FORK, HK_WAIT, HK_THREAD, HK_N };      /* HK_BIG: a number >= HOST_NR_MAX */
+enum { HK_BIG = HOST_NR_MAX, HK_FORK, HK_THREAD, HK_N };      /* HK_BIG: a number >= HOST_NR_MAX; HK_FORK / HK_THREAD: clone() done by the asm stub, which host_raw does not see */
 static unsigned long g_host_cnt[HK_N];
+/* a forked child starts at zero: it inherited the parent's counts, and both dump them at exit */
+static inline void host_stats_reset(void);
 static inline void host_count(long nr) {
     unsigned long i = (unsigned long) nr < (unsigned long) HOST_NR_MAX ? (unsigned long) nr : (unsigned long) HK_BIG;
     __atomic_fetch_add(&g_host_cnt[i], 1UL, __ATOMIC_RELAXED);
 }
 
+static inline void host_stats_reset(void) { for (int i = 0; i < HK_N; i++) __atomic_store_n(&g_host_cnt[i], 0UL, __ATOMIC_RELAXED); }
+
 /* ---- the syscall itself: inline asm, no libc (step 2).  host_raw returns the kernel's value (-errno on failure). */
 #if defined(__x86_64__)
-static inline long host_raw(long nr, long a, long b, long c, long d, long e, long f) {
+static inline long host_raw_(long nr, long a, long b, long c, long d, long e, long f) {
     long r; register long r10 __asm__("r10") = d; register long r8 __asm__("r8") = e; register long r9 __asm__("r9") = f;
     __asm__ volatile("syscall" : "=a"(r) : "a"(nr), "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
     return r;
 }
 #elif defined(__aarch64__)
-static inline long host_raw(long nr, long a, long b, long c, long d, long e, long f) {
+static inline long host_raw_(long nr, long a, long b, long c, long d, long e, long f) {
     register long x8 __asm__("x8") = nr; register long x0 __asm__("x0") = a; register long x1 __asm__("x1") = b;
     register long x2 __asm__("x2") = c; register long x3 __asm__("x3") = d; register long x4 __asm__("x4") = e; register long x5 __asm__("x5") = f;
     __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory", "cc");
@@ -62,18 +69,26 @@ static inline long host_raw(long nr, long a, long b, long c, long d, long e, lon
 #else
 #error "pemu host: only x86_64 and aarch64 hosts"
 #endif
+/* host_raw: THE one place a syscall leaves pemu from C (host_syscall, host_sys_e, host/rt/ rt_sys / rt_raw all end here), so it is the one place
+ * that counts (PEMU_HOST_STATS).  Counting in the callers instead let every rt_sys() call (signals, open/read/write of the libc names, ...) go unseen:
+ * a guest in a rootfs image made 854 kernel calls and the stats said 153.  tools/syscall_count.c (ptrace) is the ground truth to compare with.
+ * Still not counted: the asm stubs in host/rt/rt_core.h (clone, thread exit, sigreturn, sigprocmask around a thread start); clone shows up as
+ * the fork() / thread create lines below. */
+static inline long host_raw(long nr, long a, long b, long c, long d, long e, long f) {
+    host_count(nr);
+    return host_raw_(nr, a, b, c, d, e, f);
+}
 /* host_syscall(HOP_x, ...): the call src/ makes.  The operation name becomes the kernel's number here and only here (HOP_NR); the counters
  * and the stats names are the kernel's numbers.  host_raw() / host_sys_e() below take a kernel number: they are for this layer and host/rt/. */
 static inline long host_syscall(long op, long a, long b, long c, long d, long e, long f) {
     long nr = HOP_NR(op);
-    host_count(nr);
     return host_raw(nr, a, b, c, d, e, f);
 }
 /* libc style result: -1 and errno (errno itself is still libc's until the TLS step) */
 static inline long host_ret(long r) { if ((unsigned long) r > (unsigned long) -4096L) { errno = (int) -r; return -1; } return r; }
 /* variadic like syscall(): 1 to 7 arguments, pointers allowed; evaluates nr once */
-#define host_syscall_e(op, ...) ({ long hn_ = HOP_NR((long) (op)); host_count(hn_); host_ret(host_arg_(hn_, ##__VA_ARGS__, 0L, 0L, 0L, 0L, 0L, 0L)); })
-#define host_sys_e(nr, ...) ({ long hn_ = (long) (nr); host_count(hn_); host_ret(host_arg_(hn_, ##__VA_ARGS__, 0L, 0L, 0L, 0L, 0L, 0L)); })   /* a kernel number, not a HOP_: this layer's own calls */
+#define host_syscall_e(op, ...) ({ long hn_ = HOP_NR((long) (op)); host_ret(host_arg_(hn_, ##__VA_ARGS__, 0L, 0L, 0L, 0L, 0L, 0L)); })
+#define host_sys_e(nr, ...) ({ long hn_ = (long) (nr); host_ret(host_arg_(hn_, ##__VA_ARGS__, 0L, 0L, 0L, 0L, 0L, 0L)); })   /* a kernel number, not a HOP_: this layer's own calls */
 #define host_arg_(nr, a, b, c, d, e, f, ...) host_raw((nr), (long) (a), (long) (b), (long) (c), (long) (d), (long) (e), (long) (f))
 
 #ifndef PEMU_UNIT_TEST_LIBC
@@ -113,8 +128,8 @@ static inline int host_lstat(const char *path, struct stat *st) { return host_fs
 static inline int host_fstat(int fd, struct stat *st) { return (int) host_sys_e(SYS_fstat, (long) fd, (long) st); }
 
 /* ---- processes and threads.  fork() and pthread_create() are host/rt/rt_core.h's own (libc names, no libc): the callers rely on its atfork handlers and TLS setup. */
-static inline pid_t host_fork(void) { __atomic_fetch_add(&g_host_cnt[HK_FORK], 1UL, __ATOMIC_RELAXED); return fork(); }
-static inline pid_t host_waitpid(pid_t pid, int *st, int opt) { __atomic_fetch_add(&g_host_cnt[HK_WAIT], 1UL, __ATOMIC_RELAXED); return (pid_t) host_ret(host_raw(SYS_wait4, pid, (long) st, opt, 0, 0, 0)); }
+static inline pid_t host_fork(void) { __atomic_fetch_add(&g_host_cnt[HK_FORK], 1UL, __ATOMIC_RELAXED); pid_t p = fork(); if (p == 0) host_stats_reset(); return p; }
+static inline pid_t host_waitpid(pid_t pid, int *st, int opt) { return (pid_t) host_ret(host_raw(SYS_wait4, pid, (long) st, opt, 0, 0, 0)); }
 static inline int host_thread_create(pthread_t *th, const pthread_attr_t *at, void *(*fn)(void *), void *arg) {
     __atomic_fetch_add(&g_host_cnt[HK_THREAD], 1UL, __ATOMIC_RELAXED); return pthread_create(th, at, fn, arg);
 }
@@ -125,7 +140,7 @@ static inline void host_thread_exit(void) { pthread_exit(NULL); }
 static inline pid_t host_getpid(void) { return (pid_t) host_sys_e(SYS_getpid); }
 static inline int host_kill(pid_t pid, int sig) { return (int) host_sys_e(SYS_kill, (long) pid, (long) sig); }
 static inline int host_raise(int sig) { return (int) host_sys_e(SYS_tgkill, host_raw(SYS_getpid, 0, 0, 0, 0, 0, 0), host_raw(SYS_gettid, 0, 0, 0, 0, 0, 0), (long) sig); }
-static inline __attribute__((noreturn)) void host_exit(int code) { host_count(SYS_exit_group); for (;;) host_raw(SYS_exit_group, code, 0, 0, 0, 0, 0); }
+static inline __attribute__((noreturn)) void host_exit(int code) { for (;;) host_raw(SYS_exit_group, code, 0, 0, 0, 0, 0); }
 static inline int host_mkdir(const char *path, mode_t mode) { return (int) host_sys_e(SYS_mkdirat, (long) AT_FDCWD, (long) path, (long) mode); }
 static inline int host_unlink(const char *path) { return (int) host_sys_e(SYS_unlinkat, (long) AT_FDCWD, (long) path, 0L); }
 static inline int host_rmdir(const char *path) { return (int) host_sys_e(SYS_unlinkat, (long) AT_FDCWD, (long) path, (long) AT_REMOVEDIR); }
@@ -149,6 +164,11 @@ static const char *host_nr_name(long nr) {
     HN(readlinkat) HN(unlinkat) HN(mkdirat) HN(faccessat) HN(newfstatat) HN(statx) HN(clock_gettime) HN(getrandom)
     HN(memfd_create) HN(socket) HN(connect) HN(sendto) HN(recvfrom) HN(prlimit64) HN(sched_yield) HN(ppoll) HN(openat2)
     HN(getdents64) HN(set_tid_address) HN(process_vm_readv) HN(fstat) HN(renameat2)
+    HN(ftruncate) HN(flock) HN(fsync) HN(fchmod) HN(fchmodat) HN(fchownat) HN(truncate) HN(symlinkat) HN(mknodat) HN(nanosleep) HN(prctl)
+    HN(sigaltstack) HN(rt_sigreturn) HN(sched_getaffinity) HN(getppid) HN(getsid) HN(setsid) HN(getpgid) HN(setpgid) HN(umask) HN(utimensat)
+    HN(getgid) HN(geteuid) HN(getegid) HN(getgroups) HN(exit) HN(fallocate) HN(copy_file_range) HN(pwritev) HN(preadv) HN(close_range) HN(dup) HN(epoll_create1) HN(epoll_ctl) HN(epoll_pwait)
+    HN(eventfd2) HN(timerfd_create) HN(accept4) HN(bind) HN(listen) HN(setsockopt) HN(getsockopt) HN(getsockname) HN(socketpair) HN(shutdown)
+    HN(sendmsg) HN(recvmsg) HN(unshare) HN(setns) HN(uname) HN(sysinfo) HN(getrlimit) HN(setrlimit) HN(rt_sigtimedwait) HN(rt_sigsuspend)
 #ifdef SYS_open
     HN(open) HN(stat) HN(lstat) HN(access) HN(pipe) HN(dup2) HN(readlink) HN(unlink) HN(mkdir) HN(poll) HN(arch_prctl)
 #endif
@@ -159,15 +179,14 @@ static const char *host_nr_name(long nr) {
 static void host_stats_dump(void) {
     const char *sp = getenv("PEMU_HOST_STATS");
     if (!sp || !sp[0]) return;
-    char buf[4096]; size_t o = 0; unsigned long total = 0, kinds = 0;
-    for (int i = 0; i < HK_N; i++) { unsigned long n = __atomic_load_n(&g_host_cnt[i], __ATOMIC_RELAXED); total += n; kinds += n != 0; }
+    char buf[4096]; size_t o = 0; unsigned long total = 0, kinds = 0, cnt[HK_N];
+    for (int i = 0; i < HK_N; i++) { unsigned long n = __atomic_exchange_n(&g_host_cnt[i], 0UL, __ATOMIC_RELAXED); cnt[i] = n; total += n; kinds += n != 0; }   /* take and zero: a dump is "since the last dump" */
     o += (size_t) snprintf(buf + o, sizeof buf - o, "pemu host: %lu calls into the host kernel, %lu kinds\n", total, kinds);
     for (int i = 0; i < HK_N && o + 80 < sizeof buf; i++) {
-        unsigned long n = __atomic_load_n(&g_host_cnt[i], __ATOMIC_RELAXED);
+        unsigned long n = cnt[i];
         if (!n) continue;
         if (i == HK_BIG) o += (size_t) snprintf(buf + o, sizeof buf - o, "pemu host: %8lu x  (syscall number >= %d)\n", n, HOST_NR_MAX);
         else if (i == HK_FORK) o += (size_t) snprintf(buf + o, sizeof buf - o, "pemu host: %8lu x  fork()\n", n);
-        else if (i == HK_WAIT) o += (size_t) snprintf(buf + o, sizeof buf - o, "pemu host: %8lu x  waitpid()\n", n);
         else if (i == HK_THREAD) o += (size_t) snprintf(buf + o, sizeof buf - o, "pemu host: %8lu x  thread create\n", n);
         else o += (size_t) snprintf(buf + o, sizeof buf - o, "pemu host: %8lu x  %s (%d)\n", n, host_nr_name(i), i);
     }
@@ -180,4 +199,7 @@ static void host_stats_dump(void) {
     ssize_t w = host_write(fd, buf, o); (void) w;
     if (fd != 2) host_close(fd);
 }
+/* before an execve that replaces this image (the counters live in its memory): count the execve itself, then print what this image did.  A failed
+ * exec leaves the counters at zero, so the next dump is only what happens afterwards. */
+static inline void host_stats_exec(void) { host_count(SYS_execve); host_stats_dump(); }
 #endif /* PEMU_HOST_H */
