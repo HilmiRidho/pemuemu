@@ -337,7 +337,10 @@ static long aud_ioctl_pcm(struct aud_dev *d, uint32_t cmd, long arg) {
         *(uint64_t*) (b + 72) = d->appl; *(uint64_t*) (b + 80) = d->availmin; return 0; }
     case 0x4140: if (d->st == AS_OPEN) return -EBADFD; d->st = AS_PREPARED; d->appl = 0; d->acc = 0; d->dl = 0; return 0;   /* PREPARE */
     case 0x4141: if (d->st == AS_OPEN) return -EBADFD; d->appl = 0; d->dl = 0; return 0;             /* RESET */
-    case 0x4142: if (d->st != AS_PREPARED) return -EBADFD; d->st = AS_RUNNING; if (d->kind == AUD_CAP) d->dl = aud_mono(); return 0;  /* START (capture: frames arrive from now on) */
+    case 0x4142: if (d->st != AS_PREPARED) return -EBADFD;                                 /* START (capture: frames arrive from now on) */
+        if (d->kind == AUD_PCM && d->appl == 0) return 0;      /* playback started on an empty buffer: a RUNNING stream with nothing queued reads to alsa-lib as an underrun (avail == buffer_size >= stop_threshold,
+                                                                * so it issues XRUN and returns -EPIPE, "underrun occurred"). It stays PREPARED; the first write starts the clock (aud_frames) */
+        d->st = AS_RUNNING; if (d->kind == AUD_CAP) d->dl = aud_mono(); return 0;
     case 0x4143: if (d->st == AS_OPEN) return -EBADFD; d->st = AS_SETUP; d->dl = 0; return 0;   /* DROP */
     case 0x4144: {                                                                        /* DRAIN: wait for what is queued */
         if (d->st == AS_OPEN) return -EBADFD;
