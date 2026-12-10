@@ -1,0 +1,44 @@
+query blind=0
+h1.result=0
+h1.size=48
+nreq=65
+nreg=38
+feat=180223
+setup=262143
+enter=255
+sqe=127
+nq=4
+tail zero=1
+h2.result=0
+scq.hdr=320
+scq.al=64
+h3.result=-95
+h3.size=0
+query nr!=0=-22
+size0 entry=0
+size0.result=-22
+size>page=-7
+resv.result=-22
+zcrx q=0
+zcrx.result=-95
+op38=-22
+op39 badfd=-22
+blind restrictions=-22
+blind bad fd op35 null=0
+setup1>=0=1
+setup2>=0=1
+send_msg_ring=0
+enter getevents=0
+msg to non-ring fd(stdout)=-77
+msg to bad fd=-9
+msg sqe flags=-22
+msg wrong opcode=-22
+msg SEND_FD=-22
+msg CQE_SKIP on data=-22
+msg file_index w/o PASS=-22
+msg PASS=0
+msg nr=2=-22
+ring-bound query=0
+ring-bound send_msg_ring=-22
+ring-bound zcrx_ifq=-22
+ring-bound zcrx_ctrl=-95

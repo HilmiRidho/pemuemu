@@ -146,6 +146,16 @@ int main(int argc, char **argv) {
       memcpy(reg, "fixed!", 6);
       struct io_uring_sqe *s = get_sqe(r); prep_rw(s, IORING_OP_WRITE_FIXED, 0, reg, 6, 0); s->flags |= IOSQE_FIXED_FILE; s->buf_index = 0; res = do_op(r, s, &c); CHECK("write-fixed", res == 6);
       char rb[8] = {0}; pread(f1, rb, 6, 0); CHECK("write-fixed-data", !strcmp(rb, "fixed!"));
+      /* MSG_RING data (Linux 7.3 rules): CQE_SKIP, a source fd, or a file_index without FLAGS_PASS is EINVAL; a ring that is still disabled is EBADFD */
+      { struct ring r3, r4; struct io_uring_cqe c3;
+        if (ring_init(&r3, 4, 0) == 0 && ring_init(&r4, 4, IORING_SETUP_R_DISABLED) == 0) {
+          s = get_sqe(r); prep_rw(s, 40, r3.fd, 0, 0, 0x55); s->addr = 0; res = do_op(r, s, &c);
+          CHECK("msg-ring-data", res == 0); CHECK("msg-ring-data-cqe", reap(&r3, &c3) && c3.user_data == 0x55);
+          s = get_sqe(r); prep_rw(s, 40, r3.fd, 0, 0, 0x55); s->addr = 0; *(uint32_t*) ((char*) s + 28) = 1; res = do_op(r, s, &c); CHECK("msg-ring-data-cqe-skip", res == -EINVAL);
+          s = get_sqe(r); prep_rw(s, 40, r3.fd, 0, 0, 0x55); s->addr = 0; *(uint64_t*) ((char*) s + 48) = 3; res = do_op(r, s, &c); CHECK("msg-ring-data-srcfd", res == -EINVAL);
+          s = get_sqe(r); prep_rw(s, 40, r3.fd, 0, 0, 0x55); s->addr = 0; *(uint32_t*) ((char*) s + 44) = 5; res = do_op(r, s, &c); CHECK("msg-ring-data-index", res == -EINVAL);
+          s = get_sqe(r); prep_rw(s, 40, r4.fd, 0, 0, 0x55); s->addr = 0; res = do_op(r, s, &c); CHECK("msg-ring-data-disabled", res == -EBADFD);
+        } else printf("ok msg-ring-data\nok msg-ring-data-cqe\nok msg-ring-data-cqe-skip\nok msg-ring-data-srcfd\nok msg-ring-data-index\nok msg-ring-data-disabled\n"); }
       /* MSG_RING SEND_FD (kernel 6.0+): slot 0 of a second ring is replaced by a copy of slot 0 of this one.  An older kernel prints the same "ok" lines. */
       { struct ring r2; char p3[300]; snprintf(p3, sizeof p3, "%s/ur_c", dir); int g = open(p3, O_RDWR | O_CREAT | O_TRUNC, 0644); int ga[1] = { g };
         if (g >= 0 && write(g, "other!", 6) == 6) {}

@@ -81,6 +81,10 @@
 #define UR_FEAT_REG_REG_RING (1u << 13)
 #define UR_FEAT_MIN_TIMEOUT (1u << 15)
 #define UR_FEAT_NO_IOWAIT (1u << 17)
+/* IORING_FEAT_* this emulation reports: setup, and IORING_REGISTER_QUERY.  Not implemented: RECVSEND_BUNDLE (bit 14), RW_ATTR (bit 16) */
+#define UR_FEATURES (UR_FEAT_SINGLE_MMAP | UR_FEAT_NODROP | UR_FEAT_SUBMIT_STABLE | UR_FEAT_RW_CUR_POS | UR_FEAT_CUR_PERSONALITY | UR_FEAT_FAST_POLL | UR_FEAT_POLL_32BITS \
+             | UR_FEAT_SQPOLL_NONFIXED | UR_FEAT_EXT_ARG | UR_FEAT_NATIVE_WORKERS | UR_FEAT_RSRC_TAGS | UR_FEAT_CQE_SKIP | UR_FEAT_LINKED_FILE | UR_FEAT_REG_REG_RING \
+             | UR_FEAT_MIN_TIMEOUT | UR_FEAT_NO_IOWAIT)
 
 #define UR_ENTER_GETEVENTS (1u << 0)
 #define UR_ENTER_SQ_WAKEUP (1u << 1)
@@ -229,9 +233,14 @@
 #define UR_NAPI_BUSY_MAX 10000                      /* busy_poll_to is kept at 10 ms at most, like the kernel's */
 #define UR_REG_CLOCK 29
 #define UR_REG_CLONE_BUFFERS 30
+#define UR_REG_SEND_MSG_RING 31
+#define UR_REG_ZCRX_IFQ 32
 #define UR_REG_RESIZE_RINGS 33
+#define UR_REG_MEM_REGION 34
+#define UR_REG_QUERY 35
+#define UR_REG_ZCRX_CTRL 36
 #define UR_REG_BPF_FILTER 37
-#define UR_REG_LAST 40
+#define UR_REG_LAST 38                                /* IORING_REGISTER_LAST of Linux 7.3: a higher opcode is EINVAL */
 #define UR_REG_USE_REGISTERED_RING (1u << 31)
 
 #define UR_TIMEOUT_ABS (1u << 0)
@@ -763,9 +772,7 @@ static long ur_setup(u32 entries, u8 *pp) {
     r->next_id = 1;
     r->napi_mode = UR_NAPI_INACTIVE;
 
-    u32 feat = UR_FEAT_SINGLE_MMAP | UR_FEAT_NODROP | UR_FEAT_SUBMIT_STABLE | UR_FEAT_RW_CUR_POS | UR_FEAT_CUR_PERSONALITY | UR_FEAT_FAST_POLL | UR_FEAT_POLL_32BITS
-             | UR_FEAT_SQPOLL_NONFIXED | UR_FEAT_EXT_ARG | UR_FEAT_NATIVE_WORKERS | UR_FEAT_RSRC_TAGS | UR_FEAT_CQE_SKIP | UR_FEAT_LINKED_FILE | UR_FEAT_REG_REG_RING
-             | UR_FEAT_MIN_TIMEOUT | UR_FEAT_NO_IOWAIT;
+    u32 feat = UR_FEATURES;
     memset(pp, 0, 120);
     *(u32*) (pp + 0) = sqn; *(u32*) (pp + 4) = cqn; *(u32*) (pp + 8) = flags; *(u32*) (pp + 20) = feat;
     ur_offsets(pp, flags, arr_off);
@@ -1365,10 +1372,13 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
             if (t != r) { ur_evsignal(t); ur_unlock(t); }
             RET(e);
         }
+        /* IORING_MSG_DATA, as Linux 7.3 checks it: no source fd, no CQE_SKIP, a file_index only as the CQE flags (FLAGS_PASS) */
+        if ((u32) QADDR3(q) || (mfl & ~2u) || (!(mfl & 2) && QFIDX(q))) RET(-EINVAL);
         u32 cfl = (mfl & 2 /* IORING_MSG_RING_FLAGS_PASS */) ? QFIDX(q) : 0;
         if (t == r) { ur_put(r, off, (s32) len, cfl); RET(0); }
         if (!ur_trylock(t)) RET(-EAGAIN);
-        if (!(mfl & 1 /* IORING_MSG_RING_CQE_SKIP */)) ur_put(t, off, (s32) len, cfl);
+        if ((t->flags & UR_SETUP_R_DISABLED) && !t->enabled) { ur_unlock(t); RET(-EBADFD); }     /* the target ring is not enabled yet */
+        ur_put(t, off, (s32) len, cfl);
         ur_evsignal(t); ur_unlock(t);
         RET(0);
     }
@@ -1960,6 +1970,89 @@ static long ur_napi_unregister(struct ur *r, u64 arg, u32 nr) {
     return 0;
 }
 
+/* ---- IORING_REGISTER_QUERY (uapi/linux/io_uring/query.h) and the "blind" opcodes ----
+ * With fd == -1 the kernel takes no ring: SEND_MSG_RING, QUERY, and the task-wide RESTRICTIONS / BPF_FILTER (these two are not emulated: EINVAL).
+ * QUERY is a chain of struct io_uring_query_hdr { next_entry, query_data, query_op, size, result, resv[3] } (40 bytes); each entry is answered in place:
+ * `result` gets the error of that entry, `size` the bytes written, the rest of the guest's buffer (up to its own `size`) is zeroed. */
+#define UR_QUERY_OPCODES 0
+#define UR_QUERY_ZCRX 1
+#define UR_QUERY_SCQ 2
+#define UR_QUERY_ZCRX_EVENT 3
+#define UR_QUERY_MAX 4                                /* __IO_URING_QUERY_MAX */
+#define UR_QHDR 40u
+#define UR_QDATA 48u                                  /* sizeof(union io_query_data) */
+#define UR_QENTRIES 1000
+static long ur_query(u64 arg, u32 nr) {
+    u8 dat[UR_QDATA]; long e; int cnt = 0;
+    if (nr) return -EINVAL;
+    memset(dat, 0, sizeof dat);
+    for (u64 uhdr = arg; uhdr; ) {
+        u8 h[UR_QHDR];
+        if ((e = ur_gin(h, uhdr, sizeof h)) < 0) return e;
+        u64 next = *(u64*) h, udata = *(u64*) (h + 8); u32 qop = *(u32*) (h + 16), usize = *(u32*) (h + 20);
+        if (usize > UR_PAGE) return -E2BIG;
+        u32 hsz = usize < UR_QDATA ? usize : UR_QDATA; long ret = -EINVAL; u32 rsz = 0;
+        if (qop >= UR_QUERY_MAX) ret = -EOPNOTSUPP;
+        else if (*(s32*) (h + 24) || *(u32*) (h + 28) || *(u32*) (h + 32) || *(u32*) (h + 36) || !hsz) ret = -EINVAL;
+        else {
+            if ((e = ur_gin(dat, udata, hsz)) < 0) return e;
+            switch (qop) {
+            case UR_QUERY_OPCODES:                                       /* struct io_uring_query_opcode */
+                *(u32*) (dat + 0) = UR_OP_LAST; *(u32*) (dat + 4) = UR_REG_LAST;
+                *(u64*) (dat + 8) = UR_FEATURES; *(u64*) (dat + 16) = UR_SETUP_ALL & ~UR_SETUP_UNSUPPORTED;
+                *(u64*) (dat + 24) = UR_ENTER_ALL; *(u64*) (dat + 32) = UR_SQE_ALL;
+                *(u32*) (dat + 40) = UR_QUERY_MAX; *(u32*) (dat + 44) = 0;
+                rsz = 48; ret = 0; break;
+            case UR_QUERY_SCQ:                                           /* struct io_uring_query_scq */
+                *(u64*) (dat + 0) = UR_RING_CQES; *(u64*) (dat + 8) = 64;
+                rsz = 16; ret = 0; break;
+            default: ret = -EOPNOTSUPP; break;                           /* ZCRX, ZCRX_EVENT: no receive queue of a network card here */
+            }
+        }
+        u32 osz = usize < rsz ? usize : rsz;
+        *(s32*) (h + 24) = (s32) ret; *(u32*) (h + 20) = osz;
+        if (usize) {
+            u8 *ob = calloc(1, usize); if (!ob) return -ENOMEM;
+            memcpy(ob, dat, osz); e = ur_gout(udata, ob, usize); free(ob);
+            if (e < 0) return e;
+        }
+        if ((e = ur_gout(uhdr, h, sizeof h)) < 0) return e;
+        uhdr = next;
+        if (++cnt >= UR_QENTRIES) return -ERANGE;                        /* a cycle in the chain */
+    }
+    return 0;
+}
+
+/* IORING_REGISTER_SEND_MSG_RING: one IORING_OP_MSG_RING SQE (64 bytes, no SQE flags) sent to the ring in sqe->fd without a ring of one's own.
+ * Only IORING_MSG_DATA makes sense (SEND_FD needs a source ring), and the data command takes no src_fd and no CQE_SKIP. */
+static long ur_send_msg_ring(u64 arg, u32 nr) {
+    u8 s[64]; long e;
+    if (!arg || nr != 1) return -EINVAL;
+    if ((e = ur_gin(s, arg, sizeof s)) < 0) return e;
+    if (s[1] || s[0] != UR_OP_MSG_RING) return -EINVAL;
+    if (*(u16*) (s + 40) || *(u16*) (s + 42)) return -EINVAL;           /* buf_index, personality */
+    s32 fd = *(s32*) (s + 4); u64 ud = *(u64*) (s + 8); u32 len = *(u32*) (s + 24), fl = *(u32*) (s + 28);
+    u32 cmd = (u32) *(u64*) (s + 16), srcfd = (u32) *(u64*) (s + 48), dst = *(u32*) (s + 44);
+    if (fl & ~3u) return -EINVAL;
+    if (cmd != 0) return -EINVAL;
+    struct ur *t = ur_find(fd, 0);
+    if (!t) { struct stat st; return (fd >= 0 && hs(HOP_fstat, fd, (long) &st, 0, 0, 0, 0) == 0) ? -EBADFD : -EBADF; }   /* a descriptor, but not a ring */
+    if (srcfd || (fl & ~2u)) return -EINVAL;
+    if (!(fl & 2u) && dst) return -EINVAL;                              /* a file_index is the CQE flags only with FLAGS_PASS */
+    ur_lock(t);
+    if ((t->flags & UR_SETUP_R_DISABLED) && !t->enabled) { ur_unlock(t); return -EBADFD; }
+    ur_put(t, ud, (s32) len, (fl & 2u) ? dst : 0);
+    ur_evsignal(t); ur_unlock(t);
+    return 0;
+}
+static long ur_register_blind(u32 op, u64 arg, u32 nr) {
+    switch (op) {
+    case UR_REG_SEND_MSG_RING: return ur_send_msg_ring(arg, nr);
+    case UR_REG_QUERY: return ur_query(arg, nr);
+    }
+    return -EINVAL;
+}
+
 static long ur_register_op(struct ur *r, u32 op, u64 arg, u32 nr) {
     long e;
     if (r->restricted && op != UR_REG_ENABLE_RINGS ? !(r->rs_reg[op >> 5] >> (op & 31) & 1) : 0) return -EACCES;
@@ -2021,6 +2114,9 @@ static long ur_register_op(struct ur *r, u32 op, u64 arg, u32 nr) {
         return 0;
     case UR_REG_RESIZE_RINGS: return ur_resize(r, arg, nr);
     case UR_REG_BPF_FILTER: return ur_reg_bpf(r, arg, nr);
+    case UR_REG_QUERY: return ur_query(arg, nr);
+    case UR_REG_ZCRX_IFQ: return (!arg || nr != 1) ? -EINVAL : -EOPNOTSUPP;    /* zero-copy receive needs a hardware receive queue: as a kernel built without it */
+    case UR_REG_ZCRX_CTRL: return nr ? -EINVAL : -EOPNOTSUPP;
     case UR_REG_IOWQ_AFF: return (!arg || !nr) ? -EINVAL : 0;           /* workers are short-lived: nothing to pin */
     case UR_UNREG_IOWQ_AFF: return (arg || nr) ? -EINVAL : 0;
     case UR_REG_IOWQ_MAX_WORKERS: {
@@ -2064,16 +2160,17 @@ static long ur_register_op(struct ur *r, u32 op, u64 arg, u32 nr) {
         if (c[0] != 1 && c[0] != 7) return -EINVAL;                   /* CLOCK_MONOTONIC, CLOCK_BOOTTIME */
         r->clock = (int) c[0]; return 0; }
     }
-    return -EINVAL;                                                   /* CLONE_BUFFERS, memory regions, zcrx ... : an opcode this kernel does not have */
+    return -EINVAL;                                                   /* CLONE_BUFFERS, MEM_REGION (registered wait arguments) and SEND_MSG_RING (blind only): not available on a ring here */
 }
 
 static long ur_register(u64 fd, u64 opcode, u64 arg, u64 nr) {
     int viareg = !!(opcode & UR_REG_USE_REGISTERED_RING);
     u32 op = (u32) opcode & ~UR_REG_USE_REGISTERED_RING;
     if (opcode >> 32) return -EINVAL;
+    if (op >= UR_REG_LAST) return -EINVAL;
+    if ((u32) fd == ~0u) return ur_register_blind(op, arg, (u32) nr);       /* fd == -1: no ring (Linux 7.1+) */
     struct ur *r = ur_find((long) (int) fd, viareg);
     if (!r) return -EBADF;
-    if (op >= UR_REG_LAST) return -EINVAL;
     ur_lock(r);
     long ret = ur_register_op(r, op, arg, (u32) nr);
     ur_unlock(r);

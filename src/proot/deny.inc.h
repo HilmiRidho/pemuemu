@@ -47,6 +47,8 @@ static const struct core_deny deny_tab[] = {
     { "landlock_restrict_self", 446,  PEMU_DN_ALWAYS },
     { "statmount",              457,  PEMU_DN_ALWAYS },         /* reports the HOST mount table, not pemu's bind table */
     { "listmount",              458,  PEMU_DN_ALWAYS },         /* lists the HOST mounts, not pemu's bind table */
+    { "listns",                 470,  PEMU_DN_ALWAYS },         /* Linux 6.18+: lists the HOST's namespaces (mount / pid / net ...), which pemu does not model */
+    { "fchroot",                472,  PEMU_DN_ALWAYS },         /* Linux 7.0+: chroot by fd would move the emulator's own root, not the guest's (chroot(2) is emulated, see mount.inc.h) */
     { "keyctl",                 250,  PEMU_DN_ALWAYS },         /* the host's session / user keyrings are shared with every process of this user */
     { "add_key",                248,  PEMU_DN_ALWAYS },         /* same keyrings as keyctl */
     { "request_key",            249,  PEMU_DN_ALWAYS },         /* same keyrings as keyctl */

@@ -102,6 +102,7 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 - System V IPC and POSIX shared memory work without host support (Android included): `/dev/shm` is a per-session directory, and `shm*`, `sem*`, `msg*` have their own key space per session.
   Temporary files go to `$PEMU_TMPDIR`, else `~/.pemu/tmp`; on flash storage prefer a tmpfs.
 - `io_uring` is emulated by pemu (`src/guest/x86_64/linux/uring.inc.h`), never by the host kernel. Not implemented (reported like a kernel without the feature): zero-copy receive (it takes a hardware receive queue of a network card), `URING_CMD` on other files than sockets (NVMe passthrough) and socket TX timestamps, task-wide BPF filters, `CQE_MIXED` / `SQE_MIXED`. NAPI registration (`IORING_REGISTER_NAPI`) keeps the settings and static ids the way the kernel answers them. The helper threads of the emulation show up in `/proc/<pid>/task`.
+- Guest kernel ABI: syscall numbers and `io_uring` opcodes follow Linux 7.3.6. `IORING_REGISTER_QUERY` and `IORING_REGISTER_SEND_MSG_RING` also work without a ring (`fd == -1`), as in the kernel; the task-wide `RESTRICTIONS` / `BPF_FILTER` of that form, `MEM_REGION` (registered wait arguments) and `CLONE_BUFFERS` answer `EINVAL`, zero-copy receive (`ZCRX_*`) answers `EOPNOTSUPP`. `listns` and `fchroot` are refused (`EPERM`); `mseal`, `setxattrat`, `getxattrat`, `listxattrat`, `removexattrat`, `file_getattr`, `file_setattr` and `rseq_slice_yield` are not implemented and answer `ENOSYS` (programs fall back to the older calls).
 
 ## PID namespaces
 

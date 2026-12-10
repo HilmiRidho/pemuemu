@@ -1,7 +1,7 @@
 #!/bin/sh
 # The shared refusal table (src/proot/deny.inc.h) as seen by an x86_64 guest under `pemu`.
 # ptrace, setns, unshare(CLONE_NEW*), open_by_handle_at and the new mount API (open_tree, move_mount, fsopen, fsconfig, fsmount, fspick,
-# mount_setattr, open_tree_attr) are EPERM; name_to_handle_at resolves its path in the rootfs.  Every call in tests/guests/deny_guest.c is harmless
+# mount_setattr, open_tree_attr), listns and fchroot are EPERM; name_to_handle_at resolves its path in the rootfs.  Every call in tests/guests/deny_guest.c is harmless
 # on its own (paths that cannot exist, invalid fds), so a broken policy fails the test instead of touching this machine.
 # Run twice per guest: without a rootfs (name_to_handle_at passes through to the host) and inside one.  Needs clang + lld, x86_64 host.
 # usage: tests/integration/deny.sh [BUILD_DIR]

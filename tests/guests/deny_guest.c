@@ -15,7 +15,7 @@ static i64 sc(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
 /* the new mount API has the same numbers on every architecture */
 enum { S_open_tree = 428, S_move_mount = 429, S_fsopen = 430, S_fsconfig = 431, S_fsmount = 432, S_fspick = 433, S_mount_setattr = 442, S_open_tree_attr = 467,
        S_quotactl_fd = 443, S_lsm_set_self_attr = 460, S_process_madvise = 440,
-       S_pidfd_getfd = 438, S_landlock_create_ruleset = 444, S_landlock_add_rule = 445, S_landlock_restrict_self = 446, S_statmount = 457, S_listmount = 458 };
+       S_pidfd_getfd = 438, S_landlock_create_ruleset = 444, S_landlock_add_rule = 445, S_landlock_restrict_self = 446, S_statmount = 457, S_listmount = 458, S_listns = 470, S_fchroot = 472 };
 #define AT_FDCWD (-100)
 #define NOPE "/pemu-deny-test-does-not-exist"
 #define ONLY_IN_ROOTFS "/pemu-deny-test-only-in-rootfs"      /* tests/integration/deny.sh creates it in the rootfs only */
@@ -65,6 +65,8 @@ void _start(void) {
     res("landlock_restrict_self", sc(S_landlock_restrict_self, -1, 0, 0, 0, 0, 0));
     res("statmount", sc(S_statmount, 0, 0, 0, 0, 0, 0));
     res("listmount", sc(S_listmount, 0, 0, 0, 0, 0, 0));
+    res("listns", sc(S_listns, 0, 0, 0, 0, 0, 0));
+    res("fchroot", sc(S_fchroot, -1, 0, 0, 0, 0, 0));       /* a bad fd: harmless even if the policy were missing */
     res("keyctl", sc(S_keyctl, 0x7fffffff, 0, 0, 0, 0, 0));
     res("add_key", sc(S_add_key, 0, 0, 0, 0, 0, 0));
     res("request_key", sc(S_request_key, 0, 0, 0, 0, 0, 0));

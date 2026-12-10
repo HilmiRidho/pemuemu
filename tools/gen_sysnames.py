@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Regenerate src/guest/x86_64/linux/sysnames.inc.h (x86_64 syscall number -> name, for the .pemu/pemu.log messages).
 Needs the kernel UAPI headers of the build machine (linux-libc-dev); the generated file is checked in, so a normal build does not run this.
-usage: python3 tools/gen_sysnames.py            (from anywhere)"""
+usage: python3 tools/gen_sysnames.py [OUT]                     (names from the headers of the build machine)
+       python3 tools/gen_sysnames.py --tbl FILE [OUT]          (names from a kernel's arch/x86/entry/syscalls/syscall_64.tbl, e.g. linux-7.3.6)"""
 import re, sys, os
 
 def parse(path, rx):
@@ -20,9 +21,21 @@ def emit(out, tab):
         for n in sorted(tab): f.write('    [%d] = "%s",\n' % (n, tab[n]))
         f.write("};\n#define PEMU_NSYSNAMES %d\n" % top)
 
+def parse_tbl(path):
+    """syscall_64.tbl: <nr> <abi> <name> [entry]; x32 rows (512..547) are not the x86_64 ABI"""
+    d = {}
+    for line in open(path):
+        f = line.split("#")[0].split()
+        if len(f) >= 3 and f[1] in ("common", "64") and f[0].isdigit(): d[int(f[0])] = f[2]
+    return d
+
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+args = sys.argv[1:]
 x86 = None
-for p in ("/usr/include/x86_64-linux-gnu/asm/unistd_64.h", "/usr/include/asm/unistd_64.h"):
+if args[:1] == ["--tbl"]:
+    if len(args) < 2: sys.exit("--tbl needs a file")
+    x86 = parse_tbl(args[1]); args = args[2:]
+for p in ()if x86 else ("/usr/include/x86_64-linux-gnu/asm/unistd_64.h", "/usr/include/asm/unistd_64.h"):
     if os.path.exists(p): x86 = parse(p, r"#define __NR_(\w+)\s+(\d+)"); break
 if not x86: sys.exit("kernel headers not found")
-emit(sys.argv[1] if len(sys.argv) > 1 else os.path.join(root, "src", "linux", "sysnames.inc.h"), x86)
+emit(args[0] if args else os.path.join(root, "src", "guest", "x86_64", "linux", "sysnames.inc.h"), x86)
