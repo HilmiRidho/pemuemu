@@ -97,14 +97,11 @@ public class PemuService extends Service {
         } catch (Throwable ignored) { }
 
         // shell config (prompt, startup output)
-        try {
-            java.io.InputStream in = ctx.getAssets().open("bashrc");
-            java.io.FileOutputStream out = new java.io.FileOutputStream(bashRc);
+        try (java.io.InputStream in = ctx.getAssets().open("bashrc");
+             java.io.FileOutputStream out = new java.io.FileOutputStream(bashRc)) {
             byte[] buf = new byte[4096];
             int n;
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-            out.close();
-            in.close();
         } catch (Throwable t) {
             Log.e("pemuemu", "cannot write bashrc", t);
         }

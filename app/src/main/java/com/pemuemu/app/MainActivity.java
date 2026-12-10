@@ -166,7 +166,9 @@ public class MainActivity extends Activity implements TerminalViewClient {
     void pasteFromClipboard() {
         ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (cm == null || !cm.hasPrimaryClip()) return;
-        CharSequence text = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+        ClipData clip = cm.getPrimaryClip();
+        if (clip == null || clip.getItemCount() == 0) return;
+        CharSequence text = clip.getItemAt(0).coerceToText(this);
         TerminalSession cur = terminalView.getCurrentSession();
         if (text != null && text.length() > 0 && cur != null && cur.getEmulator() != null) {
             cur.getEmulator().paste(text.toString());

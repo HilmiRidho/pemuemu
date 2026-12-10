@@ -136,12 +136,14 @@ public class MainActivity extends Activity {
         lorieView.requestFocus();
         lastServerHeartbeat = lastWatchdogRun = SystemClock.uptimeMillis();
         handler.postDelayed(watchdog, WATCHDOG_INTERVAL_MS);
+        tryConnect();           // picks the retry loop up again (onPause stopped it); returns at once when connected
     }
 
     @Override
     protected void onPause() {
         lorieView.setKeyboardVisible(false);
         handler.removeCallbacks(watchdog);
+        handler.removeCallbacks(connectRetry);      // no 250 ms polling for a missing server while the screen is in the background
         noServerSignal.setVisibility(View.GONE);
         super.onPause();
     }
