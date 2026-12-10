@@ -165,6 +165,7 @@ The log is always on, rotates at 8 MiB (`pemu.log.1`) and records requests pemu 
 | `PEMU_FETCH_EXTERNAL=1` | downloads (`pemu install`) use curl / wget only, not pemu's built-in client (used by the tests) |
 | `PEMU_JIT=0` | disable the JIT |
 | `PEMU_JIT_CACHE=/abs/dir` | keep translated code between runs (off by default) |
+| `PEMU_JIT_OPT=MASK` | turn optional JIT translations on or off (bit mask, for debugging; what is off runs in the interpreter) |
 | `PEMU_STRACE=1`, `PEMU_STRACE_FILE=/path` | trace syscalls (to stderr / appended to a file) |
 | `PEMU_SET_ENV=A=1,B=2` | extra guest environment |
 | `PEMU_SECURE_OPEN=0\|1` | race-free opens via `openat2` (default on, except Android) |
@@ -175,10 +176,6 @@ The log is always on, rotates at 8 MiB (`pemu.log.1`) and records requests pemu 
 | `PEMU_FUSE_CACHE_MAX=N` | FUSE cache limit per mount (MiB, or a number with `k`/`m`/`g`; default 1024; `0` = unlimited) |
 | `PEMU_FUSE_TIMEOUT=S` | seconds one FUSE request may take (default 60) |
 | `PEMU_FUSE_EVICT_GRACE=S` | files used in the last S seconds are not evicted from the FUSE cache (default 5) |
-| `PEMU_VCPUS=N` | number of virtual CPUs the guest sees through `sched_getaffinity` and `getcpu`, 1 to 64 (default 4) |
-| `PEMU_VRAM_MB=N` | RAM the guest sees in `sysinfo`, in MiB (default 2048) |
-| `PEMU_HOSTNAME=NAME`, `PEMU_DOMAINNAME=NAME` | node and domain name the guest starts with (up to 64 bytes; default: the host's). `sethostname` still changes them for the session |
-| `PEMU_HOST_SYS=1` | answer `uname`, `sysinfo`, `sched_{get,set}affinity`, `getcpu`, `personality`, `mlock*` and the NUMA policy calls from the host kernel instead of pemu's virtual machine |
 | `PEMU_JIT_STATS=1\|/path` | print JIT statistics at exit, to stderr or to `/path.<pid>` (one file per process) |
 | `PEMU_HOST_STATS=1\|/path` | print how often pemu called the host kernel, at exit, to stderr or to `/path.<pid>` |
 

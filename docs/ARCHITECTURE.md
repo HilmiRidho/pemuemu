@@ -65,7 +65,6 @@ Include order: a part may use what the parts above it define. `static` functions
 | `exec` | `execve`: `#!` expansion, re-exec options |
 | `mount` | `mount(MS_BIND)`, `umount2`, `chroot`, `fanotify_mark` |
 | `fake_id` | fake identity (`-0`, `-i`) |
-| `ksys` | system calls answered inside pemu in plain C: `uname`, `sysinfo`, `sched_{get,set}affinity`, `getcpu`, `sched_get_priority_{max,min}`, `getrandom` (ChaCha20); virtual, so `PEMU_HOST_SYS=1` forwards them to the host again; `PEMU_VCPUS`, `PEMU_VRAM_MB`. x86_64 numbers: `guest/x86_64/linux/ksys_dispatch.inc.h`; test `integration/ksys.sh` |
 | `kernel_release` | `-k RELEASE`: fake `uname` release |
 | `exit` | wait for the guest process tree |
 | `setup` | placeholders, user binds |

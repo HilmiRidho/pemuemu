@@ -133,7 +133,6 @@ static long core_rlimit(long pid, long res, const void *newp, void *oldp) {
  * fsz_host() (syscall.inc.h: write, pwrite64, writev, pwritev, pwritev2, truncate, ftruncate, fallocate); the quota is for image files only. */
 #define FSZ_INF (~0ULL)
 static uint64_t fsz_cur = FSZ_INF, fsz_max = FSZ_INF, fsz_quota = FSZ_INF;
-static uint32_t ks_persona;                          /* personality(2), kept in pemu (ksys.inc.h); a re-exec hands it on (--persona) */
 #define PV_FSLIM() fsz_cur
 #define PV_FSQUOTA() fsz_quota
 #define PV_FSSIG() ((void) host_raise(SIGXFSZ))

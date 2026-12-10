@@ -56,7 +56,7 @@ instead of silently dropping the `HOP_` check.
   To create it: on an arm64 machine or runner run `tests/integration/host_baseline.sh --update build`, review, commit. On x86_64 a missing file is a failure.
   The `HOP_` list check runs on every host.
 - `tests/manual/host_stats_truth.sh` (ptrace) is x86_64 only: it reads `orig_rax`.
-- The four workloads are a sample, not every guest in `tests/guests/`. Guests that link a libc (`ksys_guest`, ...) are left out on purpose: their numbers would depend on the
+- The four workloads are a sample, not every guest in `tests/guests/`. Guests that link a libc (`x87_guest`, ...) are left out on purpose: their numbers would depend on the
   libc of the machine. Add a workload by extending `host_baseline.sh` (a freestanding guest, one more name in `WORKLOADS`) and running `--update`.
 - Counts depend on the pemu build and its start-up path (sessions directory, caches): after a deliberate change run `--update` and review the diff.
 - Start-up overhead (`getpid`, `mkdirat`, `newfstatat`) is what step 1 of the road map removes; this baseline is where that gain will show.

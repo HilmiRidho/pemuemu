@@ -81,8 +81,10 @@ static void core_usage(FILE *f) {
           "Environment:\n"
           "  PEMU_ROOTFS_DIR       folder for root filesystems\n"
           "  PEMU_TMPDIR=DIR       temp dir (default ~/.pemu/tmp)\n"
+          "  PEMU_FETCH_EXTERNAL=1 downloads use curl / wget only\n"
           "  PEMU_JIT=0            disable the JIT\n"
           "  PEMU_JIT_CACHE=DIR    keep translated code\n"
+          "  PEMU_JIT_OPT=MASK     JIT translations to use (debugging)\n"
           "  PEMU_STRACE=1         trace system calls\n"
           "  PEMU_STRACE_FILE=F    append the trace to a file\n"
           "  PEMU_SET_ENV=A=1,B=2  extra guest variables\n"
@@ -94,12 +96,6 @@ static void core_usage(FILE *f) {
           "  PEMU_FUSE_CACHE_MAX   FUSE cache limit (MiB, k/m/g)\n"
           "  PEMU_FUSE_TIMEOUT=S   seconds per FUSE request\n"
           "  PEMU_FUSE_EVICT_GRACE=S  spare recent files (seconds)\n"
-          "  PEMU_VCPUS=N          virtual CPUs the guest sees, 1-64 (4)\n"
-          "  PEMU_VRAM_MB=N        RAM the guest sees, in MiB (2048)\n"
-          "  PEMU_HOSTNAME=NAME    node name the guest starts with (host's)\n"
-          "  PEMU_DOMAINNAME=NAME  domain name the guest starts with (host's)\n"
-          "  PEMU_HOST_SYS=1       uname, sysinfo, affinity, personality, mlock,\n"
-          "                        NUMA policy: ask the host instead\n"
           "  PEMU_JIT_STATS=1|/F   print JIT statistics at exit (to /F.PID)\n"
           "  PEMU_HOST_STATS=1|/F  count calls into the host kernel\n\n"
           "Files:\n"
@@ -245,7 +241,7 @@ static int core_login(int *pargc, char ***pargv) {
     char termv[128], ctv[64], langv[64];
     snprintf(termv, sizeof termv, "%s", term && *term ? term : "xterm-256color"); snprintf(ctv, sizeof ctv, "%s", ct ? ct : ""); snprintf(langv, sizeof langv, "%s", lang && *lang ? lang : "C.UTF-8");
     char ps[1024] = ""; { const char *v = getenv("PEMU_SET_ENV"); if (v) snprintf(ps, sizeof ps, "%s", v); }
-    static const char *keep[] = { "PEMU_SECURE_OPEN", "PEMU_FAKE_PROC", "PEMU_JIT", "PEMU_JIT_STATS", "PEMU_HOST_STATS", "PEMU_JIT_OPT", "PEMU_JIT_CACHE", "PEMU_STRACE", "PEMU_STRACE_FILE", "PEMU_FAKE_OWNER", "PEMU_PID_FENCE", "PEMU_FUSE_TIMEOUT", "PEMU_FUSE_CACHE_MAX", "PEMU_FUSE_EVICT_GRACE", "PEMU_MMAP_CACHE", "PEMU_VCPUS", "PEMU_VRAM_MB", "PEMU_HOST_SYS", "PEMU_HOSTNAME", "PEMU_DOMAINNAME" };   /* pemu's own settings survive clearenv */
+    static const char *keep[] = { "PEMU_SECURE_OPEN", "PEMU_FAKE_PROC", "PEMU_JIT", "PEMU_JIT_STATS", "PEMU_HOST_STATS", "PEMU_JIT_OPT", "PEMU_JIT_CACHE", "PEMU_STRACE", "PEMU_STRACE_FILE", "PEMU_FAKE_OWNER", "PEMU_PID_FENCE", "PEMU_FUSE_TIMEOUT", "PEMU_FUSE_CACHE_MAX", "PEMU_FUSE_EVICT_GRACE", "PEMU_MMAP_CACHE" };   /* pemu's own settings survive clearenv */
     char kv[sizeof keep / sizeof *keep][256]; int kh[sizeof keep / sizeof *keep];
     for (unsigned q = 0; q < sizeof keep / sizeof *keep; q++) { const char *v = getenv(keep[q]); kh[q] = v != NULL; if (v) snprintf(kv[q], sizeof kv[q], "%s", v); }
     (void) core_secure();                                 /* decide "openat2 on/off" while ANDROID_ROOT is still there; clearenv() drops it */

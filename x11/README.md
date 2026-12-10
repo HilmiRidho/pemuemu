@@ -9,7 +9,9 @@ A trimmed copy of [Termux:X11](https://github.com/termux/termux-x11) (commit `cd
   for the freeform-window launch hack in `activity.cpp`.
 - `LorieView` (the surface, soft keyboard / IME, clipboard) and the touch / mouse / stylus / keyboard handling
   (`input/`), with the settings that upstream reads from its preferences fixed to its defaults: native
-  resolution, trackpad pointer with tap-to-move, linear filtering, clipboard sync on, Back toggles the keyboard.
+  resolution, direct touch input (upstream's "Touch" mode; a hardware touchpad still moves a pointer), linear
+  filtering, clipboard sync on, Back toggles the keyboard. The X server starts without MIT-SHM
+  (`-extension MIT-SHM`, see `X11Service`).
 - `MainActivity` (rewritten, 1364 -> 309 lines): connect to the server, hand over the Surface, watchdog for a
   stalled server, "Not connected" screen. `LorieApp` and `CmdEntryPoint` (rewritten, 212 -> 51 and 215 -> 84):
   the "server is ready" broadcast only.

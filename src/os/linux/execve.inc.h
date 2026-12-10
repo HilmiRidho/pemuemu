@@ -26,7 +26,7 @@ static long do_execve(const char*path, char**argv, char**envp) {
     int n = 0; while (av && av[n]) n++;
     char**nv = calloc((size_t) n + 8 + (size_t) reexec_count() + 2, sizeof *nv);
     if (!nv) return -ENOMEM;
-    int k = 0, keep = -1; char xs[16], ps[16];
+    int k = 0, keep = -1; char xs[16];
     nv[k++] = g_self;
     k = log_reexec_opts(nv, k);                           /* .pemu/pemu.log: the new image writes to the same file even if the guest changed HOME */
     if (aud_on) nv[k++] = "--audio";                          /* the dummy /dev/snd stays */
@@ -38,7 +38,6 @@ static long do_execve(const char*path, char**argv, char**envp) {
     struct idsave ids; exec_ids(hp, &ids);
     if (core_on) { k = core_reexec_opts(nv, k); if (k < 0) { exec_ids_undo(&ids); free(nv); return -ENOMEM; } }
     else { k = sysv_reexec_opts(nv, k); if (k < 0) { exec_ids_undo(&ids); free(nv); return -ENOMEM; } }      /* no rootfs: the new image still joins the System V session (shm.inc.h) */
-    if (ks_persona) { snprintf(ps, sizeof ps, "%u", (unsigned) ks_persona); nv[k++] = "--persona"; nv[k++] = ps; }      /* personality(2) (ksys.inc.h), with or without a rootfs */
     if (xfd >= 0) {                                        /* hand the open file to the new image: it is closed there once loaded */
         keep = (int) host_fcntl(xfd, F_DUPFD, 3);               /* F_DUPFD: not close-on-exec */
         if (keep < 0) { int er = errno; exec_ids_undo(&ids); free(nv); return -er; }

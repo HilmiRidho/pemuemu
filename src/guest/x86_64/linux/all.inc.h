@@ -15,7 +15,6 @@
 #include "procfake.inc.h"                         /* /proc/cpuinfo, /proc/self/exe patching, getdents */
 #include "image_syscalls.inc.h"                         /* image rootfs (--img): syscalls on image paths and image fds, mmap; used first by core_sys */
 #include "uring.inc.h"                           /* io_uring emulated in userspace (io_uring_setup / enter / register); runs ring operations through gsys_body */
-#include "ksys_dispatch.inc.h"                   /* calls pemu answers itself (src/proot/ksys.inc.h) */
 #include "syscall.inc.h"                          /* dispatch: core_sys, gsys, do_syscall */
 #include "pidns_sys.inc.h"                        /* PID namespaces: gsys_body() around gsys_raw() */
 #include "cpu_loop.inc.h"

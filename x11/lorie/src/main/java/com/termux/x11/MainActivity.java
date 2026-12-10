@@ -34,7 +34,7 @@ import java.lang.ref.WeakReference;
 /**
  * The screen of the X server: a LorieView plus the touch / keyboard handling around it.
  * It finds the server through the broadcast of CmdEntryPoint (see LorieApp), takes the server's X connection
- * and hands over its Surface. Fixed settings: native resolution, trackpad-style pointer, no extra-keys bar.
+ * and hands over its Surface. Fixed settings: native resolution, direct touch input, no extra-keys bar.
  * The Back key shows / hides the soft keyboard.
  */
 public class MainActivity extends Activity {

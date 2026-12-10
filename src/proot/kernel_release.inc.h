@@ -20,7 +20,7 @@ static int opt_kernel(const char *s, int internal) {
         core_hwcap = hw;
         snprintf(kmach, sizeof kmach, "%s", u.machine);     /* empty: keep the guest architecture */
     } else {
-        if (ks_on()) ks_uname_base(&u); else if (uname(&u) < 0) return -1;
+        if (uname(&u) < 0) return -1;
         size_t n = strlen(s); if (n > 64) n = 64;
         memcpy(u.release, s, n); u.release[n] = 0;
         core_hwcap = -1; kmach[0] = 0;
@@ -93,7 +93,7 @@ static int kuts_proc(const char *g, char *b, size_t sz) {
     if (!kset) {                                                       /* no -k: only the names this session has set; everything else is the host's */
         if (strcmp(p, "sys/kernel/hostname") && strcmp(p, "sys/kernel/domainname")) return -1;
         int dom = p[11] == 'd';
-        if (!uts_read(dom, nm) && !(ks_on() && ks_name(dom, nm))) return -1;       /* set in this session, else PEMU_HOSTNAME / PEMU_DOMAINNAME */
+        if (!uts_read(dom, nm)) return -1;                                  /* only a name set in this session */
         if (!b) return 0;
         return snprintf(b, sz, "%s\n", dom && !nm[0] ? "(none)" : nm);
     }

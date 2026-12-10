@@ -449,7 +449,7 @@ public class TouchInputHandler {
 
     /** Fixed settings of this build (upstream reads them from its preferences screen). */
     public void applyDefaults() {
-        setInputMode(InputMode.TRACKPAD);
+        setInputMode(InputMode.TOUCH);                  // direct touch: fingers are X touch points (a hardware touchpad still uses trackpad mode)
         mInjector.tapToMove = true;
         mInjector.invertScrolling = false;
         mInjector.preferScancodes = false;

@@ -81,8 +81,9 @@ public class X11Service extends Service {
 
         Os.setenv("TMPDIR", dir.getAbsolutePath(), true);            // socket, lock file and compiled keymaps go here
         Os.setenv("XKB_CONFIG_ROOT", xkb.getAbsolutePath(), true);
-        // -ac: no X authority; the socket is in this app's private folder, only this app and its guests reach it
-        PemuX11Starter.start(getApplicationContext(), new String[]{":0", "-ac"});
+        // -ac: no X authority; the socket is in this app's private folder, only this app and its guests reach it.
+        // -extension MIT-SHM: MIT-SHM is off, clients send images over the socket (XPutImage) instead of System V shared memory.
+        PemuX11Starter.start(getApplicationContext(), new String[]{":0", "-ac", "-extension", "MIT-SHM"});
     }
 
     /** The XKB keyboard data (assets/xkb.zip, added by CI from the xkb-data package) is unpacked once per version. */
