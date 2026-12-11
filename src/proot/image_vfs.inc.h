@@ -238,6 +238,10 @@ static long vfs_mkfd(uint32_t ino, uint32_t flags, const char *gpath) {
 /* 1: fd is an image file, *r filled; 0: not ours (go to the host) */
 static int vfs_rec(long fd, struct vfs_rec *r) {
     if (fd < 0) return 0;
+    /* A placeholder is a memfd, a regular file.  pread() of anything else is not harmless: a device node whose read() ignores the offset runs its read method, which can
+     * sleep until data arrives (a blocking fd) or consume it (an event queue); a Mali kbase fd answers a 24-byte pread with one 24-byte event.  Look before reading. */
+    struct stat st;
+    if (host_fstat((int) fd, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
     long n = hs(HOP_pread64, fd, (long) r, (long) sizeof *r, 0, 0, 0);
     return n == (long) sizeof *r && r->magic == PV_MAGIC;
 }
