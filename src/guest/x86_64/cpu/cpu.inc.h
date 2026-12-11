@@ -64,6 +64,25 @@ typedef u16 __attribute__((may_alias, aligned(1))) u16u;
 typedef u32 __attribute__((may_alias, aligned(1))) u32u;
 typedef u64 __attribute__((may_alias, aligned(1))) u64u;
 
+/* clflush m8: write the 64-byte line that holds the address back to memory and drop it from the caches.  On an aarch64 host that is `dc civac` (EL0 may use it: Linux sets
+ * SCTLR_EL1.UCI) on every host cache line of it, then `dsb ish` so the clean is complete before the guest's mfence / its next store.  A non-coherent GPU (Mali kbase,
+ * coherency mode "none") reads what the guest cleaned with clflush (Mesa's user-space cache sync) straight from memory; clflush as a no-op left it reading stale data
+ * (JM atom failed, DEVICE LOST) unless the sync was handed to the kernel (PANVK_KBASE_USER_CACHE_SYNC=0).  An x86_64 host just runs the instruction. */
+static inline void g_clflush(const void *p) {
+#if defined(__aarch64__)
+    static unsigned dline;                                      /* host D-cache line in bytes (CTR_EL0.DminLine); 0 = not read yet, a racing first read stores the same value */
+    unsigned l = dline;
+    if (!l) { u64 ctr; __asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr)); l = 4u << ((ctr >> 16) & 15); dline = l; }
+    uintptr_t a = (uintptr_t) p & ~(uintptr_t) (l - 1), e = ((uintptr_t) p & ~(uintptr_t) 63) + 64;   /* the guest's line is 64 bytes (cpuid, /proc/cpuinfo) */
+    for (; a < e; a += l) __asm__ __volatile__("dc civac, %0" : : "r"(a) : "memory");
+    __asm__ __volatile__("dsb ish" : : : "memory");
+#elif defined(__x86_64__)
+    __builtin_ia32_clflush(p);
+#else
+    (void) p;
+#endif
+}
+
 typedef union { u8 b[16]; s8 sb[16]; u16 w[8]; s16 sw[8]; u32 d[4]; s32 sd[4]; u64 q[2]; s64 sq[2]; float f[4]; double df[2]; } V;
 
 enum { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI };

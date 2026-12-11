@@ -130,7 +130,8 @@ static void jh_hci(CPU *c, u64 ip, u64 pk) {
         else if (ext == 1) fx_restore(c, (const u8*) m.ea);
         else if (ext == 2) c->mxcsr = *(u32u*) m.ea;
         else if (ext == 3) *(u32u*) m.ea = c->mxcsr;
-        else if (ext != 7) undef(c, (const u8*) ip, "opcode");
+        else if (ext == 7) g_clflush((const void*) m.ea);        /* clflush: really clean the line, see g_clflush() */
+        else undef(c, (const u8*) ip, "opcode");
         break; }
     }
 }
