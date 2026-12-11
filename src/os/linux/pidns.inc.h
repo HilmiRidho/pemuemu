@@ -144,11 +144,15 @@ static int pns_mfd_sys(u64 n, u64 a0, u64 a1, long *res) {
     return 1;
 }
 
-/* <dir>/flag: one shared word, 0 until the first process maps <dir>/tab (= until some process may have made a namespace).  Every process maps it at start, so
- * "has anyone made a namespace?" is a memory read instead of a stat() of <dir>/tab on each call of pns_exists().  No flag mapped: pns_exists() asks the file system as before. */
+/* <dir>/flag: one shared word, 0 until the first process maps <dir>/tab (= until some process may have made a namespace).  A process maps it the first time it
+ * needs it (pns_exists(), or pns_map() before it publishes the table), NOT at start: a program that never asks costs no host calls for it (host_baseline.sh counts
+ * them).  Once mapped, "has anyone made a namespace?" is a memory read instead of a stat() of <dir>/tab on each call of pns_exists().
+ * No flag mapped (it cannot be created): pns_exists() asks the file system as before.  pns_flag_tried: one attempt per process, a failure is not retried on every call. */
 static volatile int *pns_flag;
+static int pns_flag_tried;
 static void pns_flag_map(void) {
-    if (pns_flag || !pns_dir[0]) return;
+    if (pns_flag || pns_flag_tried || !pns_dir[0]) return;
+    pns_flag_tried = 1;
     char p[PATH_MAX + 8]; snprintf(p, sizeof p, "%s/flag", pns_dir);
     int fd = host_open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) return;
@@ -169,6 +173,7 @@ static int pns_map(void) {
     host_close(fd);
     if (m == MAP_FAILED) return -ENOMEM;
     pns_tab = m;
+    pns_flag_map();                                           /* before the store: a process that maps the flag later reads 1, one that mapped it earlier sees the store */
     if (pns_flag) __atomic_store_n(pns_flag, 1, __ATOMIC_RELEASE);          /* from here on every process looks at the table */
     pns_v2h_view = pns_v2h;                                      /* capset(pid): the caller's number of the thread -> host tid */
     sv_pid_view = pns_h2v;                                       /* System V IPC reports PIDs as the caller numbers them */
@@ -331,12 +336,11 @@ static void pns_start(void) {
     pns_cleanup_hook = pns_cleanup;
     if (pns_dir[0]) {                                      /* the table exists only once a namespace was made */
         char p[PATH_MAX + 8]; struct stat st; snprintf(p, sizeof p, "%s/tab", pns_dir);
-        pns_flag_map();
         if (host_stat(p, &st) == 0 && pns_map() == 0) { pns_load_self(); pns_hide_hook = pns_hide; }
         return;
     }
     pns_hide_hook = pns_hide;                              /* does nothing outside a namespace */
-    if (ses_dir("pidns", pns_dir, sizeof pns_dir) == 0) { pns_owner = host_getpid(); pns_flag_map(); } else pns_dir[0] = 0;
+    if (ses_dir("pidns", pns_dir, sizeof pns_dir) == 0) pns_owner = host_getpid(); else pns_dir[0] = 0;
 }
 static void pns_cleanup(void) {                            /* from ph_cleanup(): only the launching pemu */
     if (pns_dir[0] && pns_owner == host_getpid()) fuse_rmrf(pns_dir);
@@ -345,6 +349,7 @@ static void pns_cleanup(void) {                            /* from ph_cleanup():
 static int pns_exists(void) {
     if (pns_tab) return 1;
     if (!pns_dir[0]) return 0;
+    pns_flag_map();
     if (pns_flag && !__atomic_load_n(pns_flag, __ATOMIC_ACQUIRE)) return 0;     /* nobody has made the table yet: no stat() */
     char p[PATH_MAX + 8]; struct stat st; snprintf(p, sizeof p, "%s/tab", pns_dir);
     return host_stat(p, &st) == 0 && pns_map() == 0;
