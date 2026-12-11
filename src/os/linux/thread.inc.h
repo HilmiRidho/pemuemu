@@ -9,11 +9,12 @@ static void thread_exit(CPU*c) {
     if (g_jit_on) jit_thread_exit();
 #endif
     pns_robust_exit(0);
+    /* before the joiner is woken: once pthread_join returns, capget(tid) must be ESRCH, and the host thread (which pcap_thread_alive asks) lives on until host_thread_exit */
+    pcap_unpub();                                        /* its entry in the shared capability table (fake_cap.inc.h) */
     if (g_clear_tid) {
         __atomic_store_n((u32*) g_clear_tid, 0, __ATOMIC_SEQ_CST);
         host_syscall_e(HOP_futex, g_clear_tid, FUTEX_WAKE, 1, NULL, NULL, 0);
     }
-    pcap_unpub();                                        /* its entry in the shared capability table (fake_cap.inc.h) */
     pns_thread_exit();
     g_cur = &g_dead_cpu; __asm__ volatile("" ::: "memory");   /* before the free: no signal handler may write c->pw any more */
     free(c);                                              /* c is the ThArg (cpu is its first member) */

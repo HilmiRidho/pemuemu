@@ -73,7 +73,7 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 | `--no-root-id` | do not fake root |
 | `-l, --link2symlink` | emulate hard links with symlinks |
 | `--no-default-binds` | do not share `/dev`, `/proc`, `/sys` (and no private `/dev/shm`) |
-| `--audio` | a dummy ALSA card `/dev/snd/*` for the guest (`controlC0`, `pcmC0D0p` playback, `pcmC0D0c` capture), like `snd-dummy`: `aplay`, `arecord`, SDL, ffmpeg and other ALSA clients open it without error; playback is discarded and capture is silence, both at the real-time pace of the sample rate; mixer with dB data and change events (per process), `select`/`poll`/`epoll` readiness, `/proc/asound`. No `/dev/snd/timer` or `seq` |
+| `--audio` | a dummy ALSA card `/dev/snd/*` (`controlC0`, `pcmC0D0p`, `pcmC0D0c`, like `snd-dummy`): playback is discarded, capture is silence. No `/dev/snd/timer` or `seq` |
 | `--host-shm` | use the host's `/dev/shm` (default: a per-session directory) |
 | `--host-ipc` | send System V IPC to the host kernel (default: handled by pemu, one key space per session) |
 | `--no-uring` | `io_uring` answers `ENOSYS`, so programs fall back to plain system calls |
@@ -96,25 +96,23 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 
 ## Behaviour and limits
 
-- Guest `seccomp`: strict mode and classic BPF; `USER_NOTIF` with a listener fd (`NEW_LISTENER`; `RECV`/`SEND`/`ID_VALID`/`ADDFD`/`SET_FLAGS`, `CONTINUE`; the supervisor handles a request in the process that received it); `TRACE` returns `ENOSYS`.
+- Guest `seccomp`: `TRACE` returns `ENOSYS`.
 - PID fence: inside a rootfs, signals, `sched_*`, `setpriority` and similar calls only reach processes of the same `pemu login` session (others give `ESRCH`).
   Host PIDs stay visible with `--host-pids` and in `pemu -r`. If the host hides other processes (`hidepid`, Android), the fence turns itself off with a warning. `PEMU_PID_FENCE=0` disables it.
-- System V IPC and POSIX shared memory work without host support (Android included): `/dev/shm` is a per-session directory, and `shm*`, `sem*`, `msg*` have their own key space per session.
-  Temporary files go to `$PEMU_TMPDIR`, else `~/.pemu/tmp`; on flash storage prefer a tmpfs.
-- `io_uring` is emulated by pemu (`src/guest/x86_64/linux/uring.inc.h`), never by the host kernel. Not implemented (reported like a kernel without the feature): zero-copy receive (it takes a hardware receive queue of a network card), `URING_CMD` on other files than sockets (NVMe passthrough) and socket TX timestamps, task-wide BPF filters, `CQE_MIXED` / `SQE_MIXED`. NAPI registration (`IORING_REGISTER_NAPI`) keeps the settings and static ids the way the kernel answers them. The helper threads of the emulation show up in `/proc/<pid>/task`.
-- Guest kernel ABI: syscall numbers and `io_uring` opcodes follow Linux 7.3.6. `IORING_REGISTER_QUERY` and `IORING_REGISTER_SEND_MSG_RING` also work without a ring (`fd == -1`), as in the kernel; the task-wide `RESTRICTIONS` / `BPF_FILTER` of that form, `MEM_REGION` (registered wait arguments) and `CLONE_BUFFERS` answer `EINVAL`, zero-copy receive (`ZCRX_*`) answers `EOPNOTSUPP`. `listns` and `fchroot` are refused (`EPERM`); `mseal`, `setxattrat`, `getxattrat`, `listxattrat`, `removexattrat`, `file_getattr`, `file_setattr` and `rseq_slice_yield` are not implemented and answer `ENOSYS` (programs fall back to the older calls).
+- Temporary files (FUSE cache, `/dev/shm`, System V IPC) go to `$PEMU_TMPDIR`, else `~/.pemu/tmp`; on flash storage prefer a tmpfs.
+- `io_uring` is emulated by pemu, never by the host kernel. Not implemented (reported like a kernel without the feature): zero-copy receive (it takes a hardware receive queue of a network card), `URING_CMD` on other files than sockets (NVMe passthrough) and socket TX timestamps, task-wide BPF filters, `CQE_MIXED` / `SQE_MIXED`. The helper threads of the emulation show up in `/proc/<pid>/task`.
+- Guest syscall numbers and `io_uring` opcodes follow Linux 7.3.6. Differences: `listns` and `fchroot` are refused (`EPERM`); `mseal`, `setxattrat`, `getxattrat`, `listxattrat`, `removexattrat`, `file_getattr`, `file_setattr` and `rseq_slice_yield` answer `ENOSYS` (programs fall back to the older calls). Of `io_uring_register` without a ring (`fd == -1`), the task-wide `RESTRICTIONS` / `BPF_FILTER`, `MEM_REGION` and `CLONE_BUFFERS` answer `EINVAL`, and zero-copy receive (`ZCRX_*`) answers `EOPNOTSUPP`.
 
 ## Fake root and capabilities
 
-Under `-0` / `-i` / `--root-id` the guest has its own virtual credentials, written in plain C inside pemu (`src/proot/fake_cap.inc.h`), not the host user's: user and group ids, and the capability sets (effective, permitted, inheritable, bounding, ambient, securebits). `capget`, `capset` and `prctl` (`PR_CAPBSET_READ/DROP`, `PR_SET_KEEPCAPS`, `PR_GET/SET_SECUREBITS`, `PR_CAP_AMBIENT`) follow the kernel's rules, `set*uid` and `execve` transform the sets as the kernel does, and every privileged operation (`chown`, `mknod`, `mount`, `chroot`, `sethostname`, `setrlimit`, `setgroups`, `CLONE_NEWPID`, file permissions on the image) checks the specific capability instead of "uid is 0". Root that drops `CAP_CHOWN` gets `EPERM` from `chown`; a user that becomes uid 1000 loses everything unless `KEEPCAPS`. File capabilities work: `setxattr`/`getxattr`/`removexattr` of `security.capability` follow the kernel's checks (a v2 or v3 header, `CAP_SETFCAP`), the value is kept in the image or, on a host rootfs, in the xattr `user.pemu.fcap`, and `execve` gives the new image `(bounding & fP) | (inheritable & fI)` (an effective file capability that the bounding set cannot give fails with `EPERM`, `no_new_privs` keeps the result inside the old permitted set). Writing, truncating or `chown`ing a file drops its capabilities. On a host rootfs they are already dropped when the file is opened for writing (even if nothing is written), and an fd opened before the `setxattr` can still write without dropping them. The records `user.pemu.fcap` / `user.pemu.own` cannot be read or changed by the guest through the xattr calls. Limits: a set-uid file created by a non-root fake user on a host rootfs is still shown as owned by the usual mapping (root for the host user's files), so it runs with that id; `capget` of another process goes to the host; the sets are per process, not per thread; the `Cap*` lines of `/proc/<pid>/status` are served for the own process inside a PID namespace only.
+Under `-0` / `-i` / `--root-id` the guest has virtual credentials and capability sets (`src/proot/fake_cap.inc.h`), not the host user's. Limits:
+- a set-uid file created by a non-root fake user on a host rootfs is still shown as owned by the usual mapping (root for the host user's files), so it runs with that id;
+- on a host rootfs, file capabilities are dropped when the file is opened for writing (even if nothing is written), and an fd opened before the `setxattr` can still write without dropping them;
+- the records `user.pemu.fcap` / `user.pemu.own` cannot be read or changed by the guest through the xattr calls.
 
 ## PID namespaces
 
-`pemu login` runs in a PID namespace of its own, emulated in userspace: host processes do not exist in the guest. Number 1 is a small init inside pemu (it reaps orphans and keeps the session until the last process is gone), the command is number 2. `--host-pids` turns this off. The whole session is inside a namespace, so the limits below apply to every program of a login session; `reboot` of the session itself is refused (`EPERM`).
-
-    unshare -pf bash          # inside `pemu login`: $$ is 1, ps shows only the namespace
-
-`/proc/sys/kernel/pid_max`, `/proc/sys/kernel/ns_last_pid` and `/proc/sys/vm/memfd_noexec` show the values of the reader's own namespace; fake root can write `ns_last_pid` (`echo 6999 > /proc/sys/kernel/ns_last_pid` makes 7000 the next number of the namespace), `pid_max` (301 up to the parent's value; new numbers wrap at it) and `memfd_noexec` (0, 1 or 2, only upwards; `memfd_create` then follows it as on Linux 6.3+, a new namespace starts with its parent's value).
+`pemu login` runs in a PID namespace of its own, emulated in userspace (`--host-pids` turns this off); `reboot` of the session itself is refused (`EPERM`).
 
 There is no mount namespace, so `/proc` always shows the namespace of the process that reads it; `mount -t proc` succeeds and changes nothing. `unshare(CLONE_NEWNS)` is accepted without making a mount namespace, together with `mount --make-rprivate /` (propagation changes are no-ops), so `unshare -pf --mount-proc` and `unshare -m` work; binds made afterwards are still seen by the whole session. Other namespace types are refused as before.
 
@@ -129,27 +127,7 @@ Limits:
 
 ## Root filesystem images
 
-`pemu install` lists <https://images.linuxcontainers.org>; `pemu install NAME` downloads that distribution's `rootfs.tar.xz` into `~/.pemu/rootfs/NAME.img`, after checking its SHA-256 against the `SHA256SUMS` of that build (a mismatch installs nothing; a missing list only prints a warning).
-Images are for the supported guest architecture, whatever your CPU is. Cloud/desktop variants and BSDs are not listed. With several releases a terminal asks; in scripts use `--release`.
-
-Unpacking needs no external tool: pemu reads .tar, .gz, .xz, .lzma, .bz2 and .zst itself and verifies CRC/SHA-256/XXH64 (`.lzma` carries no checksum).
-Unsupported: zstd dictionaries.
-
-Each rootfs is one sparse ext2 file `NAME.img`, read and written by pemu itself: nothing is mounted and no root is needed.
-`login NAME`, `login NAME.img` and `login /path/NAME.img` are equivalent. Directory rootfs of older versions are not found.
-
-- **Size:** 8G by default (`pemu install debian 20G`). Units as in `qemu-img` (`K M G T`, `KiB`..`TiB`, decimals such as `1.5G`; a bare number is bytes).
-- **Resize:** `pemu resize NAME 16G | +4G | -500M`, in place, stays sparse, refused while a session runs. Growth is limited to 2 TiB. Shrinking moves data into free space; if it does not fit, nothing changes and the needed size is reported. The result may be slightly larger than requested.
-- **Journal:** a resize writes an undo log to `NAME.img.journal`; after a crash the next `login` or `resize` rolls back or completes it. Guest writes are **not** journaled and nothing protects against disk failure: keep backups.
-- **Run folder:** hidden `.NAME.run` next to the image; if unwritable, `~/.pemu/tmp/.pemu-UID-NAME.run`. Several sessions may share an image.
-- **mmap:** a mapped image file is copied once to `.pemu-mc` in the run folder and shared by all processes. It needs free host space (at most the size of the mapped files, per version) and is emptied when the last session ends, or at the next start after a kill. A file changed less than 2 seconds ago gets a private copy in memory instead. A writable `MAP_SHARED` (Wine, databases with shared memory) maps a host file in `.pemu-mw` that holds the content while the session runs: stores, `read`/`write` and other maps see each other, and the stores reach the image at `msync`, `munmap`, `fsync`, process exit and the end of the session (a map file left by a crash is written back at the next start), and also when the guest calls `stat`/`fstat`/`statx` on the file (at most once a second per file), so size and mtime follow the stores. `/proc/<pid>/maps` shows the guest path of the file. A `write`/`ftruncate`/`fallocate` that lands while the map file is first filled is logged and replayed. Up to 4096 such files at a time (the slot of a file version that is gone is reused).
-- **Locks:** `flock`, POSIX record locks and OFD locks work between processes and between sessions of one image, so two `apt` or SQLite writers exclude each other. The host takes them on a lock file per inode in the run folder; if the host cannot lock there, the call fails (`ENOLCK` or the host's error). One rare case differs from Linux: a descriptor passed to another process over a Unix socket does not take its lock along. An OFD lock (`F_OFD_*`) that a forked child takes on an inherited descriptor stays with the open file description, as on Linux, except when the parent held POSIX record locks on that file at the fork (then it ends with the child).
-- **Binds:** `/dev`, `/proc`, `/sys` and `-b` paths come from the host.
-- **Supported:** extended attributes (`user.`, `trusted.`, `security.`) and POSIX ACLs (`setfacl`/`getfacl`: access and default ACLs are stored in the image the way ext2 does, enforced for fake non-root users, inherited by new files and directories and kept in step with `chmod`), `O_TMPFILE`, `fallocate` (blocks are reserved, `ENOSPC` when they do not fit; `PUNCH_HOLE`/`ZERO_RANGE`), `SEEK_DATA`/`SEEK_HOLE`, `chattr`/`lsattr` (immutable and append-only are enforced; changing them needs fake root).
-- **File size limits:** `RLIMIT_FSIZE` (`ulimit -f`, `setrlimit`, `prlimit`) is enforced by pemu for image files, as the kernel does (`SIGXFSZ` and `EFBIG`). It follows `fork` and `execve`; only a root guest can raise its hard limit. It also applies to regular host files (`-b` binds) for `write`, `pwrite64`, `writev`, `pwritev`, `pwritev2`, `truncate`, `ftruncate` and `fallocate`.
-- **inotify:** works on image paths, so a desktop (GIO/GLib: XFCE, GNOME, LXQt, Thunar; Qt/KDE) sees a new `.desktop` file in `/usr/share/applications` and a file moved to the trash at once, without restarting the desktop. pemu performs every change of the image, so it reports it: `IN_CREATE`, `IN_DELETE`, `IN_MOVED_FROM/TO`, `IN_MODIFY`, `IN_ATTRIB`, `IN_ACCESS`, `IN_OPEN`, `IN_OPEN_EXEC`, `IN_CLOSE_WRITE`, `IN_CLOSE_NOWRITE`, `IN_DELETE_SELF`, `IN_MOVE_SELF`, `IN_ONESHOT`, `IN_ONLYDIR`. It works between processes and between sessions of one image (`apt` in one terminal, the desktop in another). Differences from the kernel: an inotify instance cannot watch `/proc`, `/dev`, `/sys` or `-b` paths; at most 256 instances and 4096 watches per image. A session without an image keeps the host's inotify.
-- **Not supported on images:** extents, journal and 64bit ext features; `chroot`.
-  `execve` and `access(X_OK)` require the `x` bit for the (fake) user's class; a file with no `x` bit is refused for everybody. `--link2symlink` is unnecessary (real hard links).
+Each rootfs is one sparse ext2 file `NAME.img`, read and written by pemu itself: nothing is mounted and no root is needed. Cloud/desktop variants and BSDs are not listed by `pemu install`; zstd dictionaries are unsupported; directory rootfs of older versions are not found.
 
 ## Files
 
@@ -194,12 +172,7 @@ The directory and file must belong to you and be inaccessible to others, or they
 
 ## FUSE and AppImage
 
-pemu implements the kernel side of FUSE itself (no libfuse, no host `/dev/fuse`), so a FUSE server running in the guest works: the AppImage type 2 runtime, read-only sshfs-style servers, anything that opens `/dev/fuse` and calls `mount(.., "fuse", ..)`.
-Any user may mount; fake root is not needed. A directory is filled when a path walk enters it and a file is fetched whole when it is opened or executed, so only what the program uses is decompressed. `umount` stops the server and removes the cache.
-
-`PEMU_FUSE_CACHE_MAX` bounds the fetched files of a mount: above it, the least recently used files are dropped and fetched again on the next open. A process that still has a file open or mapped keeps its content.
-
-Limits:
+pemu implements the kernel side of FUSE itself (no libfuse, no host `/dev/fuse`); any user may mount. Limits:
 - read-only snapshot: nothing is written back to the server; writes into the mount stay in the cache;
 - a big file costs its full size on first open;
 - device nodes of the served tree are left out (they need a privilege pemu does not have); FIFOs and socket nodes are made;

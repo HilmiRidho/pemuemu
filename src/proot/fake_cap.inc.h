@@ -219,7 +219,8 @@ static int pcap_find(int tid, struct pcap_cred *c) {
 }
 /* after a set*uid call: adjust the sets of this thread to the ids and remember them (pcap_uid_changed has the rules) */
 static void pcap_uid_sync(int fsop) { pcap_uid_changed(pcap_uid, fsop); memcpy(pcap_uid, core_uid, sizeof pcap_uid); pcap_pub(); }
-static int pns_v2h(int v);                                             /* os/linux/pidns.inc.h: the caller's number -> host tid, -1 = none */
+static int (*pns_v2h_view)(int);                                      /* os/linux/pidns.inc.h installs pns_v2h: the caller's number -> host tid, -1 = none (unset: no PID namespace, numbers are host tids) */
+static int pcap_v2h(int v) { return pns_v2h_view ? pns_v2h_view(v) : v; }
 /* capget / capset: header { u32 version; int pid }, data: one { eff, perm, inh } (v1) or two (v2, v3) of u32 */
 static long pcap_hdr(uint64_t hp, uint32_t h[2], unsigned *words) {
     if (!hp || guest_copy(0, (void*) hp, h, 8) < 0) return -EFAULT;
@@ -250,7 +251,7 @@ static long pcap_capset(uint64_t hp, uint64_t dp) {
     uint32_t h[2]; unsigned w; long r = pcap_hdr(hp, h, &w);
     if (r < 0) return r;
     if ((int) h[1] < 0) return -EINVAL;
-    if (h[1] != 0 && pns_v2h((int) h[1]) != pcap_mytid()) return -EPERM;   /* only the own sets (of this thread) can be set */
+    if (h[1] != 0 && pcap_v2h((int) h[1]) != pcap_mytid()) return -EPERM;   /* only the own sets (of this thread) can be set */
     uint32_t d[6] = {0}; if (!dp || guest_copy(0, (void*) dp, d, w * 12) < 0) return -EFAULT;
     uint64_t ne = 0, np = 0, ni = 0;
     for (unsigned i = 0; i < w; i++) { ne |= (uint64_t) d[i * 3] << (32 * i); np |= (uint64_t) d[i * 3 + 1] << (32 * i); ni |= (uint64_t) d[i * 3 + 2] << (32 * i); }

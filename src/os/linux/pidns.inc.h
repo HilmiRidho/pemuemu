@@ -39,6 +39,7 @@ static int pns_kids = -1;                          /* pid_for_children after uns
 static int pns_session_init_parent;
 static long pns_hide(const char *host);
 static int pns_h2v(int h);
+static int pns_v2h(int v);
 static void pns_set_dir(const char *d) { snprintf(pns_dir, sizeof pns_dir, "%s", d); }
 
 static int pns_alive(int pid) { long r = hs(HOP_kill, pid, 0, 0, 0, 0, 0); return r == 0 || r == -EPERM; }
@@ -155,6 +156,7 @@ static int pns_map(void) {
     host_close(fd);
     if (m == MAP_FAILED) return -ENOMEM;
     pns_tab = m;
+    pns_v2h_view = pns_v2h;                                      /* capset(pid): the caller's number of the thread -> host tid */
     sv_pid_view = pns_h2v;                                       /* System V IPC reports PIDs as the caller numbers them */
     pns_wopen_view = pns_proc_wopen;
     pns_proc_view = pns_proc_file;                               /* /proc/sys/kernel/{pid_max,ns_last_pid}, /proc/sys/vm/memfd_noexec */

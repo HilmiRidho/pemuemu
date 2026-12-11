@@ -128,8 +128,11 @@ static void t_open_mode(void) {
 
 /* ---- 3. fake root: temporary chmod ---- */
 struct privarg { int ok, bad; };
+/* the capability sets are thread-local (state.inc.h); a plain pthread starts with none, the way clone_thread() hands the parent's sets to a guest thread */
+static struct pcap_cred worker_cred;
 static void *priv_worker(void *p) {
     struct privarg *a = p;
+    pcap_load(&worker_cred);
     for (int i = 0; i < 300; i++) {
         long fd = core_open(AT_FDCWD, "/tmp/ro", O_WRONLY | O_APPEND, 0, 0);
         if (fd >= 0) { a->ok++; close((int) fd); } else a->bad++;
@@ -155,6 +158,7 @@ static void t_open_priv(void) {
         /* several threads on the same file: none may fail spuriously (a thread that saw the temporary mode used to give up) and the
          * final mode must be the original one (it used to be possible to "restore" the temporary one for good) */
         pthread_t th[4]; struct privarg pa[4] = {{0, 0}};
+        pcap_save(&worker_cred);
         for (int i = 0; i < 4; i++) pthread_create(&th[i], NULL, priv_worker, &pa[i]);
         int ok = 0, bad = 0; for (int i = 0; i < 4; i++) { pthread_join(th[i], NULL); ok += pa[i].ok; bad += pa[i].bad; }
         stat(T "/rf/tmp/ro", &st);
@@ -354,10 +358,28 @@ static void t_fake_owner(void) {
     own_off = -1; core_on = 0;
     CHECK(!own_on(), "no rootfs: no fake owners"); core_on = 1;
 }
+/* ---- 3b. capset(pid): the pid goes through the PID-namespace hook (pns_v2h_view); no hook = host tids ---- */
+static int fake_v2h(int v) { return v == 7 ? (int) syscall(SYS_gettid) : -1; }
+static void t_capset_pid(void) {
+    uint32_t hdr[2] = { PCAP_V3, 0 }, data[6] = { 0 };
+    int me = (int) syscall(SYS_gettid), saved_fakeroot = fakeroot;
+    fakeroot = 1;                                      /* pcap_* state is only the guest's under fake ids */
+    int (*saved)(int) = pns_v2h_view;
+    pns_v2h_view = NULL;                               /* no namespace: the number is the host tid itself */
+    hdr[1] = (uint32_t) me;      CHECK(pcap_capset((uint64_t) (uintptr_t) hdr, (uint64_t) (uintptr_t) data) == 0, "capset(own tid), no namespace");
+    hdr[1] = (uint32_t) me + 1;  CHECK(pcap_capset((uint64_t) (uintptr_t) hdr, (uint64_t) (uintptr_t) data) == -EPERM, "capset(other tid), no namespace");
+    pns_v2h_view = fake_v2h;                           /* a namespace where this thread is number 7 */
+    hdr[1] = 7;                  CHECK(pcap_capset((uint64_t) (uintptr_t) hdr, (uint64_t) (uintptr_t) data) == 0, "capset(7) is the own thread in the namespace");
+    hdr[1] = (uint32_t) me;      CHECK(pcap_capset((uint64_t) (uintptr_t) hdr, (uint64_t) (uintptr_t) data) == -EPERM, "capset(host tid) is no number of the namespace");
+    hdr[1] = 8;                  CHECK(pcap_capset((uint64_t) (uintptr_t) hdr, (uint64_t) (uintptr_t) data) == -EPERM, "capset(8): no such task, EPERM");
+    pns_v2h_view = saved; fakeroot = saved_fakeroot;
+}
+
 /* ---- 6. set-uid file with a fake owner; partial chown from two threads ---- */
 static const char *chown_path; static pthread_barrier_t chown_bar;
 static void *chown_half(void *arg) {
     int uid_half = arg != NULL;
+    pcap_load(&worker_cred);                          /* thread-local sets: see priv_worker */
     pthread_barrier_wait(&chown_bar);
     if (uid_half) own_chown(chown_path, 1, -1, 1000, (uint32_t) -1);
     else          own_chown(chown_path, 1, -1, (uint32_t) -1, 50);
@@ -396,6 +418,7 @@ static void t_owner_suid_lock(void) {
     /* two threads: chown(1000,-1) and chown(-1,50) on the same file must both stick */
     int lost = 0, n = 20000;
     chown_path = T "/rf/lk"; fd = open(chown_path, O_CREAT | O_WRONLY, 0644); if (fd >= 0) close(fd);
+    pcap_save(&worker_cred);
     for (int i = 0; i < n; i++) {
         struct own_ov ov; pthread_t a, b;
         removexattr(chown_path, PEMU_OWN_XA); own_chown(chown_path, 1, -1, 1, 1);
@@ -420,6 +443,7 @@ int main(void) {
     t_open_mode();
     mk_tree();
     t_open_priv();
+    t_capset_pid();
     mk_tree();
     t_slots();
     t_stress();

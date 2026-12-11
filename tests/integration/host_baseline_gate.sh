@@ -9,6 +9,10 @@ T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 rc=0
 fail() { echo "host_baseline_gate: $1"; rc=1; }
 R=tests/integration/host_baseline.sh
+# the gate only means something where host_baseline.sh really measures: when it skips (no clang + lld, ...) every doctored baseline "passes" and the
+# checks below would report a failure that is not one.  Skip with it; PEMU_REQUIRE_TESTS makes host_baseline.sh itself fail, and so this gate.
+sh $R "$B" >"$T/o0" 2>&1 || { echo "host_baseline_gate: host_baseline.sh fails with the real baseline: $(tail -5 "$T/o0")"; exit 1; }
+if grep -q 'skipping' "$T/o0"; then echo "host_baseline_gate: host_baseline.sh skips here, so does the gate: $(grep 'skipping' "$T/o0" | tail -1)"; exit 0; fi
 # 1. fewer calls in the baseline than the run makes: every number halved
 awk -F'\t' 'BEGIN{OFS="\t"} /^#/ {print; next} { $3 = int($3 / 2); if ($3 < 1) $3 = 1; print }' tests/data/host_baseline.$(uname -m).txt > "$T/low"
 PEMU_HOST_BASELINE="$T/low" sh $R "$B" >"$T/o1" 2>&1 && fail "a baseline of half the calls passed: $(tail -5 "$T/o1")"

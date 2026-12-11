@@ -178,9 +178,11 @@ static int nf_recvall(int fd, void *b, size_t n) { unsigned char *p = b; while (
 /* IPv4: "a.b.c.d" -> 4 bytes (network order) */
 static int nf_ip4(const char *s, unsigned char ip[4]) {
     for (int i = 0; i < 4; i++) {
-        if (*s < '0' || *s > '9') return -1; unsigned v = 0, d = 0;
+        if (*s < '0' || *s > '9') return -1;
+        unsigned v = 0, d = 0;
         while (*s >= '0' && *s <= '9') { v = v * 10 + (unsigned) (*s++ - '0'); if (++d > 3) return -1; }
-        if (v > 255 || (i < 3 && *s++ != '.')) return -1; ip[i] = (unsigned char) v;
+        if (v > 255 || (i < 3 && *s++ != '.')) return -1;
+        ip[i] = (unsigned char) v;
     }
     return *s == 0 || *s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' ? 0 : -1;
 }
@@ -406,7 +408,9 @@ static int nf_write(const void *b, size_t n) {
 }
 static int nf_line(char *l, size_t cap) {                /* one line without the CRLF; 0 = ok, -1 = error / end */
     size_t n = 0; for (;;) { char c; if (nf_read(&c, 1) != 1) return -1; if (c == '\n') break; if (n + 1 < cap) l[n++] = c; }
-    while (n && l[n - 1] == '\r') n--; l[n] = 0; return 0;
+    while (n && l[n - 1] == '\r') n--;
+    l[n] = 0;
+    return 0;
 }
 
 /* ---------------------------------------------------------------- URL, HTTP, the sink */
@@ -496,7 +500,8 @@ static int nf_get_once(const struct nf_url *u, struct nf_sink *sk, char *loc, si
                 size_t want = sizeof b; if (clen >= 0 && (uint64_t) clen - got < want) want = (size_t) ((uint64_t) clen - got);
                 if (!want) break;
                 ssize_t r = nf_read(b, want); if (r < 0) { nf_err("receive error", NULL); goto out; } if (r == 0) break;
-                if (nf_sink_put(sk, b, (size_t) r)) goto out; got += (uint64_t) r;
+                if (nf_sink_put(sk, b, (size_t) r)) goto out;
+                got += (uint64_t) r;
             }
             if (clen >= 0 && got != (uint64_t) clen) { nf_err("the download was cut short", NULL); goto out; }
         }
