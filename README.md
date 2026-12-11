@@ -11,8 +11,6 @@ Supported (guest = the programs you run, host = the machine you run them on):
 | x86_64 | aarch64 (Termux, Android, arm64 Linux) | interpreter + JIT |
 | x86_64 | x86_64 (Debian, Ubuntu, ...) | interpreter only |
 
-> The aarch64 JIT is tested on an emulated CPU, not yet on real ARM hardware. Device reports are welcome.
-
 ## Install
 
 **.deb** (*Releases*: tagged builds; *Actions → Artifacts*: development builds). No dependencies; `curl` or `wget` is not needed: `pemu install` has its own downloader (TLS 1.3, encrypted, the server certificate is not verified) and uses curl / wget only as a fallback.
