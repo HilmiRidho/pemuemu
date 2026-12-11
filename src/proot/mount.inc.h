@@ -30,7 +30,7 @@ static long core_fuse_mount(const char *src, const char *tgt, const char *fstype
     return 0;
 }
 static long core_mount(const char *src, const char *tgt, unsigned long flags) {
-    if (!core_on || !PEMU_PRIV()) return PLOG_REFUSE(EPERM, "mount: needs a rootfs and fake root");
+    if (!core_on || !PEMU_CAPABLE(PCAP_SYS_ADMIN)) return PLOG_REFUSE(EPERM, "mount: needs a rootfs and fake root");
     if (!(flags & PEMU_MS_BIND) || !src || !tgt) return PLOG_REFUSE(EPERM, "mount: only MS_BIND is supported, other mount types are refused");
     char hs_[PEMU_HP], ht[PEMU_HP], gs[PATH_MAX], gt[PATH_MAX]; struct stat a, b;
     long r = core_path(AT_FDCWD, src, 1, hs_, sizeof hs_, gs); if (r < 0) return r;
@@ -103,7 +103,7 @@ static long core_mount_any(const char *src, const char *tgt, const char *fstype,
     return core_mount(src, tgt, flags);
 }
 static long core_umount(const char *tgt) {
-    if (!core_on || !tgt || !PEMU_PRIV()) return PLOG_REFUSE(EPERM, "umount: needs a rootfs and fake root");
+    if (!core_on || !tgt || !PEMU_CAPABLE(PCAP_SYS_ADMIN)) return PLOG_REFUSE(EPERM, "umount: needs a rootfs and fake root");
     char h[PEMU_HP], gc[PATH_MAX];
     long r = core_path(AT_FDCWD, tgt, 0, h, sizeof h, gc); if (r < 0) return r;
     if (r == 1) return PLOG_REFUSE(EPERM, "umount: target is a raw bind (/dev /proc /sys)");
@@ -135,7 +135,7 @@ static long core_fanotify_mark(long nr, long fd, long flags, long mask, long dir
  * one, never a mix of both (no torn g/gl, h/hl or core_root).  A path that is being resolved right while the root moves
  * resolves against one of the two roots, as with the real syscall.  Returns 0 or -errno. */
 static long core_chroot(const char *path) {
-    if (!core_on || !path || !PEMU_PRIV()) return PLOG_REFUSE(EPERM, "chroot: needs a rootfs and fake root");       /* as the kernel: only root (-0 / -i 0:0) may chroot */
+    if (!core_on || !path || !PEMU_CAPABLE(PCAP_SYS_CHROOT)) return PLOG_REFUSE(EPERM, "chroot: needs a rootfs and fake root");       /* as the kernel: only root (-0 / -i 0:0) may chroot */
     char h[PEMU_HP], gc[PATH_MAX], rh[PATH_MAX]; struct stat st;
     long r = core_path(AT_FDCWD, path, 1, h, sizeof h, gc); if (r < 0) return r;
     if (r == 1) return -EPERM;

@@ -124,6 +124,9 @@ static int core_reexec_opts(char **nv, int k) {
         char *s = malloc(160); RXOK(s); snprintf(s, 160, "%u,%u,%u,%u,%u,%u,%u,%u", core_uid[0], core_uid[1], core_uid[2], core_uid[3], core_gid[0], core_gid[1], core_gid[2], core_gid[3]);
         if (bset) { char *b = malloc(32); RXOK(b); snprintf(b, 32, "%u,%u", buid, core_bgid); nv[k++] = "--base-ids"; nv[k++] = b; }
         nv[k++] = "--ids"; nv[k++] = s;
+        char *cs = malloc(128); RXOK(cs);                        /* the capability sets of the new image (fake_cap.inc.h) */
+        snprintf(cs, 128, "%llx,%llx,%llx,%llx,%llx,%x", (unsigned long long) pcap_e, (unsigned long long) pcap_p, (unsigned long long) pcap_i, (unsigned long long) pcap_b, (unsigned long long) pcap_a, pcap_sec);
+        nv[k++] = "--caps"; nv[k++] = cs;
     }
     if (fakeroot && core_ngrp) {                                 /* supplementary groups: --groups g1,g2,... */
         char *s = malloc((size_t) core_ngrp * 11 + 1); RXOK(s); size_t o = 0; s[0] = 0;

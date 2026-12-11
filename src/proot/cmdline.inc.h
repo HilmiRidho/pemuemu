@@ -72,7 +72,12 @@ static int core_opt(int argc, char **argv, int *a) {
         if (*a + 1 >= argc || sscanf(argv[++*a], "%u,%u,%u,%u,%u,%u,%u,%u", x, x + 1, x + 2, x + 3, x + 4, x + 5, x + 6, x + 7) != 8) return -1;
         for (int i = 0; i < 4; i++) { core_uid[i] = x[i]; core_gid[i] = x[4 + i]; }
         if (!bset) { buid = core_uid[PEMU_R]; core_bgid = core_gid[PEMU_R]; bset = 1; }   /* old caller without --base-ids */
-        fakeroot = 1; return 1;
+        fakeroot = 1; pcap_reset(); return 1;                    /* the capabilities of an old caller without --caps: root has all, others none */
+    }
+    if (!strcmp(o, "--caps")) {                                   /* hidden: effective,permitted,inheritable,bounding,ambient (hex),securebits (after --ids) */
+        unsigned long long x[5]; unsigned sb;
+        if (*a + 1 >= argc || sscanf(argv[++*a], "%llx,%llx,%llx,%llx,%llx,%x", x, x + 1, x + 2, x + 3, x + 4, &sb) != 6) return -1;
+        pcap_e = x[0] & PCAP_ALL; pcap_p = x[1] & PCAP_ALL; pcap_i = x[2] & PCAP_ALL; pcap_b = x[3] & PCAP_ALL; pcap_a = x[4] & PCAP_ALL; pcap_sec = sb & 0xffu; memcpy(pcap_uid, core_uid, sizeof pcap_uid); return 1;
     }
     if (!strcmp(o, "--groups")) {                                 /* hidden: the supplementary groups g1,g2,... (after --ids) */
         if (*a + 1 >= argc) return -1;

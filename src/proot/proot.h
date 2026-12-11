@@ -51,6 +51,8 @@
 #include "extfs.inc.h"        /* the image file system and its guest-facing operations (--img): independent of the rest */
 #include "tar.inc.h"
 #define PV_CRED(u, g) pv_cred(u, g)
+static long fcap_ximg(const char *name, int op, const void *val, size_t vl);
+#define PV_XCAP(name, op, val, vl) fcap_ximg(name, op, val, vl)        /* fake_cap.inc.h */
 #define PV_INGRP(g) pv_ingrp(g)
 /* inotify on the image: the operations of image_vfs.inc.h report what they change (image_notify.inc.h, which needs the image glue and comes after it) */
 static void pn_event(uint32_t mask, uint32_t dir, const char *nm, size_t nl, uint32_t ino, uint32_t cookie);
@@ -96,6 +98,7 @@ static void wm_stat(uint32_t ino);
 #include "sysv_ipc.inc.h"       /* System V semaphores and message queues in the same session table */
 #include "exec.inc.h"
 #include "mount.inc.h"
+#include "fake_cap.inc.h"          /* virtual capabilities of a fake identity */
 #include "fake_id.inc.h"
 #include "kernel_release.inc.h"
 #include "exit.inc.h"

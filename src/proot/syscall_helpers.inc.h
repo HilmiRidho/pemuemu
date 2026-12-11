@@ -30,9 +30,16 @@ static void fakeproc_statx(unsigned char *sx, const struct stat *fs) {
     *(int64_t*) (sx + 64) = *(int64_t*) (sx + 96) = *(int64_t*) (sx + 112) = (int64_t) fs->st_mtime;   /* atime, ctime, mtime */
 }
 /* syscalls whose EPERM becomes success for a fake root (proot's fake_id0: mknod, chmod, chown, setxattr) */
-static int core_forced(long nr) {
-    return nr == HOP_mknodat || nr == HOP_fchmodat || nr == 452 || nr == HOP_fchownat || nr == HOP_setxattr || nr == HOP_lsetxattr;
+/* the capabilities that allow it (any of them): mknod = CAP_MKNOD, chmod = CAP_FOWNER, chown = CAP_CHOWN, setxattr = CAP_FOWNER / CAP_SYS_ADMIN / CAP_SETFCAP; 0 = not forced */
+#define PCAP_XATTR_MASK (PCM(PCAP_FOWNER) | PCM(PCAP_SYS_ADMIN) | PCM(PCAP_SETFCAP))
+static uint64_t core_fmask(long nr) {
+    if (nr == HOP_mknodat) return PCM(PCAP_MKNOD);
+    if (nr == HOP_fchmodat || nr == 452) return PCM(PCAP_FOWNER);
+    if (nr == HOP_fchownat) return PCM(PCAP_CHOWN);
+    if (nr == HOP_setxattr || nr == HOP_lsetxattr) return PCAP_XATTR_MASK;
+    return 0;
 }
+static int core_forced(long nr) { return core_fmask(nr) != 0; }
 /* link2symlink on the stat family: the answer is the stat of the file behind a fake hard link, with its link count.
  * 1 = *x is the result of the call */
 static int l2s_stat(long nr, long dfd, const char *p, long a2, long a3, long a4, long *x) {
@@ -67,7 +74,13 @@ static long callat_ov(long nr, long dfd, const char *p, int follow, long a2, lon
     if (r < 0) return r;
     long x = r == 0 ? hs(nr, (long) AT_FDCWD, (long) host, a2, a3, a4, a5) : hs(nr, dfd, (long) p, a2, a3, a4, a5);
     if (nr == HOP_unlinkat && (a2 & AT_REMOVEDIR)) fdc_bump();                 /* rmdir: an open dirfd of that directory is gone */
-    if (core_forced(nr)) x = (nr == HOP_fchownat) ? force_acc(x) : core_force(x);
+    if (core_forced(nr)) x = (nr == HOP_fchownat) ? force_acc(x) : core_force_c(x, core_fmask(nr));
+    if (nr == HOP_fchownat && x == 0) {
+        if (!p || !*p) fcap_kill_fd((int) dfd);
+        else if (r == 0) fcap_kill(host, follow);
+        else if (p[0] == '/' || dfd == AT_FDCWD) fcap_kill(p, follow);
+        else { char at[PEMU_HP]; snprintf(at, sizeof at, "/proc/self/fd/%d/%s", (int) dfd, p); fcap_kill(at, follow); }
+    }
     if (r == 0 && x == 0) {                               /* the path is still pinned (tfd): remember / look up the fake owner */
         if (nr == HOP_fchownat && p && *p) own_chown(host, follow, -1, own_u, own_g);
         else if (ov && (nr == HOP_newfstatat || nr == HOP_statx) && own_on()) {
@@ -96,8 +109,9 @@ static long call1(long nr, const char *p, int follow, long a1, long a2, long a3,
     char host[PEMU_HP]; int tfd; long r = path_s(core_mutating(nr), AT_FDCWD, p, follow, host, sizeof host, NULL, &tfd);
     if (r < 0) return r;
     long x = hs(nr, (long) (r == 0 ? host : p), a1, a2, a3, a4, a5);
+    if (nr == HOP_truncate && x == 0) fcap_kill(r == 0 ? host : p, 1);
     if (tfd >= 0) host_close(tfd);
-    if (core_forced(nr)) x = (nr == HOP_fchownat) ? force_acc(x) : core_force(x);
+    if (core_forced(nr)) x = (nr == HOP_fchownat) ? force_acc(x) : core_force_c(x, core_fmask(nr));
     return x;
 }
 /* nr(olddfd, old, newdfd, new, flags) : rename / renameat2 / link */

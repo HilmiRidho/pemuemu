@@ -75,6 +75,9 @@ struct vfs_rec { uint64_t magic; uint32_t ino, flags; uint64_t cookie; };
 #ifndef PV_INGRP
 #define PV_INGRP(g) ((void) (g), 0)                                      /* the includer's hook: is g one of the supplementary groups of the fake user */
 #endif
+#ifndef PV_XCAP
+#define PV_XCAP(name, op, val, vl) ((void) (name), (void) (op), (void) (val), (void) (vl), 0L)   /* the includer's hook: the checks of a write (op 1) / removal (op 2) of security.capability, 0 or -errno (proot.h sets it) */
+#endif
 #ifndef PV_CRED
 #define PV_CRED(u, g) ((void) (u), (void) (g), 0)                        /* the includer's hook: 1 and the fake fsuid / fsgid when a non-root user is to be checked, 0 for none (proot.h sets it) */
 #endif
@@ -256,6 +259,8 @@ static long vfs_fdpath(long fd, char *out, size_t sz) {
 }
 
 /* ---- open.  flags: the host's O_* values.  Returns a new fd (the placeholder) or -errno. */
+/* the file's content or owner changed: its capabilities go (the kernel's ATTR_KILL_PRIV) */
+static void vfs_killpriv(uint32_t ino) { if (img_xget(ino, "security.capability", NULL, 0) > 0) (void) img_xremove(ino, "security.capability"); }
 static long vfs_open(uint32_t base, const char *path, long flags, uint32_t mode, uint32_t uid, uint32_t gid) {
     uint32_t dir, ino, isd = 0; char nm[256]; size_t nl; long r;
     int follow = !(flags & PV_ONOFOLLOW);
@@ -296,7 +301,7 @@ static long vfs_open(uint32_t base, const char *path, long flags, uint32_t mode,
                                    if (flags & PV_OTRUNC) acc |= 2u;
                                    if ((r = vfs_perm(ino, acc)) < 0) return r; }
         if (!S_ISDIR(st.mode) && !S_ISREG(st.mode) && !(flags & PV_OPATH)) return -ENXIO;                  /* device nodes, fifos, sockets: /dev comes from the host */
-        if ((flags & PV_OTRUNC) && S_ISREG(st.mode) && (flags & PV_OACC) != 0 && !(flags & PV_OPATH)) { if ((r = img_truncate(ino, 0)) < 0) return r; PV_WM_RESIZE(ino, 0); PV_NOTIFY(PVN_MODIFY, dir, nm, nl, ino, 0); }
+        if ((flags & PV_OTRUNC) && S_ISREG(st.mode) && (flags & PV_OACC) != 0 && !(flags & PV_OPATH)) { if ((r = img_truncate(ino, 0)) < 0) return r; vfs_killpriv(ino); PV_WM_RESIZE(ino, 0); PV_NOTIFY(PVN_MODIFY, dir, nm, nl, ino, 0); }
     }
     long fd = vfs_mkfd(ino, (uint32_t) flags, path);
     if (fd >= 0 && !(flags & PV_OPATH)) PV_NOTIFY(PVN_OPEN | isd, nl ? dir : 0, nm, nl, ino, 0);        /* IN_OPEN (after IN_CREATE, as the kernel); O_PATH opens send none */
@@ -320,6 +325,7 @@ static long vfs_write(long fd, const void *buf, size_t n, int64_t off) {
     long pos = (rc.flags & PV_OAPPEND) ? -2 : off >= 0 ? off : vfs_pos(fd); if (pos < 0 && pos != -2) return pos;
     { long cr = vfs_fs_cap(rc.ino, pos, &n); if (cr < 0) return cr; }                  /* RLIMIT_FSIZE / quota */
     long r = img_write(rc.ino, pos == -2 ? UINT64_MAX : (uint64_t) pos, buf, n);
+    if (r > 0) vfs_killpriv(rc.ino);
     if (r > 0) PV_WM_WROTE(rc.ino, pos == -2 ? UINT64_MAX : (uint64_t) pos, buf, (size_t) r);
     if (r > 0 && off < 0) {                                              /* an O_APPEND write leaves the position at the new end */
         if (pos == -2) { struct img_st st; if (img_stat(rc.ino, &st) == 0) hs(HOP_lseek, fd, (long) st.size, 0, 0, 0, 0); }
@@ -350,7 +356,7 @@ static long vfs_ftruncate(long fd, uint64_t size) {
     if ((rc.flags & PV_OACC) == 0) return -EINVAL;
     { long cr = vfs_fs_grow(rc.ino, size); if (cr < 0) return cr; }
     long tr = img_truncate(rc.ino, size);
-    if (tr == 0) { PV_WM_RESIZE(rc.ino, size); PV_NOTIFY_FD(PVN_MODIFY, fd, rc.ino); }
+    if (tr == 0) { vfs_killpriv(rc.ino); PV_WM_RESIZE(rc.ino, size); PV_NOTIFY_FD(PVN_MODIFY, fd, rc.ino); }
     return tr;
 }
 
@@ -493,7 +499,9 @@ static long vfs_chown_ino(uint32_t ino, uint32_t uid, uint32_t gid) {      /* ui
     struct img_st st; long r = vfs_owner(ino, &st); if (r < 0) return r;
     { uint32_t fu = 0, fg = 0; if (PV_CRED(&fu, &fg) && ((uid != 0xffffffffu && uid != st.uid) || (gid != 0xffffffffu && gid != st.gid && gid != fg && !PV_INGRP(gid)))) return -EPERM; }
     unsigned m = (uid != 0xffffffffu ? 2u : 0) | (gid != 0xffffffffu ? 4u : 0);
-    return m ? img_setattr(ino, m, 0, uid, gid, 0, 0) : 0;
+    r = m ? img_setattr(ino, m, 0, uid, gid, 0, 0) : 0;
+    if (r == 0 && !S_ISDIR(st.mode)) vfs_killpriv(ino);
+    return r;
 }
 static long vfs_chmod(uint32_t base, const char *path, int follow, uint32_t mode) {
     uint32_t ino; long r = vfs_lookup(base, path, follow, &ino); if (r < 0) return r;
@@ -516,7 +524,7 @@ static long vfs_truncate_path(uint32_t base, const char *path, uint64_t size) {
     if ((r = vfs_perm(ino, 2)) < 0) return r;
     if ((r = vfs_fs_grow(ino, size)) < 0) return r;
     r = img_truncate(ino, size);
-    if (r == 0) { PV_WM_RESIZE(ino, size); vfs_note_path(PVN_MODIFY, base, path, 1, ino); }
+    if (r == 0) { vfs_killpriv(ino); PV_WM_RESIZE(ino, size); vfs_note_path(PVN_MODIFY, base, path, 1, ino); }
     return r;
 }
 static __attribute__((unused)) long vfs_utimes(uint32_t base, const char *path, int follow, int set_a, uint32_t a, int set_m, uint32_t m) {
@@ -566,11 +574,13 @@ static long vfs_xget(uint32_t ino, const char *name, void *buf, size_t sz) {
     return img_xget(ino, name, buf, sz);
 }
 static long vfs_xset(uint32_t ino, const char *name, const void *val, size_t vl, int flags) {
-    long r = vfs_xcheck(ino, name, 1); if (r < 0) return r;
+    long r = PV_XCAP(name, 1, val, vl); if (r < 0) return r;
+    r = vfs_xcheck(ino, name, 1); if (r < 0) return r;
     return img_xset(ino, name, val, vl, flags);
 }
 static long vfs_xremove(uint32_t ino, const char *name) {
-    long r = vfs_xcheck(ino, name, 1); if (r < 0) return r;
+    long r = PV_XCAP(name, 2, NULL, 0); if (r < 0) return r;
+    r = vfs_xcheck(ino, name, 1); if (r < 0) return r;
     return img_xremove(ino, name);
 }
 static long vfs_xlist(uint32_t ino, char *buf, size_t sz) {

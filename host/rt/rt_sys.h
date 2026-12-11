@@ -65,6 +65,8 @@ int getrlimit(__rlimit_resource_t r, struct rlimit *l) { return (int) rt_sys(SYS
 int setxattr(const char *p, const char *n, const void *v, size_t s, int f) { return (int) rt_sys(SYS_setxattr, p, n, v, s, f); }
 int lsetxattr(const char *p, const char *n, const void *v, size_t s, int f) { return (int) rt_sys(SYS_lsetxattr, p, n, v, s, f); }
 int fsetxattr(int fd, const char *n, const void *v, size_t s, int f) { return (int) rt_sys(SYS_fsetxattr, fd, n, v, s, f); }
+int removexattr(const char *p, const char *n) { return (int) rt_sys(SYS_removexattr, p, n); }
+int lremovexattr(const char *p, const char *n) { return (int) rt_sys(SYS_lremovexattr, p, n); }
 ssize_t getxattr(const char *p, const char *n, void *v, size_t s) { return (ssize_t) rt_sys(SYS_getxattr, p, n, v, s); }
 ssize_t lgetxattr(const char *p, const char *n, void *v, size_t s) { return (ssize_t) rt_sys(SYS_lgetxattr, p, n, v, s); }
 ssize_t fgetxattr(int fd, const char *n, void *v, size_t s) { return (ssize_t) rt_sys(SYS_fgetxattr, fd, n, v, s); }

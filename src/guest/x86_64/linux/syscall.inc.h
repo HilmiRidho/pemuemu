@@ -58,15 +58,23 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     case 117: RET(idcall(PEMU_SETRESUID, a0, a1, a2)); case 119: RET(idcall(PEMU_SETRESGID, a0, a1, a2));
     case 122: RET(idcall(PEMU_SETFSUID, a0, 0, 0));   case 123: RET(idcall(PEMU_SETFSGID, a0, 0, 0));
     case 93: { long r = force_acc(hs(HOP_fchown, (long) a0, (long) chown_id(a1, core_uid, getuid()), (long) chown_id(a2, core_gid, getgid()), 0, 0, 0));
-               if (r == 0) own_chown(NULL, 0, (int) a0, a1, a2);
+               if (r == 0) { fcap_kill_fd((int) a0); own_chown(NULL, 0, (int) a0, a1, a2); }
                RET(r); }
-    case 91: RET(core_force(hs(HOP_fchmod, (long) a0, (long) a1, 0, 0, 0, 0)));
-    case 190: RET(core_force(hs(HOP_fsetxattr, (long) a0, (long) a1, (long) a2, (long) a3, (long) a4, 0)));
+    case 91: RET(core_force_c(hs(HOP_fchmod, (long) a0, (long) a1, 0, 0, 0, 0), PCM(PCAP_FOWNER)));
+    case 190: { const char *xn; long e = fcap_xname(a1, &xn, 1, a2, a3); if (e) RET(e);      /* security.capability of a host file: PEMU_FCAP_XA (fake_cap.inc.h) */
+                RET(core_force_c(hs(HOP_fsetxattr, (long) a0, (long) xn, (long) a2, (long) a3, (long) a4, 0), PCAP_XATTR_MASK)); }
+    case 193: { if (core_fuse_sys(n, a0, a1, a2, a3, res)) return 1;    /* an fd of a FUSE mount: its server answers */
+                const char *xn; long e = fcap_xname(a1, &xn, 0, 0, 0); if (e) RET(e);
+                RET(hs(HOP_fgetxattr, (long) a0, (long) xn, (long) a2, (long) a3, 0, 0)); }
+    case 199: { const char *xn; long e = fcap_xname(a1, &xn, 2, 0, 0); if (e) RET(e);
+                RET(hs(HOP_fremovexattr, (long) a0, (long) xn, 0, 0, 0, 0)); }
     case 160: if (!a1) break; RET(core_rlimit(0, (long) a0, (const void*) a1, NULL));      /* setrlimit: same layout as rlimit64 on x86_64 */
     case 302: if (!a2) break; RET(core_rlimit((long) a0, (long) a1, (const void*) a2, (void*) a3));
-    case 126: RET(force_ns(hs(HOP_capset, (long) a0, (long) a1, 0, 0, 0, 0)));
+    case 125: { long cr; if (pcap_capget(a0, a1, &cr)) RET(cr); break; }       /* the virtual sets (fake_cap.inc.h); another process: the host */
+    case 126: RET(pcap_capset(a0, a1));
+    case 157: { long pr; if (pcap_prctl(a0, a1, a2, a3, a4, &pr)) RET(pr); break; }
     case 116: {                                       /* setgroups: recorded (needs fake root); the host's groups are not touched */
-        if (!PEMU_PRIV()) RET(-EPERM);
+        if (!PEMU_CAPABLE(PCAP_SETGID)) RET(-EPERM);
         if (a0 > PEMU_NGRP) RET(-EINVAL);
         uint32_t g[PEMU_NGRP]; if (a0 && guest_copy(0, (void*) a1, g, (size_t) a0 * 4) < 0) RET(-EFAULT);
         memcpy(core_grp, g, (size_t) a0 * 4); core_ngrp = (unsigned) a0; RET(0); }
@@ -158,14 +166,14 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     case 137: RET(pis_host_sf_fix(call1(HOP_statfs, p0, 1, (long) a1, 0, 0, 0, 0), (u8*) a1));      /* a host path on the image's own host file system reports the image's size */
     case 138: RET(pis_host_sf_fix(hs(HOP_fstatfs, (long) a0, (long) a1, 0, 0, 0, 0), (u8*) a1));
 #ifdef HOP_setxattr
-    case 188: RET(call1(HOP_setxattr, p0, 1, (long) a1, (long) a2, (long) a3, (long) a4, 0));
-    case 189: RET(call1(HOP_lsetxattr, p0, 0, (long) a1, (long) a2, (long) a3, (long) a4, 0));
-    case 191: RET(call1(HOP_getxattr, p0, 1, (long) a1, (long) a2, (long) a3, 0, 0));
-    case 192: RET(call1(HOP_lgetxattr, p0, 0, (long) a1, (long) a2, (long) a3, 0, 0));
-    case 194: RET(call1(HOP_listxattr, p0, 1, (long) a1, (long) a2, 0, 0, 0));
-    case 195: RET(call1(HOP_llistxattr, p0, 0, (long) a1, (long) a2, 0, 0, 0));
-    case 197: RET(call1(HOP_removexattr, p0, 1, (long) a1, 0, 0, 0, 0));
-    case 198: RET(call1(HOP_lremovexattr, p0, 0, (long) a1, 0, 0, 0, 0));
+    case 188: case 189: { const char *xn; long e = fcap_xname(a1, &xn, 1, a2, a3); if (e) RET(e);      /* security.capability of a host file: PEMU_FCAP_XA (fake_cap.inc.h) */
+                          RET(call1(n == 188 ? HOP_setxattr : HOP_lsetxattr, p0, n == 188, (long) xn, (long) a2, (long) a3, (long) a4, 0)); }
+    case 191: case 192: { const char *xn; long e = fcap_xname(a1, &xn, 0, 0, 0); if (e) RET(e);
+                          RET(call1(n == 191 ? HOP_getxattr : HOP_lgetxattr, p0, n == 191, (long) xn, (long) a2, (long) a3, 0, 0)); }
+    case 194: case 195: RET(fcap_list(p0, -1, n == 194, a1, a2));
+    case 196: RET(fcap_list(NULL, (int) a0, 0, a1, a2));
+    case 197: case 198: { const char *xn; long e = fcap_xname(a1, &xn, 2, 0, 0); if (e) RET(e);
+                          RET(call1(n == 197 ? HOP_removexattr : HOP_lremovexattr, p0, n == 197, (long) xn, 0, 0, 0, 0)); }
 #endif
     case 92:  RET(core_callat(HOP_fchownat, AT_FDCWD, p0, 1, (long) a1, (long) a2, 0, 0));
     case 94:  RET(core_callat(HOP_fchownat, AT_FDCWD, p0, 0, (long) a1, (long) a2, AT_SYMLINK_NOFOLLOW, 0));
@@ -219,6 +227,16 @@ static long gsys_raw(CPU*c, int*noset) {
     if (sysv_hook(n, a0, a1, a2, a3, a4, &r)) return r;                           /* System V shm / semaphores / message queues: answered here, not by the host kernel, with or without a rootfs (shm.inc.h, sysv_ipc.inc.h) */
     if (aud_on && aud_sys(n, a0, a1, a2, a3, a4, &r)) return r;                  /* --audio: ALSA /dev/snd (proot/audio.inc.h) */
     if ((core_on || fakeroot || kset) && core_sys(n, a0, a1, a2, a3, a4, a5, &r)) return r;
+    if (n == 202 && !g_internal && !a3 && ((a1 & 127) == 0 || ((a1 & 127) == 9 && (u32) a5 == 0xffffffffu))) {
+        /* FUTEX_WAIT without a timeout: a signal that the host handler noted just before the host call would be seen only after the wait (a lost wake-up: the
+         * setxid broadcast of a C library hung on it).  Wait in slices and look at the pending signals between them.  Not in pemu's own io_uring threads. */
+        struct timespec ts = { 0, 50000000 };
+        for (;;) {
+            if (*PENDP()) return -EINTR;
+            long fr = hs(HOP_futex, (long) a0, (long) (a1 & ~(127ULL | 256ULL)), (long) a2, (long) &ts, 0, 0);
+            if (fr != -ETIMEDOUT) return fr;
+        }
+    }
     switch (n) {
 #ifdef HAVE_JIT
     case 231: jit_report(); exit_hook(); return hs(HOP_exit_group, (long) a0, 0, 0, 0, 0, 0);

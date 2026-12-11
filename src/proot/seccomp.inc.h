@@ -445,7 +445,7 @@ static long sc_set_filter(unsigned flags, const void *uprog) {
     if ((flags & 16u) && !(flags & 1u)) return -EINVAL;
     if ((flags & 32u) && !(flags & 8u)) return -EINVAL;                        /* WAIT_KILLABLE_RECV needs NEW_LISTENER */
     if ((flags & 8u) && (flags & 1u) && !(flags & 16u)) return -EINVAL;        /* NEW_LISTENER with TSYNC needs TSYNC_ESRCH (the kernel's rule) */
-    if (!sc_nnp() && !(fakeroot && core_uid[PEMU_E] == 0)) return -EACCES;   /* no CAP_SYS_ADMIN, no no_new_privs: as the kernel */
+    if (!sc_nnp() && !PEMU_CAPABLE(PCAP_SYS_ADMIN)) return -EACCES;   /* no CAP_SYS_ADMIN, no no_new_privs: as the kernel */
     if (core_sct.strict || sc_gstrict) return -EINVAL;
     uint8_t fp[16]; int e = sc_copyin(fp, uprog, sizeof fp);            /* struct sock_fprog { u16 len; struct sock_filter *filter; } */
     if (e) return e;

@@ -35,7 +35,7 @@ static long do_execve(const char*path, char**argv, char**envp) {
     /* set-uid file: effective + saved id become the file's owner for the new image.  This must happen BEFORE core_reexec_opts() writes
        the --ids option: it was done after, so the new image always started with the old ids and a set-uid helper (dbus-daemon-launch-helper)
        ran with euid != 0 ("The permission of the setuid helper is not correct").  Undone below if the exec does not happen. */
-    struct idsave ids; exec_ids(hp, &ids);
+    struct idsave ids; long ier = exec_ids(hp, &ids); if (ier < 0) { free(nv); return ier; }
     if (core_on) { k = core_reexec_opts(nv, k); if (k < 0) { exec_ids_undo(&ids); free(nv); return -ENOMEM; } }
     else { k = sysv_reexec_opts(nv, k); if (k < 0) { exec_ids_undo(&ids); free(nv); return -ENOMEM; } }      /* no rootfs: the new image still joins the System V session (shm.inc.h) */
     if (xfd >= 0) {                                        /* hand the open file to the new image: it is closed there once loaded */

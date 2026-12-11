@@ -310,6 +310,7 @@ struct ur_pbm { struct ur_pbm *next; u16 bgid; int fd; u8 *mem; size_t len; };  
 struct ur_wake { int fd[2]; u64 dev, ino; };
 
 struct ur {
+    struct pcap_cred cr;                              /* capability sets of the submitter (the creator, for SQPOLL): the service thread runs the requests with them (fake_cap.inc.h) */
     int used; u64 dev, ino;                           /* identity of the ring fd (a memfd inode) */
     int fd;                                           /* the fd of the memfd as the program got it (informational) */
     volatile int lk; u32 regrefs;
@@ -786,6 +787,7 @@ static long ur_setup(u32 entries, u8 *pp) {
         ur_gunlock();
         r->dev = r->ino = ~0ULL;                                     /* the memfd goes away below: nothing may match it by identity (ur_find) */
     }
+    pcap_save(&r->cr);
     r->used = 1;
     ur_any = 1;                                                      /* from now on mmap(file) has to look whether the file is a ring (syscall.inc.h) */
     mt_barriers();                                                   /* the program and pemu now share memory: x86 ordering from here on */
@@ -1612,6 +1614,7 @@ static long ur_enter(u64 fd, u64 to_submit, u64 min_complete, u64 flags, u64 arg
     if (!r) return -EBADF;
     ur_lock(r);
     if (!r->enabled) { ur_unlock(r); return -EBADFD; }
+    if (!(r->flags & UR_SETUP_SQPOLL)) pcap_save(&r->cr);      /* the requests run with the sets of the thread that submits them */
     r->gen++;
     long ret = 0;
     if (r->flags & UR_SETUP_SQPOLL) {                          /* the service thread submits; enter only wakes it and waits */

@@ -18,6 +18,7 @@ struct ur_job {
     u8 raw;                                           /* 1: nr is a HOP_ host operation (futex), 0: a guest system call number */
     u8 sync;                                          /* a futex wait: cancelling it waits for the thread, as futex_unqueue() does */
     u8 open;                                          /* the result is a new descriptor */
+    struct pcap_cred cr;                              /* capability sets of the submitter: the worker thread has none of its own */
     u64 data[];                                       /* copies of what the program may reuse once the submit returned (path, address, futex list) */
 };
 #define UR_MAXJOBS 512
@@ -65,7 +66,7 @@ static void ur_job_finish(struct ur *r, struct ur_job *j, long res);
 
 static void *ur_job_main(void *arg) {
     struct ur_job *j = arg;
-    ur_thread_init(j->cpu);
+    ur_thread_init(j->cpu); pcap_load(&j->cr);
     j->tid = (int) hs(HOP_gettid, 0, 0, 0, 0, 0, 0);
     long res = -ECANCELED;
     while (!j->abort) {
@@ -104,7 +105,7 @@ static struct ur_job *ur_job_new(struct ur *r, struct ur_req *q, size_t extra) {
     if (!j) return NULL;
     j->cpu = calloc(1, sizeof(CPU));
     if (!j->cpu) { free(j); return NULL; }
-    j->r = r; j->q = q;
+    j->r = r; j->q = q; pcap_save(&j->cr);
     return j;
 }
 static int ur_job_go(struct ur_req *q, struct ur_job *j) {      /* 0, with q waiting for the worker; or -EAGAIN */
@@ -216,6 +217,7 @@ static void *ur_svc_main(void *arg) {
             if (r->used != 1) continue;
             if (!ur_trylock(r)) { UR_SOONER(now + 100000); continue; }
             if (r->used == 1 && r->enabled && !r->foreign && !(r->flags & UR_SETUP_DEFER_TASKRUN)) {
+                pcap_load(&r->cr);                         /* the requests of this ring run as its submitter */
                 if (r->flags & UR_SETUP_SQPOLL) hot |= ur_sqpoll(r, now);
                 if ((r->pend || r->ovf) && ur_alive(r)) {
                     /* a multishot POLL_ADD that has reported stays quiet until its descriptor stops being ready (or the program enters the ring) */

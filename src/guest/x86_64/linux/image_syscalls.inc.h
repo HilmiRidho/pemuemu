@@ -241,7 +241,7 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
               if ((rc.flags & O_ACCMODE) == O_RDONLY || (rc.flags & O_PATH)) RET(-EBADF);
               if (!(a1 & 1) && a2 + a3 >= a2 && (r = vfs_fs_grow(rc.ino, a2 + a3)) < 0) RET(r);          /* the size grows: RLIMIT_FSIZE / quota */
               r = img_falloc(rc.ino, (int) a1, a2, a3);
-              if (r == 0) { wm_falloc(rc.ino, (int) a1, a2, a3); PV_NOTIFY_FD(PVN_MODIFY, (int) a0, rc.ino); }
+              if (r == 0) { vfs_killpriv(rc.ino); wm_falloc(rc.ino, (int) a1, a2, a3); PV_NOTIFY_FD(PVN_MODIFY, (int) a0, rc.ino); }
               RET(r);
     case 74: case 75: case 277: FD(a0); wm_sync(rc.ino); (void) img_fsync(); RET(0);        /* fsync, fdatasync, syncfs: the stores of a shared map reach the image first */
     case 221: case 187: FD(a0); RET(0);                                                              /* fadvise64, readahead */
@@ -421,7 +421,7 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
     case 133: case 259: {
         const char *p = (const char*) (n == 133 ? a0 : a1); u64 md = n == 133 ? a1 : a2, dv = n == 133 ? a2 : a3;
         PATH(n == 133 ? (long) AT_FDCWD : (long) a0, p, 0, 0);
-        if (((md & S_IFMT) == S_IFCHR || (md & S_IFMT) == S_IFBLK) && !fakeroot) RET(-EPERM);   /* a device node is for root */
+        if (((md & S_IFMT) == S_IFCHR || (md & S_IFMT) == S_IFBLK) && !PEMU_CAPABLE(PCAP_MKNOD)) RET(-EPERM);   /* a device node is for root */
         RET(vfs_mknod(IMG_ROOT, gc, (uint32_t) md, (uint64_t) dv, uid, gid)); }
     case 76:  { PATH(AT_FDCWD, a0, 1, 0); if ((s64) a1 < 0) RET(-EINVAL); RET(vfs_truncate_path(IMG_ROOT, gc, (uint64_t) a1)); }
     case 80:  { PATH(AT_FDCWD, a0, 1, 0); r = vfs_chdir(IMG_ROOT, gc); if (r == 0) { core_lock(); strcpy(core_cwd, gc); core_unlock(); } RET(r); }

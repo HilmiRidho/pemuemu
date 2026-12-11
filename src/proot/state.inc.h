@@ -90,8 +90,6 @@ static void core_note(int sev, const char *fmt, ...) {
 #define PEMU_PUID(u) ((fakeroot && bset && (u) == huid) ? buid : PEMU_UID(u))
 #define PEMU_PGID(g) ((fakeroot && bset && (g) == hgid) ? core_bgid : PEMU_GID(g))
 /* ids put in the auxiliary vector of a new program */
-/* the identity image_vfs.inc.h checks file permissions with (PV_CRED): a fake non-root user only; fake root and a session without fake ids are not checked */
-static int pv_cred(uint32_t *u, uint32_t *g) { if (!fakeroot || core_uid[PEMU_F] == 0) return 0; *u = core_uid[PEMU_F]; *g = core_gid[PEMU_F]; return 1; }
 /* supplementary groups of the fake identity (setgroups / getgroups under fake ids): kept per process like core_uid, handed on by fork and by --groups on exec */
 #define PEMU_NGRP 1024
 static uint32_t core_grp[PEMU_NGRP]; static unsigned core_ngrp;
@@ -100,12 +98,38 @@ static unsigned at_uid(void)  { return fakeroot ? core_uid[PEMU_R] : (unsigned) 
 static unsigned at_euid(void) { return fakeroot ? core_uid[PEMU_E] : (unsigned) geteuid(); }
 static unsigned at_gid(void)  { return fakeroot ? core_gid[PEMU_R] : (unsigned) getgid(); }
 static unsigned at_egid(void) { return fakeroot ? core_gid[PEMU_E] : (unsigned) getegid(); }
-/* "the tracee is supposed to have the capability": fake root (effective uid 0) */
-#define PEMU_PRIV() (fakeroot && core_uid[PEMU_E] == 0)
-/* a call that fails with EPERM succeeds when the guest is supposed to hold the capability */
-static long core_force(long r) { return (r == -EPERM && PEMU_PRIV()) ? 0 : r; }
-/* as core_force, but also for calls the host (Android seccomp) answers with ENOSYS: setgroups, capset */
-static long force_ns(long r) { return ((r == -EPERM || r == -ENOSYS) && PEMU_PRIV()) ? 0 : r; }
+/* Virtual capabilities (fake_cap.inc.h).  Under fake ids the guest's capability sets are pemu's own state, never the host's: effective, permitted,
+ * inheritable, bounding, ambient and the securebits, per process, copied by fork, transformed by set*uid and execve as the kernel does it.
+ * The numbers are the Linux capability numbers (linux/capability.h; the last one is CAP_CHECKPOINT_RESTORE). */
+enum { PCAP_CHOWN = 0, PCAP_DAC_OVERRIDE = 1, PCAP_DAC_READ_SEARCH = 2, PCAP_FOWNER = 3, PCAP_FSETID = 4, PCAP_SETGID = 6, PCAP_SETUID = 7, PCAP_SETPCAP = 8,
+       PCAP_LINUX_IMMUTABLE = 9, PCAP_SYS_CHROOT = 18, PCAP_SYS_ADMIN = 21, PCAP_SYS_RESOURCE = 24, PCAP_MKNOD = 27, PCAP_SETFCAP = 31,
+       PCAP_MAC_OVERRIDE = 32, PCAP_CHECKPOINT_RESTORE = 40, PCAP_LAST = 40 };
+#define PCM(c) (1ULL << (c))
+#define PCAP_ALL ((1ULL << (PCAP_LAST + 1)) - 1)
+/* The sets belong to a THREAD, as in the kernel (a thread has its own cred): thread-local, copied to a new thread by clone_thread() and to the helper threads of the
+ * emulated io_uring (pcap_save / pcap_load), kept by fork (the forking thread is the child's only thread) and handed to a new image by --caps on exec.
+ * pcap_uid: the user ids these sets were last adjusted to (a thread of a setxid broadcast finds core_uid already changed by its sibling, see pcap_uid_changed). */
+static __thread uint64_t pcap_e, pcap_p, pcap_i, pcap_b = PCAP_ALL, pcap_a;       /* effective, permitted, inheritable, bounding, ambient */
+static __thread unsigned pcap_sec;                                       /* securebits (fake_cap.inc.h) */
+static __thread unsigned pcap_uid[4];
+struct pcap_cred { uint64_t e, p, i, b, a; unsigned sec, uid[4]; };
+static void pcap_save(struct pcap_cred *c) { c->e = pcap_e; c->p = pcap_p; c->i = pcap_i; c->b = pcap_b; c->a = pcap_a; c->sec = pcap_sec; memcpy(c->uid, pcap_uid, sizeof c->uid); }
+static void pcap_load(const struct pcap_cred *c) { pcap_e = c->e; pcap_p = c->p; pcap_i = c->i; pcap_b = c->b; pcap_a = c->a; pcap_sec = c->sec; memcpy(pcap_uid, c->uid, sizeof pcap_uid); }
+/* start state of a session or of a new identity: root holds every capability, anybody else none */
+static void pcap_reset(void) { pcap_b = PCAP_ALL; pcap_i = pcap_a = 0; pcap_sec = 0; pcap_e = pcap_p = core_uid[PEMU_E] == 0 ? PCAP_ALL : 0; memcpy(pcap_uid, core_uid, sizeof pcap_uid); }
+/* "the tracee is supposed to have the capability": the virtual effective set of a fake identity */
+#define PEMU_CAPABLE(c) (fakeroot && ((pcap_e >> (c)) & 1))
+#define PEMU_CAPABLE_ANY(m) (fakeroot && (pcap_e & (m)))
+#define PEMU_PRIV() PEMU_CAPABLE(PCAP_SYS_ADMIN)
+/* a call that fails with EPERM succeeds when the guest holds one of the capabilities in m (a PCM() mask) */
+static long core_force_c(long r, uint64_t m) { return (r == -EPERM && PEMU_CAPABLE_ANY(m)) ? 0 : r; }
+#define core_force(r) core_force_c((r), PCM(PCAP_SYS_ADMIN))
+/* the identity image_vfs.inc.h checks file permissions with (PV_CRED): a fake identity without the file system capabilities (every non-root user, and root once they are dropped); a session without fake ids is not checked */
+static int pv_cred(uint32_t *u, uint32_t *g) {
+    const uint64_t fs = PCM(PCAP_CHOWN) | PCM(PCAP_DAC_OVERRIDE) | PCM(PCAP_DAC_READ_SEARCH) | PCM(PCAP_FOWNER) | PCM(PCAP_LINUX_IMMUTABLE);
+    if (!fakeroot || (pcap_e & fs) == fs) return 0;          /* the file system capabilities decide, not the uid: root without them is checked like anybody */
+    *u = core_uid[PEMU_F]; *g = core_gid[PEMU_F]; return 1;
+}
 /* setrlimit / prlimit64 by a fake root: a real root may raise a hard limit, the host (unprivileged) answers EPERM.  dbus-daemon and many
  * services try this at start ("Failed to set fd limit to 65536: Operation not permitted") and some abort.  On EPERM the limit is raised as
  * far as the host allows (soft = min(wanted, host hard), hard unchanged) and the call reports success.  newp/oldp point to a struct
@@ -113,7 +137,7 @@ static long force_ns(long r) { return ((r == -EPERM || r == -ENOSYS) && PEMU_PRI
 static long core_rlimit(long pid, long res, const void *newp, void *oldp) {
     long r = host_syscall_e(HOP_prlimit64, pid, res, newp, oldp);
     r = r < 0 ? -errno : r;
-    if (r != -EPERM || !PEMU_PRIV() || !newp || (pid != 0 && pid != (long) host_getpid())) return r;
+    if (r != -EPERM || !PEMU_CAPABLE(PCAP_SYS_RESOURCE) || !newp || (pid != 0 && pid != (long) host_getpid())) return r;
     uint64_t want[2], cur[2];
     memcpy(want, newp, sizeof want);
     if (host_syscall_e(HOP_prlimit64, 0, res, NULL, cur) < 0) return r;
@@ -147,7 +171,7 @@ static int fsz_sys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a
     if (newp) {
         memcpy(nw, newp, sizeof nw);
         if (nw[0] > nw[1]) { *res = -EINVAL; return 1; }
-        if (nw[1] > fsz_max && !(fakeroot ? core_uid[PEMU_E] == 0 : geteuid() == 0)) { *res = -EPERM; return 1; }   /* raising the hard limit needs privilege */
+        if (nw[1] > fsz_max && !(fakeroot ? PEMU_CAPABLE(PCAP_SYS_RESOURCE) : geteuid() == 0)) { *res = -EPERM; return 1; }   /* raising the hard limit needs privilege */
     }
     if (oldp) { uint64_t o[2] = { fsz_cur, fsz_max }; memcpy(oldp, o, sizeof o); }
     if (newp) { fsz_cur = nw[0]; fsz_max = nw[1]; }
@@ -163,9 +187,9 @@ static int opt_fsize(const char *v) {                                /* hidden -
     fsz_cur = c; fsz_max = m; fsz_quota = q; return 0;
 }
 /* chown: a real root is never refused for access reasons, but Android answers EACCES for e.g. chown(/dev/pts/N) from grantpt() */
-static long force_acc(long r) { return ((r == -EPERM || r == -EACCES) && PEMU_PRIV()) ? 0 : r; }
+static long force_acc(long r) { return ((r == -EPERM || r == -EACCES) && PEMU_CAPABLE(PCAP_CHOWN)) ? 0 : r; }
 /* chown(2): the fake real id is swapped for the true one, so the host has a chance to accept it */
 static unsigned long chown_id(unsigned long v, const unsigned *fake, unsigned real) {
     return (fakeroot && (unsigned) v == fake[PEMU_R]) ? (unsigned long) real : v;
 }
-static void set_ids(unsigned u, unsigned g) { for (int i = 0; i < 4; i++) { core_uid[i] = u; core_gid[i] = g; } fakeroot = 1; buid = u; core_bgid = g; bset = 1; }
+static void set_ids(unsigned u, unsigned g) { for (int i = 0; i < 4; i++) { core_uid[i] = u; core_gid[i] = g; } fakeroot = 1; buid = u; core_bgid = g; bset = 1; pcap_reset(); }

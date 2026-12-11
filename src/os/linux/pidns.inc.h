@@ -104,7 +104,7 @@ static int pns_nlp_sys(u64 n, u64 a0, u64 a1, u64 a2, long *res) {
         if (a2 > 1024 || (a2 && !v)) return 0;                                                        /* the normal path reports it */
         for (u64 i = 0; i < a2; i++) { size_t k = (size_t) v[i].len; tot += k; if (len < sizeof b - 1) { size_t c = k < sizeof b - 1 - len ? k : sizeof b - 1 - len; memcpy(b + len, (void *) v[i].base, c); len += c; } }
     } else { tot = (size_t) a2; len = tot < sizeof b - 1 ? tot : sizeof b - 1; if (len) memcpy(b, (void *) a1, len); }
-    if (!PEMU_PRIV()) { *res = -EPERM; return 1; }
+    if (!PEMU_CAPABLE_ANY(PCM(PCAP_SYS_ADMIN) | PCM(PCAP_CHECKPOINT_RESTORE))) { *res = -EPERM; return 1; }
     if (!tot) { *res = 0; return 1; }
     b[len] = 0;
     const char *s = b; while (*s == ' ' || *s == '\t') s++;

@@ -7,28 +7,32 @@ enum { PEMU_SETUID = 1, PEMU_SETGID, PEMU_SETREUID, PEMU_SETREGID, PEMU_SETRESUI
 static long idcall_(int op, uint64_t a0, uint64_t a1, uint64_t a2);
 static long idcall(int op, uint64_t a0, uint64_t a1, uint64_t a2) {
     long r = idcall_(op, a0, a1, a2);
-    if (op < PEMU_GETUID) idtab_changed();                  /* a set*id call: the table entry of this process is stale (idtab.inc.h) */
+    if (op < PEMU_GETUID) {
+        idtab_changed();                                    /* a set*id call: the table entry of this process is stale (idtab.inc.h) */
+        if (op != PEMU_SETGID && op != PEMU_SETREGID && op != PEMU_SETRESGID && op != PEMU_SETFSGID) pcap_uid_sync(op == PEMU_SETFSUID);   /* the capabilities of this thread follow the user ids (also when a sibling thread changed core_uid first) */
+    }
     return r;
 }
 static long idcall_(int op, uint64_t a0, uint64_t a1, uint64_t a2) {
-    unsigned *id; unsigned eid = core_uid[PEMU_E];            /* the effective *user* id decides about privilege */
+    unsigned *id;
     switch (op) {
     case PEMU_SETUID: case PEMU_SETREUID: case PEMU_SETRESUID: case PEMU_SETFSUID: case PEMU_GETUID: case PEMU_GETEUID: case PEMU_GETRESUID: id = core_uid; break;
     default: id = core_gid; break;
     }
+    int pr = PEMU_CAPABLE(id == core_uid ? PCAP_SETUID : PCAP_SETGID);     /* privilege is a capability: CAP_SETUID for the user ids, CAP_SETGID for the groups */
 #define UNSET(x)     ((unsigned) (x) == (unsigned) -1)
 #define ANY(x)       ((x) == id[PEMU_R] || (x) == id[PEMU_E] || (x) == id[PEMU_S])
     switch (op) {
     case PEMU_SETUID: case PEMU_SETGID: {
         unsigned v = (unsigned) a0;
         if (UNSET(v)) return -EINVAL;                            /* the kernel: (uid_t) -1 is not an id */
-        if (!(eid == 0 || v == id[PEMU_R] || v == id[PEMU_S])) return -EPERM;    /* unprivileged: the real or the saved id, not the effective one */
-        if (eid == 0) { id[PEMU_R] = v; id[PEMU_S] = v; }        /* privilege (CAP_SETUID and CAP_SETGID alike) follows the effective USER id, also for setgid */
+        if (!(pr || v == id[PEMU_R] || v == id[PEMU_S])) return -EPERM;    /* unprivileged: the real or the saved id, not the effective one */
+        if (pr) { id[PEMU_R] = v; id[PEMU_S] = v; }        /* privilege (CAP_SETUID and CAP_SETGID alike) follows the effective USER id, also for setgid */
         id[PEMU_E] = v; id[PEMU_F] = v; return 0; }
     case PEMU_SETREUID: case PEMU_SETREGID: {
         unsigned r = (unsigned) a0, e = (unsigned) a1, oldr = id[PEMU_R];
         /* the kernel: the new real id must be the old real or effective one, the new effective id any of the three */
-        int allowed = eid == 0 || ((UNSET(r) || r == id[PEMU_R] || r == id[PEMU_E]) && (UNSET(e) || ANY(e)));
+        int allowed = pr || ((UNSET(r) || r == id[PEMU_R] || r == id[PEMU_E]) && (UNSET(e) || ANY(e)));
         if (!allowed) return -EPERM;
         if (!UNSET(r)) id[PEMU_R] = r;
         if (!UNSET(e)) id[PEMU_E] = e;
@@ -37,7 +41,7 @@ static long idcall_(int op, uint64_t a0, uint64_t a1, uint64_t a2) {
         return 0; }
     case PEMU_SETRESUID: case PEMU_SETRESGID: {
         unsigned r = (unsigned) a0, e = (unsigned) a1, s = (unsigned) a2;
-        int allowed = eid == 0 || ((UNSET(r) || ANY(r)) && (UNSET(e) || ANY(e)) && (UNSET(s) || ANY(s)));
+        int allowed = pr || ((UNSET(r) || ANY(r)) && (UNSET(e) || ANY(e)) && (UNSET(s) || ANY(s)));
         if (!allowed) return -EPERM;
         if (!UNSET(r)) id[PEMU_R] = r;
         if (!UNSET(e)) id[PEMU_E] = e;
@@ -46,7 +50,7 @@ static long idcall_(int op, uint64_t a0, uint64_t a1, uint64_t a2) {
         return 0; }
     case PEMU_SETFSUID: case PEMU_SETFSGID: {
         unsigned v = (unsigned) a0, old = id[PEMU_F];
-        if (!UNSET(v) && (eid == 0 || v == id[PEMU_F] || ANY(v))) id[PEMU_F] = v;
+        if (!UNSET(v) && (pr || v == id[PEMU_F] || ANY(v))) id[PEMU_F] = v;
         return (long) old; }                                     /* the previous value, also on failure */
     case PEMU_GETUID: case PEMU_GETGID: return (long) id[PEMU_R];
     case PEMU_GETEUID: case PEMU_GETEGID: return (long) id[PEMU_E];
@@ -60,9 +64,8 @@ static long idcall_(int op, uint64_t a0, uint64_t a1, uint64_t a2) {
     return -ENOSYS;
 }
 /* execve of a set-uid / set-gid file: effective and saved id become the file's (fake) owner, 0 when none is recorded; undone when the exec fails */
-struct idsave { unsigned u[4], g[4]; };
-static void exec_ids(const char *host, struct idsave *sv) {
-    memcpy(sv->u, core_uid, sizeof sv->u); memcpy(sv->g, core_gid, sizeof sv->g);
+struct idsave { unsigned u[4], g[4]; uint64_t ce, cp, ci, cb, ca; unsigned csec; };
+static void exec_ids_(const char *host) {
     idtab_changed();
     struct stat st;
     if (!fakeroot) return;
@@ -80,4 +83,17 @@ static void exec_ids(const char *host, struct idsave *sv) {
     if (st.st_mode & S_ISUID) core_uid[PEMU_E] = core_uid[PEMU_S] = ou;
     if (st.st_mode & S_ISGID) core_gid[PEMU_E] = core_gid[PEMU_S] = og;
 }
-static void exec_ids_undo(const struct idsave *sv) { idtab_changed(); memcpy(core_uid, sv->u, sizeof core_uid); memcpy(core_gid, sv->g, sizeof core_gid); }
+static void exec_ids_undo(const struct idsave *sv) {
+    idtab_changed(); memcpy(core_uid, sv->u, sizeof core_uid); memcpy(core_gid, sv->g, sizeof core_gid);
+    pcap_e = sv->ce; pcap_p = sv->cp; pcap_i = sv->ci; pcap_b = sv->cb; pcap_a = sv->ca; pcap_sec = sv->csec;
+}
+/* the ids of a set-uid / set-gid file, then the capabilities of the new image (pcap_exec): 0, or -EPERM when a file capability cannot be met */
+static int exec_ids(const char *host, struct idsave *sv) {
+    memcpy(sv->u, core_uid, sizeof sv->u); memcpy(sv->g, core_gid, sizeof sv->g);
+    sv->ce = pcap_e; sv->cp = pcap_p; sv->ci = pcap_i; sv->cb = pcap_b; sv->ca = pcap_a; sv->csec = pcap_sec;
+    exec_ids_(host);
+    struct pfcap fc; int hf = fakeroot && fcap_load(host, &fc);             /* the file capabilities of the file (fake_cap.inc.h) */
+    int r = pcap_exec(sv->u, sv->g, hf ? &fc : NULL);
+    if (r < 0) exec_ids_undo(sv);                                         /* the exec is refused: the ids of the set-uid file are not kept */
+    return r;
+}

@@ -8,7 +8,7 @@ static long pns_loadfd(long hostflags);
 #define PNS_CLONE_NEWPID 0x20000000ULL
 #define PNS_CLONE_NEWNS 0x00020000ULL
 
-static int pns_priv(void) { return PEMU_PRIV() || (!fakeroot && geteuid() == 0); }
+static int pns_priv(void) { return PEMU_CAPABLE(PCAP_SYS_ADMIN) || (!fakeroot && geteuid() == 0); }
 /* copy a guest string; 0 = unreadable or too long */
 static int pns_str(u64 g, char *o, size_t sz) {
     size_t n = 0;
@@ -172,6 +172,7 @@ static long pns_statfd(const char *path, int status, long hostflags) {
             if (k == 1) hpid = (int) strtol(l + 4, NULL, 10);
             size_t iw = 0;
             if (k < 0 && (!strncmp(l, "Uid:", 4) || !strncmp(l, "Gid:", 4)) && hpid > 0) iw = pns_idsline(out + o, sizeof out - o, l[0] == 'G', hpid, l);
+            else if (k < 0 && fakeroot && hpid > 0 && !strncmp(l, "Cap", 3)) iw = pcap_statline(out + o, sizeof out - o, hpid, l);     /* the virtual capability sets of that thread (any thread of the session) */
             if (iw) o += iw;
             else if (k < 0) { memcpy(out + o, l, ll); o += ll; }
             else {
@@ -661,6 +662,27 @@ out:
 #undef PNS_PG
 #undef PNS_MEM
 }
+/* /proc/<pid>/status outside a PID namespace: the host's file with the Uid/Gid lines (pns_idsline) and the Cap* lines of that thread (pcap_statline) as the guest sees them */
+static long pcap_statfd(const char *path, long hostflags) {
+    char in[8192], out[9000];
+    int fd = host_open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return -errno;
+    size_t len = 0; ssize_t r;
+    while (len < sizeof in - 1 && (r = host_read(fd, in + len, sizeof in - 1 - len)) > 0) len += (size_t) r;
+    host_close(fd); in[len] = 0;
+    size_t o = 0; int hpid = 0;
+    for (char *l = in; *l && o + 600 < sizeof out; ) {
+        char *e = strchr(l, '\n'); size_t ll = e ? (size_t) (e - l) : strlen(l);
+        if (!strncmp(l, "Pid:", 4)) hpid = (int) strtol(l + 4, NULL, 10);
+        size_t iw = 0;
+        if (hpid > 0 && !strncmp(l, "Cap", 3)) iw = pcap_statline(out + o, sizeof out - o, hpid, l);
+        else if (hpid > 0 && (!strncmp(l, "Uid:", 4) || !strncmp(l, "Gid:", 4))) iw = pns_idsline(out + o, sizeof out - o, l[0] == 'G', hpid, l);
+        if (iw) o += iw; else { memcpy(out + o, l, ll); o += ll; }
+        out[o++] = '\n';
+        if (!e) break;
+        l = e + 1;
+    }
+    return bytes_fd("pemu-procstatus", out, o, hostflags);
+}
 static long gsys_body(CPU*c, int*noset) {
     if (!pns_dir[0]) return gsys_raw(c, noset);
     u64 n = c->r[RAX];
@@ -671,6 +693,11 @@ static long gsys_body(CPU*c, int*noset) {
         if (!(pns_mylevel && (n == 59 || n == 322))) return gsys_raw(c, noset);          /* fork and exec: os/linux/thread.inc.h, execve.inc.h */
     }
     if (pns_mylevel) return pns_inner(c, noset);
+    if (fakeroot && (n == 2 || n == 257)) {             /* .../status: the virtual capability lines, also outside a namespace */
+        struct pns_path pp; u64 pg = n == 2 ? c->r[RDI] : c->r[RSI]; long hf = n == 2 ? fl_g2h((long) c->r[RSI]) : fl_g2h((long) c->r[RDX]);
+        if ((hf & O_ACCMODE) == O_RDONLY && pns_procpath(n == 2 ? AT_FDCWD : (long) (int) c->r[RDI], pg, &pp) == 1 && pp.hpid > 0 && !strcmp(pp.leaf, "status"))
+            return pcap_statfd(pp.path, hf);
+    }
     switch (n) {                                        /* the initial namespace: only what concerns namespaces made by others */
     case 61: return pns_wait4(c, noset);
     case 247: return pns_waitid(c, noset);

@@ -73,7 +73,7 @@ static void uname_fix(struct utsname *u, const char *machine) {
 static int set_uts_name(int domain, const char *name, size_t len, long *res) {
     int shared = SYSV_ON();
     if (!kset && !shared) return 0;
-    if (!kset && !(fakeroot ? core_uid[PEMU_E] == 0 : geteuid() == 0)) { *res = -EPERM; return 1; }
+    if (!kset && !(fakeroot ? PEMU_CAPABLE(PCAP_SYS_ADMIN) : geteuid() == 0)) { *res = -EPERM; return 1; }
     if (len > 64) { *res = -EINVAL; return 1; }                      /* __NEW_UTS_LEN */
     if (shared) { long r = uts_write(domain, name, len); if (r < 0 && !kset) { *res = r; return 1; } }
     if (kset) { char *dst = domain ? core_uts.domainname : core_uts.nodename; memcpy(dst, name, len); dst[len] = 0; }

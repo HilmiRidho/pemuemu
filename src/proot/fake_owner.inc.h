@@ -14,6 +14,19 @@
  * Known limit: files the guest creates as a non-root fake user are still shown with the usual mapping. */
 #include <sys/xattr.h>
 #define PEMU_OWN_XA "user.pemu.own"
+#define PEMU_FCAP_XA "user.pemu.fcap"       /* security.capability of a host file (fake_cap.inc.h) */
+/* the content or owner of a host file changed: its capabilities go.  A user. xattr needs write permission, so a read-only file gets it for the moment */
+static void fcap_kill(const char *host, int follow) {
+    if (!core_on) return;
+    if ((follow ? getxattr(host, PEMU_FCAP_XA, NULL, 0) : lgetxattr(host, PEMU_FCAP_XA, NULL, 0)) < 0) return;
+    struct stat st;
+    if (host_fstatat(AT_FDCWD, host, &st, follow ? 0 : AT_SYMLINK_NOFOLLOW) < 0 || S_ISDIR(st.st_mode)) return;
+    if ((follow ? removexattr(host, PEMU_FCAP_XA) : lremovexattr(host, PEMU_FCAP_XA)) == 0 || errno != EACCES) return;
+    if (chmod(host, (st.st_mode & 07777) | 0200) < 0) return;
+    (void) removexattr(host, PEMU_FCAP_XA);
+    (void) chmod(host, st.st_mode & 07777);
+}
+static void fcap_kill_fd(int fd) { char p[40]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd); fcap_kill(p, 1); }
 struct own_ov { int valid; uint32_t uid, gid; };      /* owner found by a stat: valid = 0 means "use the normal mapping" */
 static int own_off = -1;                              /* -1: not decided yet (the environment is read once) */
 static int own_on(void) {
@@ -83,7 +96,7 @@ static int own_set(const char *host, int follow, int fd, uint32_t u, uint32_t g)
  * `host` must still be a usable path (or fd >= 0).  Never fails: a file that cannot take the xattr keeps the old behaviour. */
 static void own_chown(const char *host, int follow, int fd, unsigned long uid, unsigned long gid) {
     uint32_t nu = (uint32_t) uid, ng = (uint32_t) gid, u, g; struct stat st; int rc;
-    if (!own_on() || !PEMU_PRIV() || (nu == (uint32_t) -1 && ng == (uint32_t) -1)) return;
+    if (!own_on() || !PEMU_CAPABLE(PCAP_CHOWN) || (nu == (uint32_t) -1 && ng == (uint32_t) -1)) return;
     rc = fd >= 0 ? host_fstat(fd, &st) : host_fstatat(AT_FDCWD, host, &st, follow ? 0 : AT_SYMLINK_NOFOLLOW);
     if (rc < 0) return;
     /* chown(uid, -1) and chown(-1, gid) read the record, change one half and write it back: two threads doing that at once

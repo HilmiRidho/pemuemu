@@ -2,7 +2,7 @@
 /* ---- threads: every guest thread is one host pthread running its own interpreter loop ---- */
 static void run(CPU*c);
 static void ur_fork_prepare(void), ur_fork_done(int child);     /* the emulated io_uring of the guest layer: its threads and locks across fork() */
-typedef struct { CPU cpu; u64 flags, ptid, ctid; volatile int*tidout; struct sc_task sct; struct pns_task*rt; } ThArg;
+typedef struct { CPU cpu; u64 flags, ptid, ctid; volatile int*tidout; struct sc_task sct; struct pcap_cred cr; struct pns_task*rt; } ThArg;
 static CPU g_dead_cpu;                                  /* a host signal that arrives after the CPU of an exiting thread is freed lands here (PENDP() is g_cur->pw) */
 static void thread_exit(CPU*c) {
 #ifdef HAVE_JIT
@@ -13,6 +13,7 @@ static void thread_exit(CPU*c) {
         __atomic_store_n((u32*) g_clear_tid, 0, __ATOMIC_SEQ_CST);
         host_syscall_e(HOP_futex, g_clear_tid, FUTEX_WAKE, 1, NULL, NULL, 0);
     }
+    pcap_unpub();                                        /* its entry in the shared capability table (fake_cap.inc.h) */
     pns_thread_exit();
     g_cur = &g_dead_cpu; __asm__ volatile("" ::: "memory");   /* before the free: no signal handler may write c->pw any more */
     free(c);                                              /* c is the ThArg (cpu is its first member) */
@@ -22,6 +23,7 @@ static void*thread_main(void*p) {
     ThArg*t = p; CPU*c = &t->cpu;
     g_cur = c; g_is_thread = 1;
     core_sct = t->sct;                                                 /* the guest thread starts with the filters of its creator */
+    pcap_load(&t->cr); pcap_pub();                                     /* ... and with its capability sets (they are per thread from now on) */
     pns_thread_start(t->rt);
     int tid = (int) host_syscall_e(HOP_gettid);
     { int v = pns_h2v(tid); if (v > 0) tid = v; }
@@ -47,7 +49,7 @@ static long clone_thread(CPU*c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 tl
     if (!t) return -ENOMEM;
     { long pe = pns_thread_reserve(want, nwant, &t->rt); if (pe < 0) { free(t); return pe; } }
     mt_barriers();
-    t->sct = core_sct; t->cpu = *c; t->cpu.pw = 0; t->flags = flags; t->ptid = ptid; t->ctid = ctid; volatile int tidv = 0; t->tidout = &tidv;
+    t->sct = core_sct; pcap_save(&t->cr); t->cpu = *c; t->cpu.pw = 0; t->flags = flags; t->ptid = ptid; t->ctid = ctid; volatile int tidv = 0; t->tidout = &tidv;
     if (stack) guest_set_sp(&t->cpu, stack);
     if (flags & 0x00080000) guest_set_tls(&t->cpu, tls);                           /* SETTLS */
     guest_set_retval(&t->cpu, 0);
@@ -68,7 +70,7 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
     int newpid = isclone && (flags & 0x20000000ULL /*CLONE_NEWPID*/);
     if (isclone && (flags & PEMU_CLONE_NEWMASK & ~0x20000000ULL)) return PLOG_REFUSE(EPERM, "clone: new namespaces other than PID are refused (EPERM)");               /* as clone3 below: no silent success */
     if (newpid) {
-        if (!(PEMU_PRIV() || (!fakeroot && geteuid() == 0)) || !pns_dir[0]) return PLOG_REFUSE(EPERM, "clone: CLONE_NEWPID needs (fake) root (EPERM)");
+        if (!(PEMU_CAPABLE(PCAP_SYS_ADMIN) || (!fakeroot && geteuid() == 0)) || !pns_dir[0]) return PLOG_REFUSE(EPERM, "clone: CLONE_NEWPID needs (fake) root (EPERM)");
         if (flags & (0x10000 /*CLONE_THREAD*/ | 0x8000 /*CLONE_PARENT*/)) return -EINVAL;
     }
     if (flags & 0x10000 /*CLONE_THREAD*/) return clone_thread(c, flags, stack, ptid, ctid, tls, want, nwant);
@@ -91,6 +93,7 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
     long vpid = pid ? pns_fork_parent(&pf, pid) : 0;
     if (pid == 0) {
         pns_fork_child(&pf);
+        pcap_pub();                                                             /* the child is a new thread id with the sets of the forking thread */
         atfork_child();                                                         /* a lock (or half-done table edit) of another thread at fork time would stay locked in the child */
         ur_fork_done(1);
         if (isclone && stack) guest_set_sp(c, stack);
@@ -136,7 +139,7 @@ static long do_clone3(CPU*c, const u8*uargs, u64 size, int*noset) {
     int want[PNS_MAX_LEVEL + 1], nwant = 0;                                    /* set_tid: the numbers the child gets, innermost namespace first */
     if (ca.set_tid_size) {
         if (ca.set_tid_size > PNS_MAX_LEVEL + 1 || !ca.set_tid) return -EINVAL;
-        if (!(PEMU_PRIV() || (!fakeroot && geteuid() == 0))) return PLOG_REFUSE(EPERM, "clone3: set_tid needs (fake) root (EPERM)");
+        if (!(PEMU_CAPABLE_ANY(PCM(PCAP_SYS_ADMIN) | PCM(PCAP_CHECKPOINT_RESTORE)) || (!fakeroot && geteuid() == 0))) return PLOG_REFUSE(EPERM, "clone3: set_tid needs (fake) root (EPERM)");
         if (guest_copy(0, (void*) ca.set_tid, want, (size_t) ca.set_tid_size * 4) < 0) return -EFAULT;
         nwant = (int) ca.set_tid_size;
     }

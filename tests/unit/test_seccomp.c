@@ -138,9 +138,9 @@ int main(void) {
     CHECK(enter(39, 0, &v) == PEMU_SC_KILLP && v == SIGKILL, "strict kills with SIGKILL"); CHECK(enter(231, 0, &v) == PEMU_SC_KILLP, "strict: exit_group is not allowed (as the kernel)");
     { struct core_bpf f[] = { RET(PEMU_SC_RET_ALLOW) }; sc_gnnp = 1; CHECK(install(f, 1, 0) == -EINVAL, "a filter after strict mode"); }
     /* fake root may install without no_new_privs */
-    reset(); fakeroot = 1; core_uid[PEMU_E] = 0;
+    reset(); fakeroot = 1; core_uid[PEMU_E] = 0; pcap_reset();
     { struct core_bpf f[] = { RET(PEMU_SC_RET_ALLOW) }; CHECK(install(f, 1, 0) == 0, "fake root installs without no_new_privs"); }
-    core_uid[PEMU_E] = 1000; { struct core_bpf f[] = { RET(PEMU_SC_RET_ALLOW) }; reset(); CHECK(install(f, 1, 0) == -EACCES, "fake uid 1000 needs no_new_privs"); } fakeroot = 0;
+    core_uid[PEMU_E] = 1000; pcap_reset(); { struct core_bpf f[] = { RET(PEMU_SC_RET_ALLOW) }; reset(); CHECK(install(f, 1, 0) == -EACCES, "fake uid 1000 needs no_new_privs"); } fakeroot = 0;
     /* 8. TSYNC: a process-wide filter that a thread created before it also runs; its tie rank is by sequence number */
     reset(); sc_gnnp = 0;
     { struct core_bpf f[] = { LD_NR, JEQ(39, 0, 1), RET(PEMU_SC_RET_ERRNO | 9), RET(PEMU_SC_RET_ALLOW) };

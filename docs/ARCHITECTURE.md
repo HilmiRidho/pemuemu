@@ -64,6 +64,7 @@ Include order: a part may use what the parts above it define. `static` functions
 | `socket` | `AF_UNIX` address translation |
 | `exec` | `execve`: `#!` expansion, re-exec options |
 | `mount` | `mount(MS_BIND)`, `umount2`, `chroot`, `fanotify_mark` |
+| `fake_cap` | virtual capability sets of a fake identity (capget / capset / prctl, set*uid, execve, file capabilities) |
 | `fake_id` | fake identity (`-0`, `-i`) |
 | `kernel_release` | `-k RELEASE`: fake `uname` release |
 | `exit` | wait for the guest process tree |

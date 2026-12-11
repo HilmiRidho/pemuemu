@@ -17,7 +17,7 @@
 /* pin: an O_PATH fd of the file that the caller already reached through the race-free walk (RESOLVE_IN_ROOT), or -1 to open `host` by name */
 static long core_open_priv(const char *host, long hf, long mode, int pin) {
     struct stat st; int acc = (int) (hf & O_ACCMODE);
-    if (!PEMU_PRIV() || geteuid() == 0) return -EACCES;
+    if (!PEMU_CAPABLE(PCAP_DAC_OVERRIDE) || geteuid() == 0) return -EACCES;
     int pfd = pin >= 0 ? (int) host_fcntl(pin, F_DUPFD_CLOEXEC, 3) : host_open(host, O_PATH | O_CLOEXEC);
     if (pfd < 0) return -EACCES;
     char pp[48]; snprintf(pp, sizeof pp, "/proc/self/fd/%d", pfd);
@@ -38,7 +38,7 @@ static long core_open_priv(const char *host, long hf, long mode, int pin) {
     host_close(pfd);
     return fd;
 }
-static long core_open(long dfd, const char *p, long hf, long mode, unsigned rf) {
+static long core_open_raw(long dfd, const char *p, long hf, long mode, unsigned rf) {
     char host[PEMU_HP], gc[PATH_MAX];
     /* open/openat/creat ignore everything above the permission bits (the kernel masks with S_IALLUGO); openat2 does not, it answers
      * EINVAL.  Callers such as busybox gzip pass a whole st_mode (S_IFREG | 0644), so mask here before the mode can reach openat2.
@@ -82,6 +82,12 @@ static long core_open(long dfd, const char *p, long hf, long mode, unsigned rf) 
     if (fd == -EACCES) { long pf = core_open_priv(host, hf, mode, pin); if (pin >= 0) { host_close(pin); pin = -1; } if (pf >= 0) return pf; }
     if (pin >= 0) host_close(pin);
     if (fd < 0 && (fd == -EACCES || fd == -ENOENT || fd == -EPERM) && (f = fakeproc_open(gc, hf)) != LONG_MIN) return f;
+    return fd;
+}
+/* host writes go straight to the host kernel, so file capabilities are dropped when a file is opened for writing (mmap, io_uring, an fd kept over exec) */
+static long core_open(long dfd, const char *p, long hf, long mode, unsigned rf) {
+    long fd = core_open_raw(dfd, p, hf, mode, rf);
+    if (fd >= 0 && !(hf & O_PATH) && ((hf & O_ACCMODE) != O_RDONLY || (hf & O_TRUNC))) fcap_kill_fd((int) fd);
     return fd;
 }
 /* guest openat2(dfd, path, how, size); `how` flags already converted to host O_* by the caller */
