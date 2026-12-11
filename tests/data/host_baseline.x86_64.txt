@@ -33,7 +33,7 @@ image	fchmod (91)	1
 image	fchmodat (268)	6
 image	fcntl (72)	292
 image	fork()	2
-image	fstat (5)	5
+image	fstat (5)	18
 image	fsync (74)	1
 image	ftruncate (77)	7
 image	getdents64 (217)	14
@@ -74,7 +74,7 @@ e2e	fchmod (91)	1
 e2e	fchmodat (268)	7
 e2e	fcntl (72)	512
 e2e	fork()	2
-e2e	fstat (5)	5
+e2e	fstat (5)	77
 e2e	fsync (74)	1
 e2e	ftruncate (77)	7
 e2e	getdents64 (217)	14
