@@ -118,6 +118,23 @@ static inline int host_open(const char *path, int flags, ...) {
 }
 static inline int host_close(int fd) { return (int) host_sys_e(SYS_close, (long) fd); }
 static inline ssize_t host_read(int fd, void *buf, size_t n) { return (ssize_t) host_sys_e(SYS_read, (long) fd, (long) buf, (long) n); }
+/* 1 = the task `tid` (a thread id) is not running any more: gone, or a zombie nobody has reaped yet.  kill(tid, 0) and tgkill(..., 0) succeed for a zombie,
+ * so they cannot tell; the state letter of /proc/<tid>/stat can.  Used to take over a lock whose holder was SIGKILLed (pns_lock, pcap_lock). */
+static inline int host_task_gone(int tid) {
+    char p[40] = "/proc/", b[256], d[12]; int k = 6, m = 0;
+    if (tid <= 0) return 1;
+    for (unsigned v = (unsigned) tid; v; v /= 10) d[m++] = (char) ('0' + v % 10);
+    while (m) p[k++] = d[--m];
+    for (const char *s = "/stat"; (p[k] = *s) != 0; s++) k++;
+    int fd = (int) host_sys_e(SYS_openat, (long) AT_FDCWD, (long) p, (long) (O_RDONLY | O_CLOEXEC), 0L);
+    if (fd < 0) return errno == ENOENT || errno == ESRCH;
+    ssize_t n = (ssize_t) host_sys_e(SYS_read, (long) fd, (long) b, (long) (sizeof b - 1));
+    host_sys_e(SYS_close, (long) fd);
+    if (n <= 0) return n < 0 && errno == ESRCH;
+    const char *r = 0;
+    for (ssize_t i = 0; i < n; i++) if (b[i] == ')') r = b + i;           /* the command name may hold anything, even ") Z" */
+    return r && r + 2 < b + n && (r[2] == 'Z' || r[2] == 'X');
+}
 static inline ssize_t host_write(int fd, const void *buf, size_t n) { return (ssize_t) host_sys_e(SYS_write, (long) fd, (long) buf, (long) n); }
 static inline ssize_t host_pread(int fd, void *buf, size_t n, off_t off) { return (ssize_t) host_sys_e(SYS_pread64, (long) fd, (long) buf, (long) n, (long) off); }
 static inline ssize_t host_pwrite(int fd, const void *buf, size_t n, off_t off) { return (ssize_t) host_sys_e(SYS_pwrite64, (long) fd, (long) buf, (long) n, (long) off); }

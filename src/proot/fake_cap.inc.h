@@ -171,26 +171,36 @@ static int pcap_map(void) {
     if (m == MAP_FAILED) return 0;
     pcap_tab = m; return 1;
 }
-static void pcap_lock(void) { while (__atomic_exchange_n(&pcap_tab->lock, 1, __ATOMIC_ACQUIRE)) sched_yield(); }
-static void pcap_unlock(void) { __atomic_store_n(&pcap_tab->lock, 0, __ATOMIC_RELEASE); }
 static int pcap_mytid(void) { return (int) host_syscall_e(HOP_gettid); }
+/* The lock word holds the tid of the holder.  A holder that is SIGKILLed inside pcap_pub (kill(-1, SIGKILL) right after a fork: the child publishes its sets first
+ * thing) never unlocks; every later pcap_pub would spin for ever.  So a waiter that finds the holder gone (or a zombie) takes the lock over; the entry the dead
+ * holder was writing belongs to a thread that is gone and is skipped or replaced by pcap_thread_alive. */
+static void pcap_lock(void) {
+    int me = pcap_mytid(), spins = 0;
+    for (;;) {
+        int z = 0;
+        if (__atomic_compare_exchange_n(&pcap_tab->lock, &z, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        if (++spins % 128 == 0 && host_task_gone(z))
+            if (__atomic_compare_exchange_n(&pcap_tab->lock, &z, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        sched_yield();
+    }
+}
+static void pcap_unlock(void) { __atomic_store_n(&pcap_tab->lock, 0, __ATOMIC_RELEASE); }
 static int pcap_thread_alive(const struct pcap_ent *t) { long r = hs(HOP_tgkill, t->tgid, t->tid, 0, 0, 0, 0); return r == 0 || r == -EPERM; }
 /* write the sets of the calling thread (a new thread, a changed set, a new image) */
 static void pcap_pub(void) {
     if (!fakeroot || !pcap_map()) return;
     int tid = pcap_mytid(), tg = (int) host_getpid();
     pcap_lock();
-    struct pcap_ent *f = NULL, *dead = NULL;
-    for (int i = 0; i < pcap_tab->hw; i++) {
+    struct pcap_ent *f = NULL;
+    for (int i = 0; i < pcap_tab->hw; i++) {                          /* memory compares only: no syscall while the lock is held and the table is not full */
         struct pcap_ent *t = &pcap_tab->t[i];
         if (t->tid == tid) { f = t; break; }
-        if (!t->tid) { if (!f) f = t; }
-        else if (!dead && !pcap_thread_alive(t)) dead = t;
+        if (!t->tid && !f) f = t;
     }
-    if (!f || f->tid != tid) {                                        /* no entry of this thread: a free one, a new one, or one of a thread that is gone */
-        if (!f && pcap_tab->hw < PCAP_NT) f = &pcap_tab->t[pcap_tab->hw++];
-        if (!f) f = dead;
-    }
+    if (!f && pcap_tab->hw < PCAP_NT) f = &pcap_tab->t[pcap_tab->hw++];
+    if (!f)                                                           /* full: reuse the entry of a thread that is gone (one tgkill per entry, until the first) */
+        for (int i = 0; i < pcap_tab->hw; i++) if (!pcap_thread_alive(&pcap_tab->t[i])) { f = &pcap_tab->t[i]; break; }
     if (f) { f->tid = tid; f->tgid = tg; f->e = pcap_e; f->p = pcap_p; f->i = pcap_i; f->b = pcap_b; f->a = pcap_a; f->sec = pcap_sec; }
     pcap_unlock();
 }

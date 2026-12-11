@@ -201,7 +201,7 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
 
 static long gsys(CPU*c, int*noset) {
     u64 n = c->r[RAX], a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], a3 = c->r[10], a4 = c->r[8], a5 = c->r[9];
-    long r, nr;
+    long r;
     if (PEMU_SC_ACTIVE()) {                                                  /* the guest's own seccomp filter, on the guest's numbers, before anything else (proot/seccomp.inc.h) */
         long sv; int sk = sc_enter(n, c->rip, a0, a1, a2, a3, a4, a5, &sv);
         if (sk == PEMU_SC_DONE) { log_noted = 1; return sv; }

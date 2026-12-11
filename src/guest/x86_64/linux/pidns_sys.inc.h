@@ -707,7 +707,7 @@ static long gsys_body(CPU*c, int*noset) {
     case 257: case 267: case 2: case 89: case 262: case 4: case 332: {
         u64 pg = (n == 2 || n == 89 || n == 4) ? c->r[RDI] : c->r[RSI];
         char t[64];
-        if (pg && pns_str(pg, t, sizeof t) && !strncmp(t, "/proc/", 6) && strstr(t, "/ns/pid") && pns_exists()) {
+        if (pg && pns_exists() && pns_str(pg, t, sizeof t) && !strncmp(t, "/proc/", 6) && strstr(t, "/ns/pid")) {   /* pns_exists() first: pns_str costs 5 host syscalls (pipe2, write, read, 2 close) per open / stat */
             struct pns_path pp;
             if (pns_procpath(AT_FDCWD, pg, &pp) == 1 && pns_nsfile(&pp) > 0) return pns_inner(c, noset);
             if (pns_kids >= 0 && pns_nsfile(&pp) >= 0) return pns_inner(c, noset);
