@@ -31,6 +31,18 @@ static long pis_res(long dfd, const char *p, int follow, char *gc, unsigned rf) 
     if (r < 0) return r;
     return r == 0 && img_is(host);
 }
+/* chmod / chown of an OPEN image file, named by its fd instead of a path: fchmodat2 / fchownat with "" and AT_EMPTY_PATH, or an absolute
+ * /proc/self/fd/N that is followed (systemd's fchmod_opath() does fchmodat(AT_FDCWD, "/proc/self/fd/N"), and fchmod_and_chown_with_fallback()
+ * does fchownat(fd, "", ..., AT_EMPTY_PATH): systemd-sysusers copies the mode and owner of /etc/group to its temp file this way).  The fd of an
+ * image file is only a placeholder (memfd), so these must not reach the host: it either changes the memfd (nothing happens to the file) or
+ * refuses (EACCES / EPERM, "Failed to copy permissions from /etc/group").  Returns the fd (*rc filled) when it is an image file, else -1. */
+static int pis_fdref(long dfd, const char *p, int empty_ok, int follow, struct vfs_rec *rc) {
+    int fd = -1;
+    if (!p) return -1;
+    if (!*p) { if (empty_ok) fd = (int) dfd; }
+    else if (follow) fd = exec_fdpath(p);
+    return (fd >= 0 && vfs_rec(fd, rc)) ? fd : -1;
+}
 /* two paths (rename, link): both ours -> 1, none -> 0, one of each -> -EXDEV */
 static long pis_res2(long d1, const char *p1, int f1, char *g1, long d2, const char *p2, int f2, char *g2) {
     long a = pis_res(d1, p1, f1, g1, 0); if (a < 0) return a;
@@ -413,11 +425,16 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
         int fol = n == 265 && (a4 & 0x400);
         r = pis_res2(d1, o, fol, gc, d2, nw, 0, g2); if (r < 0) RET(r); if (r == 0) return 0;
         RET(vfs_link(IMG_ROOT, gc, 0, IMG_ROOT, g2)); }
-    case 90:  PATH(AT_FDCWD, a0, 1, 0); r = vfs_chmod(IMG_ROOT, gc, 0, (uint32_t) a1 & 07777); if (r == -ENOENT && sock_mirror_chmod(gc, (uint32_t) a1) == 0) r = 0; RET(r);
-    case 268: PATH(a0, a1, 1, 0);       r = vfs_chmod(IMG_ROOT, gc, 0, (uint32_t) a2 & 07777); if (r == -ENOENT && sock_mirror_chmod(gc, (uint32_t) a2) == 0) r = 0; RET(r);
-    case 452: PATH(a0, a1, !(a3 & 0x100), 0); r = vfs_chmod(IMG_ROOT, gc, 0, (uint32_t) a2 & 07777); if (r == -ENOENT && sock_mirror_chmod(gc, (uint32_t) a2) == 0) r = 0; RET(r);
-    case 92: case 94: { PATH(AT_FDCWD, a0, n == 92, 0); RET(vfs_chown(IMG_ROOT, gc, 0, (uint32_t) a1, (uint32_t) a2)); }
-    case 260: PATH(a0, a1, !(a4 & 0x100), 0); RET(vfs_chown(IMG_ROOT, gc, 0, (uint32_t) a2, (uint32_t) a3));
+    case 90: case 268: case 452: {
+        const char *p = (const char*) (n == 90 ? a0 : a1); u64 md = n == 90 ? a1 : a2; long dfd = n == 90 ? (long) AT_FDCWD : (long) a0;
+        int fol = n == 452 ? !(a3 & 0x100) : 1, ofd = pis_fdref(dfd, p, n == 452 && (a3 & 0x1000), fol, &rc);
+        if (ofd >= 0) { r = vfs_chmod_ino(rc.ino, (uint32_t) md & 07777); if (r == 0) PV_NOTIFY_FD(PVN_ATTRIB, ofd, rc.ino); RET(r); }     /* an open image file, named by its fd */
+        PATH(dfd, p, fol, 0); r = vfs_chmod(IMG_ROOT, gc, 0, (uint32_t) md & 07777); if (r == -ENOENT && sock_mirror_chmod(gc, (uint32_t) md) == 0) r = 0; RET(r); }
+    case 92: case 94: case 260: {
+        const char *p = (const char*) (n == 260 ? a1 : a0); u64 u = n == 260 ? a2 : a1, g = n == 260 ? a3 : a2; long dfd = n == 260 ? (long) a0 : (long) AT_FDCWD;
+        int fol = n == 260 ? !(a4 & 0x100) : n == 92, ofd = pis_fdref(dfd, p, n == 260 && (a4 & 0x1000), fol, &rc);
+        if (ofd >= 0) { r = vfs_chown_ino(rc.ino, (uint32_t) u, (uint32_t) g); if (r == 0) PV_NOTIFY_FD(PVN_ATTRIB, ofd, rc.ino); RET(r); }
+        PATH(dfd, p, fol, 0); RET(vfs_chown(IMG_ROOT, gc, 0, (uint32_t) u, (uint32_t) g)); }
     case 133: case 259: {
         const char *p = (const char*) (n == 133 ? a0 : a1); u64 md = n == 133 ? a1 : a2, dv = n == 133 ? a2 : a3;
         PATH(n == 133 ? (long) AT_FDCWD : (long) a0, p, 0, 0);
