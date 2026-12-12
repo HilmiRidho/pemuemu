@@ -75,6 +75,7 @@ extern void embed_clear(void);
 #define OFF_PATCH  ((u32) offsetof(CPU, patch))
 _Static_assert(offsetof(CPU, lr) == offsetof(CPU, la) + 16 && offsetof(CPU, lmeta) == offsetof(CPU, lr) + 8, "fl_spill stores lr and lmeta with one stp");
 #define OFF_FCW    ((u32) offsetof(CPU, fcw))
+#define OFF_FSW    ((u32) offsetof(CPU, fsw))
 #define OFF_MXCSR  ((u32) offsetof(CPU, mxcsr))
 #define OFF_RSBI   ((u32) offsetof(CPU, rsbi))
 #define OFF_RSB    ((int) offsetof(CPU, rsb))      /* must stay below 512: ldp/stp immediate */

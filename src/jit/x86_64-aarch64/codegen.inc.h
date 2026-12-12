@@ -726,6 +726,17 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         else if (j->t) { a_ldst_u(1, 1, 0, RCPU, OFF_FCW); m_st(2, 0, rb, off); }
         else { m_ld(2, 0, 0, 0, rb, off); a_ldst_u(1, 0, 0, RCPU, OFF_FCW); }
         break;
+    case JO_FWAIT: {                                     /* fwait: #MF when (fsw & 0x3f & ~fcw) != 0 (x_pend). Nothing pending (the usual case): two halfword loads and a test, no call.
+                                                          * Pending: leave the cache like JO_FBT and let the dispatcher interpret it. Raising #MF delivers the guest's SIGFPE (a new frame, rsp / rip
+                                                          * changed) and that must not happen in the middle of a block that goes on with the old registers (j_fb here smashed the guest stack) */
+        fl_flush(1);                                     /* the exit below needs the flags in memory; the test itself writes no host flags */
+        a_ldst_u(1, 1, 0, RCPU, OFF_FSW); a_ldst_u(1, 1, 1, RCPU, OFF_FCW);
+        a_log(0, 0, 1, 0, 0, 1);                         /* bic w0, w0, w1 */
+        a_andmask(0, 0, 6);                              /* and x0, x0, #0x3f */
+        u32 *skip = a_cbz_fwd(0, 0);                     /* cbz x0, skip */
+        a_movi(0, j->ip); c_st(0, OFF_RIP); a_movi(0, 1); c_st(0, OFF_PATCH); a_b(jepi);
+        jpatch19(skip);
+        break; }
     case JO_SYSI: fl_flush(j->lvb); j_hc(j, (void*) jh_sysi, j->t); break;
     case JO_STR: fl_flush(j->lvb); j_hc(j, (void*) jh_str, (u64) j->t | (u64) j->sz << 4 | (u64) j->sz2 << 8); break;
     case JO_FBT:                                         /* not translated, ends the block: the dispatcher interprets it (outside the cache, so a blocking system call never holds up a flush) */

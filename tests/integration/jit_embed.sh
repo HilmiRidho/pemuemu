@@ -21,7 +21,7 @@ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_EMBED -c tests/oracle/aarch64/oracle.c -
 $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
 $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
 rc=0
-for g in sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz; do
+for g in sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait; do
     case $g in sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
     if [ $g = pin ]; then
         command -v python3 >/dev/null || { echo "jit_embed pin: python3 missing, skipping"; continue; }
@@ -98,6 +98,15 @@ H=$T/home-jrcxz; mkdir -p "$H"; HOME=$H timeout 300 "$T/core_embed" "$T/g_jrcxz"
 if grep -E 'jit-fallback.*instruction \[(67 )?e3\]|jit-fallback.*0f c7' "$H/.pemu/pemu.log" > /dev/null 2>&1; then
     grep jit-fallback "$H/.pemu/pemu.log"; echo "jit_embed: jrcxz / rdrand / rdseed are logged as jit-fallback: FAILED"; rc=1
 else echo "jit_embed: jrcxz / rdrand / rdseed are not logged as jit-fallback: ok"; fi
+# fwait (9b) used to be "not translated": every fstcw / fwait ran through the interpreter and was logged as jit-fallback (the unmasked-exception case still does, by design)
+if ! grep -q 'interpreter fallbacks executed' "$T/stats-fwait"; then echo "jit_embed: no fallback statistics for the fwait guest: FAILED"; rc=1
+elif grep 'interpreter fallbacks executed' "$T/stats-fwait" | grep -E ' 9b x([0-9]{3,}|[2-9][0-9])' > /dev/null; then
+    grep 'interpreter fallbacks executed' "$T/stats-fwait"; echo "jit_embed: fwait still falls back: FAILED"; rc=1
+else echo "jit_embed: fwait no longer falls back: ok"; fi
+H=$T/home-fwait; mkdir -p "$H"; HOME=$H timeout 300 "$T/core_embed" "$T/g_fwait" > /dev/null 2>&1 || true
+if grep -E 'jit-fallback.*instruction \[9b\]' "$H/.pemu/pemu.log" > /dev/null 2>&1; then
+    grep jit-fallback "$H/.pemu/pemu.log"; echo "jit_embed: fwait is logged as jit-fallback: FAILED"; rc=1
+else echo "jit_embed: fwait is not logged as jit-fallback: ok"; fi
 # ldmxcsr / stmxcsr are a word load / store against the CPU struct (JO_FCW, t = 2 / 3): libm's sin / log / exp / floor save and restore mxcsr on every call, so they must not run through a C helper
 if ! grep -q 'run through a C helper' "$T/stats-mxcsr"; then echo "jit_embed: no helper statistics for the mxcsr guest: FAILED"; rc=1
 elif grep 'run through a C helper' "$T/stats-mxcsr" | grep -q '\[p0 c4 ae\]'; then

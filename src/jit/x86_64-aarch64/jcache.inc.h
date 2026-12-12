@@ -26,7 +26,7 @@
 
 #define JC_HDR       64u
 #define JC_FILEMAGIC 0x31434a4d45504a50ULL            /* "PJPEMJC1" */
-#define JC_MAGIC     0x43454a50u
+#define JC_MAGIC     0x43454a51u
 #define JC_MAXFILE   (128ull << 20)
 #define JC_WBUF_MAX  (1u << 20)
 #define JC_NPG       4
