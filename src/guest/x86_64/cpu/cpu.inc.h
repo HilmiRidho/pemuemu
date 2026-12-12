@@ -11,10 +11,11 @@
  * Environment: PEMU_SET_ENV, PEMU_STRACE.
  *
  * Arithmetic flags are evaluated lazily (see mat()/RF()), and jcc/setcc/cmov after cmp/test read the operands directly.
- * CPU model: x86-64-v2 (SSE2 to SSE4.2, CMPXCHG16B, POPCNT) with an x87 subset (all of D8-DF, precision control, tag word; no exception flags / unmasked exceptions). cpuid reports only
+ * CPU model: x86-64-v2 (SSE2 to SSE4.2, CMPXCHG16B, POPCNT) plus PCLMULQDQ, AES-NI, MOVBE, RDRAND / RDSEED, LZCNT, BMI1, BMI2 (the VEX general-register instructions), ADX and SHA-NI,
+ * with an x87 subset (all of D8-DF, precision control, tag word; no exception flags / unmasked exceptions). cpuid reports only
  * what is implemented: every instruction of an advertised feature must exist, because glibc picks its code paths from it.
  * Threads (CLONE_THREAD) are supported: each guest thread runs on its own host pthread with its own CPU state.
- * NOT supported: AVX/AVX2/FMA/BMI/AES/XSAVE, x87 exception flags and unmasked x87 exceptions, 32-bit code.
+ * NOT supported: AVX/AVX2/FMA/F16C/XSAVE (no YMM state, no VEX vector instructions), x87 exception flags and unmasked x87 exceptions, 32-bit code.
  *
  * JIT (aarch64 hosts): guest basic blocks are translated to AArch64 code (see the "JIT" section below). Anything the
  * translator does not know runs through the interpreter from inside the translated block, so behaviour is identical.
@@ -151,8 +152,16 @@ static void jcache_flush(void);
 #endif
 
 /* The emulated CPU is an Intel Core i7-920 (Bloomfield, Nehalem, D0 stepping): family 6 model 0x1a stepping 5, 2.66 GHz, 4 cores,
- * 32K+32K L1, 256K L2, 8M L3. It is the real CPU whose feature set matches what pemu implements (x86-64-v2: SSE4.2, POPCNT,
- * CMPXCHG16B, no AES/PCLMUL/AVX). cpuid() and /proc/cpuinfo both take their identity from here, so they cannot disagree. */
+ * 32K+32K L1, 256K L2, 8M L3. Its identity is the one of the Intel core with SSE4.2 and no AVX, which keeps glibc on its SSE2 string functions;
+ * the feature bits below go beyond what that silicon had (no real CPU has SSE4.2 + AES + BMI2 and no AVX), because pemu implements them.
+ * cpuid() and /proc/cpuinfo both take their feature lists from the macros below, so they cannot disagree. */
+#define PEMU_CPUID1_ECX     ((1u << 0) | (1u << 1) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 22) | (1u << 23) | (1u << 25) | (1u << 30))
+                            /* SSE3 PCLMULQDQ SSSE3 CX16 SSE4.1 SSE4.2 MOVBE POPCNT AES RDRAND; no XSAVE / OSXSAVE / AVX / F16C / FMA */
+#define PEMU_CPUID7_EBX     ((1u << 3) | (1u << 8) | (1u << 18) | (1u << 19) | (1u << 29))   /* cpuid(7, 0).EBX: BMI1 BMI2 RDSEED ADX SHA; no AVX2 / ERMS / FSGSBASE */
+#define PEMU_CPUID81_ECX    ((1u << 0) | (1u << 5))                                 /* cpuid(0x80000001).ECX: LAHF/SAHF in 64-bit mode, ABM (LZCNT) */
+#define PEMU_CPUINFO_FLAGS_B \
+    "syscall nx lm constant_tsc nopl pni pclmulqdq ssse3 cx16 sse4_1 sse4_2 movbe popcnt aes rdrand lahf_lm abm bmi1 bmi2 adx rdseed sha_ni"   /* the /proc/cpuinfo names of the bits above, in Linux's order */
+#define PEMU_CPUID_MAXLEAF  7                                                       /* cpuid(0).EAX, "cpuid level" in /proc/cpuinfo */
 #define PEMU_BRAND     "Intel(R) Core(TM) i7 CPU         920  @ 2.67GHz"     /* 47 characters: leaves 0x80000002-4 hold 48 bytes */
 #define PEMU_MHZ_STR   "2666.667"
 /* Logical CPUs the guest sees: 1 package, n cores, 1 thread each.  The OS layer sets g_ncpu before the first guest instruction (0 = not set = 1);

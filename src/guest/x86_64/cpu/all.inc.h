@@ -7,6 +7,8 @@
 #include "decode.inc.h"
 #include "sse2.inc.h"
 #include "mmx.inc.h"
+#include "crypto.inc.h"
 #include "ssse3_sse4.inc.h"
+#include "bmi.inc.h"
 #include "x87.inc.h"
 #include "interp.inc.h"

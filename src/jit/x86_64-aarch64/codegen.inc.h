@@ -52,6 +52,18 @@ static u64 jh_cf(CPU *c) { return (u64)(RF(c) & CF_ ? 1 : 0); }
 static u64 jh_btf(CPU *c, u64 bit) { u64 *f = &RF(c); *f = (*f & ~(u64) CF_) | (bit ? CF_ : 0); return bit ? 1 : 0; }
 static u64 jh_f2(CPU *c, u64 cf, u64 zf) { u64 *f = &RF(c); *f = (*f & ~(u64)(CF_ | ZF_)) | (cf ? CF_ : 0) | (zf ? ZF_ : 0); return zf ? 1 : 0; }
 static u64 jh_pcf(CPU *c, u64 cnt) { u64 *f = &RF(c); *f &= ~(u64)(CF_ | OF_ | AF_ | SF_ | PF_ | ZF_); if (!cnt) *f |= ZF_; return cnt ? 0 : 1; }
+/* BMI1 / BMI2: bls* and bzhi write all six flags (CF as given, OF = AF = 0, SF / ZF / PF from the result r); returns ZF for the host flags (LZ_ZFX). pdep / pext are pure functions. */
+static u64 jh_bmif(CPU *c, u64 r, u64 cf, u64 sz) {
+    u64 *f = &RF(c); r &= mskz((int) sz);
+    *f &= ~(u64)(CF_ | OF_ | AF_ | SF_ | PF_ | ZF_);
+    if (cf) *f |= CF_;
+    if (!r) *f |= ZF_;
+    if (sgn(r, (int) sz)) *f |= SF_;
+    if (g_par[(u8) r]) *f |= PF_;
+    return r ? 0 : 1;
+}
+static u64 jh_pdep(u64 src, u64 mask) { return bmi_pdep(src, mask); }
+static u64 jh_pext(u64 src, u64 mask) { return bmi_pext(src, mask); }
 static u64 jh_ptf(CPU *c, u64 zf, u64 cf) { u64 *f = &RF(c); *f &= ~(u64)(CF_ | OF_ | AF_ | SF_ | PF_ | ZF_); if (zf) *f |= ZF_; if (cf) *f |= CF_; return cf ? 1 : 0; }   /* ptest: OF = SF = AF = PF = 0; returns CF for the host flags (LZ_CFX) */
 static u64 jh_cof(CPU *c, u64 cf, u64 of) { u64 *f = &RF(c); *f &= ~(u64)(CF_ | OF_); if (cf) *f |= CF_; if (of) *f |= OF_; return cf ? 1 : 0; }   /* imul, rol, ror: only CF and OF change; returns CF for the host flags (LZ_CFX) */
 static void jh_pushf(CPU *c, u64 unused) { (void) unused; push(c, RF(c) | 2); }                       /* same as the interpreter's 9C: the store comes first, a fault leaves rsp unchanged */
@@ -1123,6 +1135,53 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
             a_mul(1, 2, 0, 1); a_lsr(1, 3, 2, 32); a_movw(2, 2);
         }
         g_st(2, RAX, sz, 0); g_st(3, RDX, sz, 0); break; }
+    case JO_MOVBE:                                       /* movbe r, m / m, r: the load or store of JO_MOV with a byte swap in between (32 / 64 bit) */
+        fl_flush(j->lvb); j_ea_x(j, sz, &rb, &off);
+        j_opld(0, j, 1, sz, rb, off); a_rev(sf, 0, 0); j_opst(0, j, sz, rb, off); break;
+    case JO_VEX: {                                       /* BMI1 / BMI2: x1 = the r/m operand, x0 = the vvvv operand (see decode, VX_*) */
+        int k = j->t, vr = j->sz2, wf = k <= VX_BZHI, bits = sz * 8;
+        if (hm || wf || k >= VX_PDEP) fl_flush(j->lvb);
+        if (wf || k >= VX_PDEP) fl.nz = 0;
+        if (j->bt == OT_MEM) j_ea_x(j, sz, &rb, &off);
+        j_opld(1, j, 1, sz, rb, off);
+        switch (k) {
+        case VX_ANDN:                                    /* ar = ~vvvv & r/m */
+            g_ld(0, vr, sz, 0);
+            if (j->lva) {                                /* bics: the result and the host flags of a logic operation (CF = OF = 0); the lazy flags are those of "and" */
+                a_log(sf, 3, 1, 11, 1, 0); g_st(11, j->ar, sz, 0);
+                fl.kind = LZ_LOGIC; fl.sz = sz; fl.nz = 1; fl.pend = 1;
+            } else { a_log(sf, 0, 1, 2, 1, 0); g_st(2, j->ar, sz, 0); }
+            break;
+        case VX_BLSR: case VX_BLSMSK: case VX_BLSI: case VX_BZHI:
+            if (k == VX_BZHI) {                          /* index = vvvv[7:0]; index >= bits: unchanged, CF = 1; else the bits from index up are cleared */
+                g_ld(0, vr, sz, 0); a_andmask(3, 0, 8);
+                a_movn(sf, 4, 0, 0); a_shv(sf, 0, 4, 4, 3); a_log(sf, 0, 1, 2, 1, 4);       /* x2 = src & ~(-1 << index) (the shift takes the count modulo the width) */
+                a_addsubi_s(sf, 1, 31, 3, (u32) bits, 0); a_csel(sf, 2, 2, 1, 2);           /* index >= bits (hs): x2 = src */
+                if (j->lva) a_cset(4, 2);
+            } else {
+                if (k == VX_BLSI) a_addsub(sf, 1, 0, 3, 31, 1); else if (sf) a_addi(1, 3, 1, 1, 0); else a_addi32(1, 3, 1, 1);   /* x3 = -src or src - 1 */
+                a_log(sf, k == VX_BLSMSK ? 2 : 0, 0, 2, 1, 3);                              /* blsr: src & (src - 1), blsmsk: src ^ (src - 1), blsi: src & -src */
+                if (j->lva) { a_addsub(sf, 1, 1, 31, 1, 31); a_cset(4, k == VX_BLSI ? 1 : 0); }   /* CF: src == 0 (blsr, blsmsk) or src != 0 (blsi) */
+            }
+            g_st(2, j->ar, sz, 0);
+            if (j->lva) {
+                a_mov(1, 2); a_mov(2, 4); a_movi(3, (u64) sz); a_mov(0, RCPU); j_callabs((void*) jh_bmif);
+                E(0xF1000400u | 0u << 5 | 31u);                                             /* subs xzr, x0, #1: host Z = ZF */
+                fl.kind = LZ_ZFX; fl.sz = sz; fl.nz = 1; fl.pend = 0;
+            }
+            break;
+        case VX_SHLX: case VX_SARX: case VX_SHRX:        /* the A64 variable shifts take the count modulo the width, as x86 does */
+            g_ld(0, vr, sz, 0); a_shv(sf, k == VX_SHLX ? 0 : k == VX_SHRX ? 1 : 2, 2, 1, 0); g_st(2, j->ar, sz, 0); break;
+        case VX_RORX: a_extr(sf, 2, 1, 1, (int) j->imm); g_st(2, j->ar, sz, 0); break;
+        case VX_MULX:                                    /* hi (ar) : lo (vvvv) = rdx * r/m, the high half is written last */
+            g_ld(0, RDX, sz, 0);
+            if (sz == 8) { a_mul(1, 2, 0, 1); a_mulh(0, 3, 0, 1); }
+            else { a_mul(1, 2, 0, 1); a_lsr(1, 3, 2, 32); a_movw(2, 2); }
+            g_st(2, vr, sz, 0); g_st(3, j->ar, sz, 0); break;
+        default:                                         /* pdep / pext ar, vvvv, r/m (the mask) */
+            g_ld(0, vr, sz, 0); j_callabs(k == VX_PDEP ? (void*) jh_pdep : (void*) jh_pext); g_st(0, j->ar, sz, 0); break;
+        }
+        break; }
     case JO_BSWAP:
         g_ld(0, j->ar, sz, 0); a_rev(sf, 0, 0); g_st(0, j->ar, sz, 0); break;
     case JO_BSF: {

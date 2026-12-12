@@ -64,11 +64,12 @@ static int cas16(u64*p, u64*exp, u64 n0, u64 n1) {
 
 static void cpuid(CPU*c) {
     u32 leaf = (u32) c->r[RAX], sub = (u32) c->r[RCX], a = 0, b = 0, cc = 0, d = 0;
-    if (leaf == 0) { a = 4; b = 0x756e6547; d = 0x49656e69; cc = 0x6c65746e; }          /* "GenuineIntel": glibc only reads leaf 1 for known vendors */
+    if (leaf == 0) { a = PEMU_CPUID_MAXLEAF; b = 0x756e6547; d = 0x49656e69; cc = 0x6c65746e; }          /* "GenuineIntel": glibc only reads leaf 1 for known vendors */
     else if (leaf == 1) { a = 0x000106a5; b = 0x00000800 | (pemu_ncpu() << 16);      /* family 6 model 0x1a (Nehalem): the one Intel core with exactly SSE4.2 and no AVX; glibc then picks its SSE2 unaligned memmove */
-           cc = (1 << 0) | (1 << 9) | (1 << 13) | (1 << 19) | (1 << 20) | (1 << 23);     /* SSE3 SSSE3 CX16 SSE4.1 SSE4.2 POPCNT = x86-64-v2; no XSAVE/AVX */
+           cc = PEMU_CPUID1_ECX;                                                          /* x86-64-v2 plus PCLMULQDQ, MOVBE, AES-NI, RDRAND; no XSAVE/AVX */
         d = PEMU_CPUID1_EDX_N(pemu_ncpu()); }
     else if (leaf == 2) { a = 1; }                                                      /* one round, no cache descriptors */
+    else if (leaf == 7) { if (sub == 0) b = PEMU_CPUID7_EBX; }                          /* structured extended features: subleaf 0 only (EAX = highest subleaf = 0); ECX / EDX clear */
     else if (leaf == 4) {                                                               /* deterministic cache parameters */
         static const u32 e[4][4] = {
             {(1 << 5) | 1, (7u << 22) | 63, 63, 0},          /* L1d 32K 8-way */
@@ -80,7 +81,7 @@ static void cpuid(CPU*c) {
                        if (sub == 3) a |= (n > 4096 ? 4095 : n - 1) << 14; }                         /* the L3 is shared by every core; L1 and L2 by one */
     }
     else if (leaf == 0x80000000u) { a = 0x80000008u; }
-    else if (leaf == 0x80000001u) { cc = 1; d = (1 << 11) | (1 << 20) | (1 << 29); }
+    else if (leaf == 0x80000001u) { cc = PEMU_CPUID81_ECX; d = (1 << 11) | (1 << 20) | (1 << 29); }
     else if (leaf >= 0x80000002u && leaf <= 0x80000004u) {                              /* processor brand string, 16 bytes per leaf */
         char br[48] = PEMU_BRAND; u32 w[4]; memcpy(w, br + 16 * (leaf - 0x80000002u), 16);
         a = w[0]; b = w[1]; cc = w[2]; d = w[3]; }
@@ -330,6 +331,10 @@ static void step(CPU*c) {
         } else if (op == 0xFF && ext == 6) { u64 v = rdm(c, &in, &m, 8); push(c, v); }
         else goto bad;
         break; }
+    case 0xC4:                                                /* three-byte VEX: only the BMI1 / BMI2 general-register instructions (bmi.inc.h); AVX and the rest are #UD */
+        if (in.rex || in.p66 || in.rep || in.repne || in.lock) goto bad;      /* a legacy prefix or REX before a VEX prefix is #UD */
+        if (vex_gpr(c, &in) < 0) goto bad;
+        break;
     case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
         { int xr = x87(c, &in, op); if (xr < 0) undef(c, start, "x87"); if (xr > 0) return; }      /* > 0: an unmasked exception was raised, the OS layer has taken over */
         break;
@@ -355,7 +360,13 @@ static void step(CPU*c) {
             mwr(m.ea, getr(c, m.reg, opsz, in.rex), opsz); break; }
         case 0xC7: {                                          /* cmpxchg8b / cmpxchg16b (REX.W) */
             modrm(c, &in, &m, 0);
-            if (!m.ismem || (m.reg & 7) != 1) goto bad;       /* rdrand/rdseed are not advertised */
+            if (!m.ismem && ((m.reg & 7) == 6 || (m.reg & 7) == 7)) {   /* rdrand (/6) / rdseed (/7) r16|r32|r64: a random number, CF = 1 (success), the other flags cleared */
+                u64 rv = pemu_random64();
+                if (opsz == 8) c->r[m.rm] = rv; else setr(c, m.rm, opsz, in.rex, rv);
+                RF(c) &= ~(u64)(CF_ | PF_ | AF_ | ZF_ | SF_ | OF_); RF(c) |= CF_;
+                break;
+            }
+            if (!m.ismem || (m.reg & 7) != 1) goto bad;
             int ok;
             if (in.w) {
                 u64 e[2] = { c->r[RAX], c->r[RDX] };

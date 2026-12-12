@@ -1,6 +1,8 @@
 /* src/guest/x86_64/cpu/ssse3_sse4.inc.h - SSSE3 / SSE4.1 / SSE4.2. SPDX-License-Identifier: Apache-2.0 */
 /* ------------------------------------------------------------ SSSE3 / SSE4.1 / SSE4.2 (0F 38 xx, 0F 3A xx)
- * The XMM forms are 66-prefixed; the SSSE3 ones also exist without a prefix on mm registers (mmx38), plus crc32 (F2 0F 38 F0/F1). */
+ * The XMM forms are 66-prefixed; the SSSE3 ones also exist without a prefix on mm registers (mmx38), plus crc32 (F2 0F 38 F0/F1).
+ * The other extensions that live in these two maps are here as well: movbe (0F 38 F0/F1), adcx / adox (66 / F3 0F 38 F6), AES-NI (66 0F 38 DB-DF,
+ * 66 0F 3A DF) pclmulqdq (66 0F 3A 44) and the SHA extensions (NP 0F 38 C8-CD, NP 0F 3A CC); their helpers are in crypto.inc.h. The VEX-encoded BMI instructions (0F 38 / 0F 3A behind C4) are in bmi.inc.h. */
 static inline s16 sat16(s32 v) { return (s16)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }
 static inline u16 satu16(s32 v) { return (u16)(v > 65535 ? 65535 : v < 0 ? 0 : v); }
 static inline float rnd_f(float v, int md) { switch (md & 3) { case 0: return nearbyintf(v); case 1: return floorf(v); case 2: return ceilf(v); default: return truncf(v); } }
@@ -84,6 +86,24 @@ static int mmx38(CPU*c, I*in, int op, int is3a) {               /* SSSE3 on mm r
 }
 static int sse38(CPU*c, I*in, int op, int is3a) {
     M m; V sv, *s = NULL; int imm8 = 0;
+    if (!is3a && (op == 0xF0 || op == 0xF1) && !in->repne && !in->rep) {                          /* movbe r, m / m, r: a byte-swapping load / store (no register form) */
+        modrm(c, in, &m, 0);
+        if (!m.ismem) return -1;
+        int sz = in->w ? 8 : in->p66 ? 2 : 4;
+        if (op == 0xF0) { u64 v = mrd(m.ea, sz); v = sz == 8 ? __builtin_bswap64(v) : sz == 4 ? __builtin_bswap32((u32) v) : __builtin_bswap16((u16) v); setr(c, m.reg, sz, in->rex, v); }
+        else { u64 v = getr(c, m.reg, sz, in->rex); v = sz == 8 ? __builtin_bswap64(v) : sz == 4 ? __builtin_bswap32((u32) v) : __builtin_bswap16((u16) v); mwr(m.ea, v, sz); }
+        return 0;
+    }
+    if (!is3a && op == 0xF6 && !in->repne && (in->p66 || in->rep)) {                             /* adcx (66) / adox (F3): add with carry in CF (adcx) or OF (adox), writes only that flag */
+        modrm(c, in, &m, 0);
+        int sz = in->w ? 8 : 4, ox = in->rep; u64 bit = ox ? OF_ : CF_;
+        u64 sv2 = rdm(c, in, &m, sz), dv = getr(c, m.reg, sz, in->rex), *f = &RF(c);
+        unsigned __int128 sum = (unsigned __int128) dv + sv2 + ((*f & bit) ? 1 : 0);
+        int cout = (int)((sum >> (sz * 8)) & 1);
+        setr(c, m.reg, sz, in->rex, (u64) sum);
+        *f = (*f & ~bit) | (cout ? bit : 0);
+        return 0;
+    }
     if (!is3a && in->repne) {                                       /* crc32 (CRC-32C), F2 [66|REX.W] 0F 38 F0/F1 */
         if (op != 0xF0 && op != 0xF1) return -1;
         modrm(c, in, &m, 0);
@@ -91,6 +111,14 @@ static int sse38(CPU*c, I*in, int op, int is3a) {
         u64 v = rdm(c, in, &m, sz); u32 crc = (u32) c->r[m.reg];
         for (int i = 0; i < sz; i++) { crc ^= (u8)(v >> (8 * i)); for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0x82F63B78u & (0u - (crc & 1))); }
         c->r[m.reg] = crc;
+        return 0;
+    }
+    if (!in->p66 && !in->rep && ((!is3a && op >= 0xC8 && op <= 0xCD) || (is3a && op == 0xCC))) {        /* SHA extensions (no prefix): sha1nexte / msg1 / msg2, sha256rnds2 (xmm0 implicit) / msg1 / msg2, sha1rnds4 */
+        modrm(c, in, &m, is3a ? 1 : 0);
+        if (is3a) imm8 = *in->ip++;
+        SRC(16);
+        V *dd = &c->x[m.reg], t0 = *dd;
+        *dd = is3a ? sha1rnds4(&t0, s, imm8) : sha_op(op, &t0, s, &c->x[0]);
         return 0;
     }
     if (!in->p66) return in->rep ? -1 : mmx38(c, in, op, is3a);
@@ -118,6 +146,10 @@ static int sse38(CPU*c, I*in, int op, int is3a) {
         case 0x09: for (int i = 0; i < 8; i++) d->sw[i] = s->sw[i] < 0 ? (s16)(0 - t.sw[i]) : s->sw[i] == 0 ? 0 : t.sw[i]; break;
         case 0x0A: for (int i = 0; i < 4; i++) d->sd[i] = s->sd[i] < 0 ? (s32)(0u - t.d[i]) : s->sd[i] == 0 ? 0 : t.sd[i]; break;
         case 0x0B: for (int i = 0; i < 8; i++) d->sw[i] = (s16)(((((s32) t.sw[i] * s->sw[i]) >> 14) + 1) >> 1); break;                              /* pmulhrsw */
+        case 0xDB: *d = aes_imc(s); break;                                                                                                        /* aesimc */
+        case 0xDC: case 0xDD: case 0xDE: case 0xDF: {                                                                                             /* aesenc / aesenclast / aesdec / aesdeclast */
+            V r = aes_round(&t, op >= 0xDE, op == 0xDD || op == 0xDF);
+            d->q[0] = r.q[0] ^ s->q[0]; d->q[1] = r.q[1] ^ s->q[1]; break; }
         case 0x10: for (int i = 0; i < 16; i++) if (c->x[0].b[i] & 0x80) d->b[i] = s->b[i]; break;                                                /* pblendvb */
         case 0x14: for (int i = 0; i < 4; i++) if (c->x[0].d[i] >> 31) d->d[i] = s->d[i]; break;                                                  /* blendvps */
         case 0x15: for (int i = 0; i < 2; i++) if (c->x[0].q[i] >> 63) d->q[i] = s->q[i]; break;                                                  /* blendvpd */
@@ -200,6 +232,8 @@ static int sse38(CPU*c, I*in, int op, int is3a) {
         double sum = p[0] + p[1];
         for (int i = 0; i < 2; i++) d->df[i] = ((imm8 >> i) & 1) ? sum : 0.0;
         break; }
+    case 0x44: SRC(16); *d = clmul64(t.q[imm8 & 1], s->q[(imm8 >> 4) & 1]); break;                                                 /* pclmulqdq */
+    case 0xDF: SRC(16); *d = aes_keygen(s, imm8 & 0xff); break;                                                                  /* aeskeygenassist */
     case 0x42: {                                                                                                                /* mpsadbw */
         SRC(16); int so = (imm8 & 3) * 4, dof = ((imm8 >> 2) & 1) * 4;
         for (int i = 0; i < 8; i++) { int sum = 0; for (int k = 0; k < 4; k++) { int df = (int) t.b[dof + i + k] - (int) s->b[so + k]; sum += df < 0 ? -df : df; } d->w[i] = (u16) sum; }

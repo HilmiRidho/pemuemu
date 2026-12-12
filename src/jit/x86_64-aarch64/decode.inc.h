@@ -2,7 +2,9 @@
 /* ------------------------------------------------------------ decoder (static, no guest state) */
 enum { OT_NONE, OT_REG, OT_MEM, OT_IMM };
 enum { JO_FB, JO_FBT, JO_NOP, JO_MOV, JO_MOVX, JO_LEA, JO_PUSH, JO_POP, JO_ALU, JO_NOT, JO_NEG, JO_SHIFT, JO_IMUL,
-       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_FCW, JO_FWAIT, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_JRCXZ };
+       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_JRCXZ };
+/* JO_VEX kinds (JI.t): the BMI1 / BMI2 general-register instructions behind a C4 prefix. The ones that write flags come first. */
+enum { VX_ANDN, VX_BLSR, VX_BLSMSK, VX_BLSI, VX_BZHI, VX_SHLX, VX_SARX, VX_SHRX, VX_RORX, VX_MULX, VX_PDEP, VX_PEXT };
 typedef struct {
     u64 ip, imm, target; s64 disp;
     u8 len, op, sz, sz2, t, fr, fw, at, bt, ar, br, rex, lva, lvb, scale, seg, sx, cnt, nost, incdec, mmx, lk, a32, hoff, hq;
@@ -63,6 +65,11 @@ static const u8 *jfb_end(const u8 *p, int p66, int rexw, int *neutral, int *term
     case 0xA4: case 0xA5: case 0xA6: case 0xA7: case 0xAA: case 0xAB: case 0xAC: case 0xAD: case 0xAE: case 0xAF:
     case 0xD7: *neutral = 1; return p;
     case 0xC8: *neutral = 1; return p + 3;
+    case 0xC4: {                                           /* three-byte VEX: only the BMI1 / BMI2 general-register forms (bmi.inc.h); any other VEX instruction is #UD and ends the block */
+        u8 b1 = p[0], b2 = p[1], o = p[2]; int map = b1 & 31, pp = b2 & 3;
+        if ((b2 & 4) || !((map == 2 && (o == 0xF2 || o == 0xF3 || o == 0xF5 || o == 0xF6 || o == 0xF7)) || (map == 3 && o == 0xF0))) return NULL;
+        *neutral = !(map == 2 && (o == 0xF2 || o == 0xF3 || ((o == 0xF5 || o == 0xF7) && pp == 0)));      /* andn, bls*, bzhi, bextr write flags */
+        return jmodrm_skip(p + 3) + (map == 3); }
     case 0xC9: case 0xF5: case 0xF8: case 0xF9: case 0xFC: case 0xFD: return p;
     case 0x63: case 0x84: case 0x85: case 0x86: case 0x87: case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x8D: case 0x8F:
     case 0xD0: case 0xD1: case 0xD2: case 0xD3: case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
@@ -95,6 +102,7 @@ static const u8 *jfb_end(const u8 *p, int p66, int rexw, int *neutral, int *term
         case 0x38: { u8 o3 = *p++; *neutral = !(o3 == 0x17 || o3 == 0xF6); return jmodrm_skip(p); }       /* SSSE3/SSE4/AES/crc32/movbe: all flag-neutral except ptest and adcx/adox */
         case 0x3A: { u8 o3 = *p++; *neutral = !(o3 >= 0x60 && o3 <= 0x63); return jmodrm_skip(p) + 1; }  /* palignr, pblendw, round*, pextr*, pinsr*, pclmulqdq: imm8; pcmp[ie]str[im] write the flags */
         case 0xBA: case 0xA4: case 0xAC: return jmodrm_skip(p) + 1;
+        case 0xC7: if ((*p >> 6) == 3 && ((*p >> 3) & 7) >= 6) return jmodrm_skip(p); return NULL;       /* rdrand / rdseed r: they write CF and clear the other flags; cmpxchg8b / 16b: block end */
         case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
         case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F:
         case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:
@@ -118,7 +126,7 @@ static int jfb_bydesign(const u8 *q) {
     while (*q == 0x66 || *q == 0xF3 || *q == 0xF2 || *q == 0x64 || *q == 0x65 || *q == 0x67 || *q == 0xF0 || (*q & 0xE7) == 0x26) q++;
     if ((*q & 0xF0) == 0x40) q++;
     if (*q == 0x0F) {
-        if (q[1] == 0xC7 && (q[2] >> 6) == 3 && ((q[2] >> 3) & 7) >= 6) return 1;                /* rdrand / rdseed: cpuid does not advertise them, so the interpreter raises #UD (SIGILL), as on a CPU without them */
+        if (q[1] == 0xC7 && (q[2] >> 6) == 3 && ((q[2] >> 3) & 7) >= 6) return 1;                /* rdrand / rdseed: rare and cold, left to the interpreter on purpose (not logged as a jit-fallback) */
         return q[1] == 0x05 || q[1] == 0x0B || q[1] == 0xB9 || q[1] == 0xFF;       /* syscall, ud2, ud1, ud0 */
     }
     return *q == 0xF4 || *q == 0xCC || *q == 0xC4 || *q == 0xC5 || *q == 0x62 || *q == 0xCF || (*q >= 0xE4 && *q <= 0xE7) || (*q >= 0xEC && *q <= 0xEF) || *q == 0xFA || *q == 0xFB;
@@ -144,7 +152,7 @@ static int jhc_needs(const u8 *p, int cls, const u8 *m) {
     u8 o = p[cls == 0 ? 1 : 2];
     switch (cls) {
     case 0: return o == 0x2A || o == 0x2C || o == 0x2D || o == 0x50 || o == 0x6E || o == 0x7E || o == 0xC4 || o == 0xC5 || o == 0xD7 || o == 0xF7;
-    case 1: return o == 0xF0 || o == 0xF1;
+    case 1: return o == 0xF0 || o == 0xF1 || o == 0xF6;                                   /* crc32 / movbe, adcx / adox: a general register is read or written */
     case 2: return (o >= 0x14 && o <= 0x17) || (o >= 0x20 && o <= 0x22) || (o >= 0x60 && o <= 0x63);      /* pextr*, pinsr*, pcmp[ie]str[im] (ecx, eax, edx) */
     default: return 1;
     }
@@ -319,6 +327,27 @@ static int jdecode(JI *j, u64 ip) {
         if (j->sz == 1) j->imm = (u8) *p++; else IMMZ(j->imm);
         break; }
     case 0xC9: j->op = JO_LEAVE; break;
+    case 0xC4: {                                                                                           /* three-byte VEX: BMI1 / BMI2 (map 0F38: andn F2, bls* F3, bzhi / pdep / pext F5, mulx F6, shlx / sarx / shrx F7; map 0F3A: rorx F0); bextr and the rest stay with the interpreter */
+        if (rex || p66 || pf3 || pf2 || lock || !(g_jopt & JOPT_MISC)) FB();
+        u8 b1 = p[0], b2 = p[1], o3 = p[2]; int map = b1 & 31, pp = b2 & 3, vw = b2 >> 7, k = -1;
+        if ((b2 & 4) || (map != 2 && map != 3)) FB();
+        if (map == 3) { if (o3 == 0xF0 && pp == 3) k = VX_RORX; }
+        else switch (o3) {
+        case 0xF2: if (pp == 0) k = VX_ANDN; break;
+        case 0xF3: if (pp == 0) { int e = (p[3] >> 3) & 7; if (e >= 1 && e <= 3) k = VX_BLSR + e - 1; } break;
+        case 0xF5: k = pp == 0 ? VX_BZHI : pp == 2 ? VX_PEXT : pp == 3 ? VX_PDEP : -1; break;
+        case 0xF6: if (pp == 3) k = VX_MULX; break;
+        case 0xF7: k = pp == 1 ? VX_SHLX : pp == 2 ? VX_SARX : pp == 3 ? VX_SHRX : -1; break;         /* pp 0 = bextr */
+        }
+        if (k < 0) FB();
+        j->rex = (u8)(0x40 | vw << 3 | (~b1 >> 7 & 1) << 2 | (~b1 >> 6 & 1) << 1 | (~b1 >> 5 & 1));
+        p += 3; jmodrm(&p, j, &m, map == 3); if (BADM(m)) FB();
+        j->op = JO_VEX; j->t = (u8) k; j->sz = vw ? 8 : 4; j->sz2 = (u8)((~b2 >> 3) & 15); SETRM(m, 1);
+        if (k >= VX_BLSR && k <= VX_BLSI) { j->at = OT_REG; j->ar = j->sz2; }                         /* destination = vvvv, source = r/m */
+        else { j->at = OT_REG; j->ar = (u8) m.reg; }
+        if (k == VX_RORX) j->imm = *p++ & (vw ? 63 : 31);
+        if (k <= VX_BZHI) j->fw = 1;
+        break; }
     case 0x8C: {                                                                                           /* mov r/m16, Sreg: constant selectors (same table as the interpreter); Wine's syscall dispatcher stores cs / ss this way */
         static const u16 sel[6] = { 0 /*es*/, 0x33 /*cs*/, 0x2b /*ss*/, 0 /*ds*/, 0 /*fs*/, 0 /*gs*/ };
         if (lock) FB();
@@ -565,6 +594,12 @@ static int jdecode(JI *j, u64 ip) {
             }
             break; }
         case 0x38: {                                         /* pshufb and the SSE4 integer ops of jsse38; the other 0F 38 instructions go through jfb_end */
+            if ((*p == 0xF0 || *p == 0xF1) && !pf2 && !pf3 && !lock && opsz != 2 && (g_jopt & JOPT_MISC)) {          /* movbe r, m / m, r: a load or store and a byte swap (32 / 64 bit; the 16-bit form is left to the interpreter) */
+                u8 o3 = *p++; jmodrm(&p, j, &m, 0); if (BADM(m) || !m.ismem) FB();
+                j->op = JO_MOVBE; j->sz = (u8) opsz;
+                if (o3 == 0xF0) { j->at = OT_REG; j->ar = (u8) m.reg; SETRM(m, 1); } else { SETRM(m, 0); j->bt = OT_REG; j->br = (u8) m.reg; }
+                break;
+            }
             if (!(g_jopt & JOPT_MISC) || !p66 || pf3 || pf2) FB();
             u8 o3 = *p++; jmodrm(&p, j, &m, 0); if (BADM(m) || !jsse38(j, o3, m.ismem)) FB();
             j->at = OT_REG; j->ar = (u8) m.reg; SETRM(m, 1); break; }

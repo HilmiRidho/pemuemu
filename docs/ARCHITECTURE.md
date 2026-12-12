@@ -75,7 +75,7 @@ Include order: a part may use what the parts above it define. `static` functions
 ## Recipes
 
 ### Add or upgrade an instruction (x86_64 guest)
-1. Interpreter: `src/guest/x86_64/cpu/` (`decode.inc.h` = opcode map; `sse2`, `mmx`, `ssse3_sse4`, `x87` = groups).
+1. Interpreter: `src/guest/x86_64/cpu/` (`decode.inc.h` = opcode map; `sse2`, `mmx`, `ssse3_sse4`, `x87` = groups; `crypto` = AES-NI / PCLMULQDQ / RDRAND, `bmi` = the VEX general-register instructions of BMI1 / BMI2). The emulated CPU reports x86-64-v2 plus PCLMULQDQ, AES, MOVBE, RDRAND / RDSEED, LZCNT, BMI1, BMI2 and ADX (macros `PEMU_CPUID*` in `cpu.inc.h`, shared by cpuid and `/proc/cpuinfo`); no AVX / XSAVE. In the JIT, movbe and the BMI instructions except bextr are translated (`JO_MOVBE`, `JO_VEX`); adcx / adox, AES and PCLMULQDQ go through the helper of their opcode class (`JO_HCI`), rdrand / rdseed and bextr through the interpreter.
 2. JIT (optional; unknown instructions fall back to the interpreter, logged as `jit-fallback`): `src/jit/x86_64-aarch64/decode.inc.h` + `codegen.inc.h`.
 3. A guest in `tests/guests/`, a case in `tests/integration/`; JIT output runs on `tests/oracle/aarch64/`.
 
