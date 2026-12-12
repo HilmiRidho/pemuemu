@@ -7,7 +7,7 @@ cd "$(dirname "$0")/../.."
 B=${1:-build}
 B=$(cd "$B" && pwd)
 CC=${CC:-gcc}
-skip() { echo "i386_libc: $1, skipping"; [ -z "$PEMU_REQUIRE_TESTS" ] || { echo "i386_libc: FAILED (PEMU_REQUIRE_TESTS is set, a skip is not allowed)"; exit 1; }; exit 0; }
+skip() { echo "i386_libc: $1, skipping"; [ -z "$PEMU_REQUIRE_TESTS" ] || [ "$(uname -m)" != x86_64 ] || { echo "i386_libc: FAILED (PEMU_REQUIRE_TESTS is set, a skip is not allowed)"; exit 1; }; exit 0; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 printf '#include <stdio.h>\nint main(){puts("x");return 0;}\n' > "$T/p.c"
 $CC -m32 -static -o "$T/p" "$T/p.c" 2>/dev/null || skip "cannot build a static -m32 program with a libc"

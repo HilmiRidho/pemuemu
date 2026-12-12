@@ -28,6 +28,10 @@ jobs:
         run: chmod +x build.sh packaging/build-deb.sh tests/run.sh tests/integration/*.sh tests/manual/*.sh
       - name: Install toolchain
         run: apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev clang lld python3
+      # i386 guests (tests/integration/i386*.sh) are built with -m32, which only an x86_64 runner can do
+      - name: Install 32-bit toolchain
+        if: matrix.arch == 'amd64'
+        run: apt-get install -y --no-install-recommends gcc-multilib libc6-dev-i386
       - name: Version
         id: v
         run: |

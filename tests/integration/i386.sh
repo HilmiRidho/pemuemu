@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../.."
 B=${1:-build}
 B=$(cd "$B" && pwd)
 CC=${CC:-gcc}
-skip() { echo "i386: $1, skipping"; [ -z "$PEMU_REQUIRE_TESTS" ] || { echo "i386: FAILED (PEMU_REQUIRE_TESTS is set, a skip is not allowed)"; exit 1; }; exit 0; }
+skip() { echo "i386: $1, skipping"; [ -z "$PEMU_REQUIRE_TESTS" ] || [ "$(uname -m)" != x86_64 ] || { echo "i386: FAILED (PEMU_REQUIRE_TESTS is set, a skip is not allowed)"; exit 1; }; exit 0; }
 SRC="$(pwd)/tests/guests/i386.c"; EXP="$(pwd)/tests/data/i386.expected"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 rc=0
