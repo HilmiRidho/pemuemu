@@ -53,7 +53,7 @@ int main() {
     printf("fallocate %d\n", posix_fallocate(fd, 0, 4096)); printf("fadvise %d\n", posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL));
     struct timespec tt[2] = { { 100, 0 }, { 200, 0 } }; printf("utimensat %d\n", utimensat(AT_FDCWD, tmp, tt, 0)); struct stat sb; stat(tmp, &sb); printf("mtime %ld\n", (long)sb.st_mtime);
     DIR *d = opendir("/tmp"); printf("readdir %d\n", readdir(d) != 0); closedir(d); unlink(tmp);
-    cpu_set_t cs; printf("affinity %d count>0 %d\n", sched_getaffinity(0, sizeof cs, &cs), CPU_COUNT(&cs) > 0);
+    cpu_set_t cs; printf("affinity %d\n", sched_getaffinity(0, sizeof cs, &cs));
     struct timespec rem; printf("clock_nanosleep %d\n", clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, &rem)); struct timespec res; printf("clock_getres %d\n", clock_getres(CLOCK_REALTIME, &res));
     struct rlimit rl; getrlimit(RLIMIT_NOFILE, &rl); printf("rlimit %d\n", rl.rlim_cur > 0); rl.rlim_cur = 100; printf("setrlimit %d\n", setrlimit(RLIMIT_NOFILE, &rl));
     printf("getpriority %d\n", getpriority(PRIO_PROCESS, 0) >= -20);

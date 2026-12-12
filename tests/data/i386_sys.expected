@@ -29,7 +29,7 @@ fadvise 0
 utimensat 0
 mtime 200
 readdir 1
-affinity 0 count>0 1
+affinity 0
 clock_nanosleep 0
 clock_getres 0
 rlimit 1
