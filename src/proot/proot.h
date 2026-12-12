@@ -97,6 +97,8 @@ static void wm_stat(uint32_t ino);
 #include "shm.inc.h"            /* a private /dev/shm and System V shared memory (shmget / shmat / shmdt / shmctl) that do not depend on the host */
 #include "sysv_ipc.inc.h"       /* System V semaphores and message queues in the same session table */
 #include "exec.inc.h"
+#include "squashfs.inc.h"      /* SquashFS 4.0 reader: unpacks a snap into a host directory (needs decompress.inc.h and the image glue) */
+#include "loopdev.inc.h"        /* snapd's kernel side: /dev/loop*, mount squashfs / tmpfs, /proc/filesystems (needs fuse.inc.h, squashfs.inc.h) */
 #include "mount.inc.h"
 #include "fake_cap.inc.h"          /* virtual capabilities of a fake identity */
 #include "fake_id.inc.h"

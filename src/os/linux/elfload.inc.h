@@ -1,21 +1,26 @@
 /* src/os/linux/elfload.inc.h - ELF loading, shared by every 64-bit guest. SPDX-License-Identifier: Apache-2.0
- * The guest's own linux/guest.inc.h must define before this file: PEMU_ELF_MACHINE (EM_*), PEMU_ELF_NAME ("x86_64") and PEMU_ELF_NOTE_RWX(start, len)
+ * The guest's own linux/guest.inc.h must define before this file: PEMU_ELF_MACHINE (EM_*), PEMU_ELF_CLASS (ELFCLASS*), PEMU_ELF_NAME ("x86_64") and PEMU_ELF_NOTE_RWX(start, len)
  * (what to do with a segment that is both writable and executable: the x86_64 JIT never translates it, the code may modify itself). */
 /* ------------------------------------------------------------ ELF loading */
 #include "elf_check.inc.h"
-typedef struct { u64 entry, phdr, phnum, base; char interp[4096]; int has_interp; } ElfInfo;
+typedef struct { u64 entry, phdr, phnum, base; char interp[4096]; int has_interp, m32; } ElfInfo;
+#include "elf32.inc.h"
 
 static int load_elf(const char*path, ElfInfo*ei) {
     int fd = img_open_any(path);                       /* path: a host path, or IMG_PFX + a guest path of the image rootfs (read through the image, no host file) */
     if (img_on && img_is(path)) path = img_gp(path);  /* messages show the guest path */
     if (fd < 0) { core_err("pemu: %s: %s\n", path, strerror(errno)); return -1; }
     Elf64_Ehdr eh;
-    if (img_pread_any(fd, &eh, sizeof eh, 0) != sizeof eh || memcmp(eh.e_ident, "\177ELF", 4) || eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != PEMU_ELF_MACHINE) {
-        core_err("pemu: %s: not an %s ELF executable\n", path, PEMU_ELF_NAME); host_close(fd); return -1;
+    int m32 = 0;
+    if (img_pread_any(fd, &eh, sizeof eh, 0) >= (ssize_t) sizeof(Elf32_Ehdr) && !memcmp(eh.e_ident, "\177ELF", 4) && eh.e_ident[EI_CLASS] == ELFCLASS32) m32 = elf32_header(&eh);
+    else if (memcmp(eh.e_ident, "\177ELF", 4) || eh.e_ident[EI_CLASS] != PEMU_ELF_CLASS) eh.e_machine = 0;
+    if (eh.e_machine != (m32 ? PEMU_ELF_MACHINE32 : PEMU_ELF_MACHINE)) {
+        core_err("pemu: %s: not an %s or i386 ELF executable\n", path, PEMU_ELF_NAME); host_close(fd); return -1;
     }
+    ei->m32 = m32;
     Elf64_Phdr*ph = malloc((size_t) eh.e_phnum * sizeof *ph);
     if (!ph && eh.e_phnum) { host_close(fd); return -1; }
-    if (img_pread_any(fd, ph, (size_t) eh.e_phnum * sizeof *ph, (off_t) eh.e_phoff) != (ssize_t)(eh.e_phnum * sizeof *ph)) { free(ph); host_close(fd); return -1; }
+    if (m32 ? elf32_phdrs(fd, &eh, ph) < 0 : img_pread_any(fd, ph, (size_t) eh.e_phnum * sizeof *ph, (off_t) eh.e_phoff) != (ssize_t)(eh.e_phnum * sizeof *ph)) { free(ph); host_close(fd); return -1; }
     if (elf_check(&eh, ph, path) < 0) { free(ph); host_close(fd); return -1; }
     u64 lo = ~0ULL, hi = 0;
     for (int k = 0; k < eh.e_phnum; k++) if (ph[k].p_type == PT_LOAD) {
@@ -24,7 +29,12 @@ static int load_elf(const char*path, ElfInfo*ei) {
     }
     lo &= ~4095ULL; hi = (hi + 4095) & ~4095ULL;
     u64 base = 0;
-    if (eh.e_type == ET_DYN) {
+    if (m32 && (hi > (1ULL << 32) || hi - lo >= (1ULL << 31))) { core_err("pemu: %s: does not fit below 4 GiB\n", path); free(ph); host_close(fd); return -1; }
+    if (eh.e_type == ET_DYN && m32) {
+        u64 a = low32_reserve(hi - lo, 0);
+        if (!a) { core_err("pemu: mmap: no room below 4 GiB\n"); free(ph); host_close(fd); return -1; }
+        base = a - lo;
+    } else if (eh.e_type == ET_DYN) {
         void*mm = host_mmap(NULL, hi - lo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (mm == MAP_FAILED) { core_err("pemu: mmap: %s\n", strerror(errno)); free(ph); host_close(fd); return -1; }
         base = (u64) mm - lo;

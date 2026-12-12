@@ -52,7 +52,7 @@ static long core_open_raw(long dfd, const char *p, long hf, long mode, unsigned 
     if (fuse_on(host)) { long fe = fuse_touch(host); if (fe < 0) return fe; }             /* FUSE mount: fill the directory / fetch the file before the host opens it */
     static int force = -1; if (force < 0) { const char *e = getenv("PEMU_FAKE_PROC"); force = e && *e == '1'; }
     long f;
-    if ((force || is_mounts(gc, NULL) || kuts_proc(gc, NULL, 0) >= 0 || pns_proc(gc, NULL, 0) >= 0) && (f = fakeproc_open(gc, hf)) != LONG_MIN) return f;   /* the mount table is always the guest's, never the host's */
+    if ((force || is_mounts(gc, NULL) || kuts_proc(gc, NULL, 0) >= 0 || pns_proc(gc, NULL, 0) >= 0 || sq_proc(gc, NULL, 0) >= 0) && (f = fakeproc_open(gc, hf)) != LONG_MIN) return f;   /* the mount table is always the guest's, never the host's */
     long fd = -ENOSYS; int pin = -1;
     if (core_secure()) {
         if (in_rootfs(gc)) {

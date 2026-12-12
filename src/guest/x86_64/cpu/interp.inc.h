@@ -135,8 +135,11 @@ static void str_op(CPU*c, int kind, int sz, int rep, int repne) {
     }
 }
 static const u8 g_pfx[256] = { [0x66] = 1, [0xF3] = 2, [0xF2] = 3, [0x64] = 4, [0x65] = 5, [0x67] = 6, [0xF0] = 7, [0x2E] = 8, [0x3E] = 8, [0x26] = 8, [0x36] = 8 };
-static void step(CPU*c) {
+#include "interp32.inc.h"                                 /* the opcodes that exist, or differ, only in 32-bit mode */
+static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32) {
     I in; memset(&in, 0, sizeof in);
+    in.m32 = m32;
+    const int slot = m32 ? 4 : 8;                             /* default stack slot / near branch operand */
     u8*start = (u8*) c->rip, *ip = start;
     if (__builtin_expect(g_trace, 0)) g_ring[g_ringi++ & 63] = c->rip;
     M m;
@@ -145,11 +148,11 @@ static void step(CPU*c) {
             switch (k) {
             case 1: in.p66 = 1; break; case 2: in.rep = 1; break; case 3: in.repne = 1; break;
             case 4: in.seg = c->fs; break; case 5: in.seg = c->gs; break; case 6: in.addr32 = 1; break;
-            case 7: in.lock = 1; break; default: break;                  /* 8: cs/ds/es/ss override, ignored in 64-bit mode */
+            case 7: in.lock = 1; break; default: break;                  /* 8: cs/ds/es/ss override, ignored (flat segments) */
             }
         }
     }
-    if ((*ip & 0xF0) == 0x40) in.rex = *ip++;
+    if (!m32 && (*ip & 0xF0) == 0x40) in.rex = *ip++;
     in.w = (in.rex >> 3) & 1; in.ip = ip;
     int opsz = in.w ? 8 : in.p66 ? 2 : 4;
     int rexB = (in.rex & 1) << 3;
@@ -171,14 +174,21 @@ static void step(CPU*c) {
         }
         c->rip = (u64) in.ip; return;
     }
+    if (m32) {
+        if (in.addr32) goto bad;                              /* 16-bit addressing is not implemented */
+        int r32 = step32_only(c, &in, op, opsz);
+        if (r32 == 2) goto bad;
+        if (r32 == 1) { c->rip = (u64) in.ip; return; }
+        if (r32 == 3) return;                                 /* rip already set */
+    }
     switch (op) {
     case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57:
-        { u64 v = c->r[(op & 7) | rexB]; push(c, v); break; }
+        { u64 v = c->r[(op & 7) | rexB]; push_n(c, v, m32 && in.p66 ? 2 : slot); break; }
     case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
-        { u64 v = pop(c); c->r[(op & 7) | rexB] = v; break; }
+        { if (m32 && in.p66) { u64 v = pop_n(c, 2); setr(c, op & 7, 2, 0, v); } else { u64 v = pop_n(c, slot); c->r[(op & 7) | rexB] = v; } break; }
     case 0x63: modrm(c, &in, &m, 0); { u64 v = rdm(c, &in, &m, 4); setr(c, m.reg, opsz, in.rex, opsz == 8 ? (u64) sx(v, 4) : v); } break;
-    case 0x68: push(c, (u64)(s64) imm32(&in)); break;
-    case 0x6A: push(c, (u64)(s64)(s8) *in.ip++); break;
+    case 0x68: if (m32 && in.p66) { push_n(c, immz(&in, 2), 2); break; } push_n(c, (u64)(s64) imm32(&in), slot); break;
+    case 0x6A: push_n(c, (u64)(s64)(s8) *in.ip++, m32 && in.p66 ? 2 : slot); break;
     case 0x69: case 0x6B: {
         modrm(c, &in, &m, op == 0x69 ? (opsz == 2 ? 2 : 4) : 1);
         s64 a = sx(rdm(c, &in, &m, opsz), opsz), b = op == 0x69 ? (s64) immz(&in, opsz) : (s64)(s8) *in.ip++;
@@ -206,7 +216,8 @@ static void step(CPU*c) {
     case 0x8A: case 0x8B: { int sz = op & 1 ? opsz : 1; modrm(c, &in, &m, 0); setr(c, m.reg, sz, in.rex, rdm(c, &in, &m, sz)); break; }
     case 0x8D: { in.seg = 0; modrm(c, &in, &m, 0); if (!m.ismem) goto bad; setr(c, m.reg, opsz, in.rex, m.ea); break; }
     case 0x8C: {                                    /* mov r/m16, Sreg: the selectors a Linux x86_64 user process sees (Wine reads them at startup) */
-        static const u16 sel[6] = { 0 /*es*/, 0x33 /*cs*/, 0x2b /*ss*/, 0 /*ds*/, 0 /*fs*/, 0 /*gs*/ };
+        static const u16 sel64[6] = { 0 /*es*/, 0x33 /*cs*/, 0x2b /*ss*/, 0 /*ds*/, 0 /*fs*/, 0 /*gs*/ };
+        const u16 *sel = m32 ? c->sel : sel64;
         modrm(c, &in, &m, 0);
         int sr = m.reg & 7; if (sr > 5) goto bad;
         wrm(c, &in, &m, m.ismem ? 2 : opsz, sel[sr]);   /* a register destination is zero-extended to the operand size */
@@ -214,13 +225,15 @@ static void step(CPU*c) {
     case 0x8E: {                                    /* mov Sreg, r/m16: flat model, so loading es/ss/ds/fs/gs is accepted and ignored (fs/gs bases come from arch_prctl) */
         modrm(c, &in, &m, 0);
         int sr = m.reg & 7; if (sr == 1 || sr > 5) goto bad;      /* cs cannot be loaded */
+        if (m32) { if (load_sreg32(c, sr, (u16) rdm(c, &in, &m, 2))) { gp_fault(c); return; } break; }
         { u64 t_ = rdm(c, &in, &m, 2); __asm__ volatile("" : : "r"(t_)); }      /* the load must stay: a bad address faults (a plain (void) read is optimised away) */
         break; }
     case 0x8F: {                                    /* pop r/m64: the address is formed with rsp already moved up; rsp itself moves only after the load and the store, so a fault leaves it alone */
-        u64 sp0 = c->r[RSP]; c->r[RSP] = sp0 + 8; modrm(c, &in, &m, 0); c->r[RSP] = sp0;
-        u64 v = mrd(sp0, 8);
-        if (m.ismem) { wrm(c, &in, &m, 8, v); c->r[RSP] = sp0 + 8; }
-        else { c->r[RSP] = sp0 + 8; wrm(c, &in, &m, 8, v); }      /* pop rsp: the loaded value wins */
+        const int n_ = m32 && in.p66 ? 2 : slot;
+        u64 sp0 = c->r[RSP]; c->r[RSP] = sp0 + n_; modrm(c, &in, &m, 0); c->r[RSP] = sp0;
+        u64 v = mrd(sp0, n_);
+        if (m.ismem) { wrm(c, &in, &m, n_, v); c->r[RSP] = sp0 + n_; }
+        else { c->r[RSP] = sp0 + n_; wrm(c, &in, &m, n_, v); }      /* pop rsp: the loaded value wins */
         break; }
     case 0x90:                                                      /* nop, or with REX.B xchg r8, rAX (sized like 91..97: xchg r8d, eax zero-extends both) */
         if (rexB) { u64 a = getr(c, RAX, opsz, 0), b = getr(c, 8, opsz, 0); setr(c, RAX, opsz, 0, b); setr(c, 8, opsz, 0, a); }
@@ -231,17 +244,20 @@ static void step(CPU*c) {
     case 0x98: if (opsz == 8) c->r[RAX] = (u64)(s64)(s32) c->r[RAX]; else if (opsz == 4) c->r[RAX] = (u32)(s32)(s16) c->r[RAX]; else setr(c, RAX, 2, 0, (u64)(s64)(s8) c->r[RAX]); break;
     case 0x99: if (opsz == 8) c->r[RDX] = (s64) c->r[RAX] < 0 ? ~0ULL : 0; else if (opsz == 4) c->r[RDX] = (s32) c->r[RAX] < 0 ? 0xffffffffULL : 0; else setr(c, RDX, 2, 0, (s16) c->r[RAX] < 0 ? 0xffff : 0); break;
     case 0x9B: if (x_pend(c)) { g_os->exception(c, EXCP_MF); return; } break;      /* fwait: raises a pending unmasked x87 exception */
-    case 0x9C: push(c, RF(c) | 2); break;
-    case 0x9D: { u64 v = pop(c); RF(c) = (v & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_ | 0x40000 | 0x200000)) | 0x202; break; }   /* AC (18) and ID (21) are kept: HotSpot toggles ID to detect cpuid, and AC to tell a 486 from a 386; without them the JVM reports "SSE2 not supported" */
+    case 0x9C: push_n(c, RF(c) | 2, m32 && in.p66 ? 2 : slot); break;
+    case 0x9D: { u64 v = pop_n(c, m32 && in.p66 ? 2 : slot); if (m32 && in.p66) v |= RF(c) & ~0xffffULL; RF(c) = (v & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_ | 0x40000 | 0x200000)) | 0x202; break; }   /* AC (18) and ID (21) are kept: HotSpot toggles ID to detect cpuid, and AC to tell a 486 from a 386; without them the JVM reports "SSE2 not supported" */
     case 0x9E: { u64 ah = (c->r[RAX] >> 8) & 0xff; RF(c) = (RF(c) & ~(u64)(CF_ | PF_ | AF_ | ZF_ | SF_)) | (ah & (CF_ | PF_ | AF_ | ZF_ | SF_)); break; }
     case 0x9F: setr(c, 4, 1, 0, (RF(c) & (CF_ | PF_ | AF_ | ZF_ | SF_)) | 2); break;
     case 0xA0: case 0xA1: case 0xA2: case 0xA3: {                /* mov al/ax/eax/rax <-> [moffs]: the address is an immediate (4 bytes with a 0x67 prefix) */
         int sz = (op & 1) ? opsz : 1; u64 off;
-        if (in.addr32) { off = *(u32u*) in.ip; in.ip += 4; } else { off = *(u64u*) in.ip; in.ip += 8; }
-        if (op < 0xA2) setr(c, RAX, sz, 0, mrd(off + in.seg, sz)); else mwr(off + in.seg, getr(c, RAX, sz, 0), sz);
+        if (in.addr32 || m32) { off = *(u32u*) in.ip; in.ip += 4; } else { off = *(u64u*) in.ip; in.ip += 8; }
+        u64 la_ = off + in.seg; if (m32) la_ = (u32) la_;
+        if (op < 0xA2) setr(c, RAX, sz, 0, mrd(la_, sz)); else mwr(la_, getr(c, RAX, sz, 0), sz);
         break; }
     case 0xA4: case 0xA5: case 0xA6: case 0xA7: case 0xAA: case 0xAB: case 0xAC: case 0xAD: case 0xAE: case 0xAF:
-        str_op(c, op >= 0xAE ? 4 : op >= 0xAC ? 3 : op >= 0xAA ? 2 : op >= 0xA6 ? 1 : 0, (op & 1) ? opsz : 1, in.rep, in.repne); break;
+        str_op(c, op >= 0xAE ? 4 : op >= 0xAC ? 3 : op >= 0xAA ? 2 : op >= 0xA6 ? 1 : 0, (op & 1) ? opsz : 1, in.rep, in.repne);
+        if (m32) { c->r[RSI] = (u32) c->r[RSI]; c->r[RDI] = (u32) c->r[RDI]; }
+        break;
     case 0xA8: { u64 imm = (u64)(u8) *in.ip++; f_logic(c, c->r[RAX] & imm, 1); break; }
     case 0xA9: { u64 imm = immz(&in, opsz); f_logic(c, getr(c, RAX, opsz, 0) & imm, opsz); break; }
     case 0xB0: case 0xB1: case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7:
@@ -256,36 +272,36 @@ static void step(CPU*c) {
         unsigned n = op <= 0xC1 ? *in.ip++ : op <= 0xD1 ? 1 : (unsigned)(c->r[RCX] & 0xff);
         u64 r = shiftop(c, m.reg & 7, rdm(c, &in, &m, sz), n, sz);
         wrm(c, &in, &m, sz, r); break; }
-    case 0xC2: { u16 n = *(u16u*) in.ip; u64 ra = pop(c); c->r[RSP] += n; c->rip = ra; return; }
-    case 0xC3: c->rip = pop(c); return;
+    case 0xC2: { u16 n = *(u16u*) in.ip; u64 ra = pop_n(c, slot); c->r[RSP] += n; c->rip = ra; return; }
+    case 0xC3: c->rip = pop_n(c, slot); return;
     case 0xC6: case 0xC7: {
         int sz = op & 1 ? opsz : 1;
         modrm(c, &in, &m, sz == 1 ? 1 : (opsz == 2 ? 2 : 4));
         if ((m.reg & 7) != 0) goto bad;
         u64 imm = sz == 1 ? *in.ip++ : immz(&in, opsz);
         wrm(c, &in, &m, sz, imm); break; }
-    case 0xC9: c->r[RSP] = c->r[RBP]; c->r[RBP] = pop(c); break;
+    case 0xC9: c->r[RSP] = c->r[RBP]; c->r[RBP] = pop_n(c, slot); break;
     case 0xCC: c->rip = (u64) in.ip; g_os->exception(c, EXCP_BP); return;
     case 0xCF: {                                     /* iretq (REX.W): Wine's syscall dispatcher returns to user code this way. Flat user-mode model: cs/ss are popped and ignored */
-        if (opsz != 8) goto bad;
+        if (m32 || opsz != 8) goto bad;
         u64 nip = pop(c); (void) pop(c); u64 fl = pop(c); u64 nsp = pop(c); (void) pop(c);
         RF(c) = (fl & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_)) | 0x202;
         c->r[RSP] = nsp; c->rip = nip; return; }
-    case 0xE8: { s32 rel = imm32(&in); push(c, (u64) in.ip); c->rip = (u64) in.ip + (u64)(s64) rel; return; }
+    case 0xE8: { s32 rel = imm32(&in); push_n(c, (u64) in.ip, slot); c->rip = (u64) in.ip + (u64)(s64) rel; return; }
     case 0xE9: { s32 rel = imm32(&in); c->rip = (u64) in.ip + (u64)(s64) rel; return; }
     case 0xEB: { s8 rel = (s8) *in.ip++; c->rip = (u64) in.ip + (u64)(s64) rel; return; }
-    case 0xE3: { s8 rel = (s8) *in.ip++; u64 cx = in.addr32 ? (u64)(u32) c->r[RCX] : c->r[RCX]; c->rip = (u64) in.ip + (u64)(s64)(cx == 0 ? rel : 0); return; }   /* jrcxz / jecxz (0x67) */
+    case 0xE3: { s8 rel = (s8) *in.ip++; u64 cx = in.addr32 || m32 ? (u64)(u32) c->r[RCX] : c->r[RCX]; c->rip = (u64) in.ip + (u64)(s64)(cx == 0 ? rel : 0); return; }   /* jrcxz / jecxz (0x67) */
     case 0xE0: case 0xE1: case 0xE2: {                         /* loopne / loope / loop: rcx (ecx with 0x67) - 1, flags untouched */
-        s8 rel = (s8) *in.ip++; u64 cx = (in.addr32 ? (u64)(u32)(c->r[RCX] - 1) : c->r[RCX] - 1); c->r[RCX] = cx;
+        s8 rel = (s8) *in.ip++; u64 cx = (in.addr32 || m32 ? (u64)(u32)(c->r[RCX] - 1) : c->r[RCX] - 1); c->r[RCX] = cx;
         int take = cx != 0 && (op == 0xE2 || (op == 0xE1 ? !!(RF(c) & ZF_) : !(RF(c) & ZF_)));
         c->rip = (u64) in.ip + (u64)(s64)(take ? rel : 0); return; }
     case 0xC8: {                                               /* enter imm16, imm8 (64-bit operand size only) */
         if (in.p66) goto bad;
         u64 sz = *(u16u*) in.ip; in.ip += 2; unsigned lv = *in.ip++ & 31;
-        push(c, c->r[RBP]); u64 fp = c->r[RSP];
-        if (lv) { u64 bp = c->r[RBP]; for (unsigned i = 1; i < lv; i++) { bp -= 8; push(c, mrd(bp, 8)); } push(c, fp); }
+        push_n(c, c->r[RBP], slot); u64 fp = c->r[RSP];
+        if (lv) { u64 bp = c->r[RBP]; for (unsigned i = 1; i < lv; i++) { bp -= slot; if (m32) bp = (u32) bp; push_n(c, mrd(bp, slot), slot); } push_n(c, fp, slot); }
         c->r[RBP] = fp; c->r[RSP] -= sz; break; }
-    case 0xD7: setr(c, RAX, 1, 0, mrd((in.addr32 ? (u64)(u32) c->r[RBX] : c->r[RBX]) + (c->r[RAX] & 0xff) + in.seg, 1)); break;      /* xlat */
+    case 0xD7: setr(c, RAX, 1, 0, mrd(m32 ? (u64)(u32)(c->r[RBX] + (c->r[RAX] & 0xff) + in.seg) : (in.addr32 ? (u64)(u32) c->r[RBX] : c->r[RBX]) + (c->r[RAX] & 0xff) + in.seg, 1)); break;      /* xlat */
     case 0xCD: case 0x6C: case 0x6D: case 0x6E: case 0x6F: gp_fault(c); return;     /* int n (no 32-bit syscall ABI), ins / outs: #GP -> SIGSEGV like the kernel */
     case 0xE4: case 0xE5: case 0xE6: case 0xE7: case 0xEC: case 0xED: case 0xEE: case 0xEF:
     case 0xFA: case 0xFB: case 0xF4: gp_fault(c); return;
@@ -325,10 +341,10 @@ static void step(CPU*c) {
             u64 v = rdm(c, &in, &m, sz), keep = RF(c) & CF_, r = ext == 0 ? f_add(c, v, 1, 0, sz) : f_sub(c, v, 1, 0, sz);
             RF(c) = (RF(c) & ~(u64)CF_) | keep; wrm(c, &in, &m, sz, r);
         } else if (op == 0xFF && (ext == 2 || ext == 4)) {
-            u64 t = rdm(c, &in, &m, 8);
-            if (ext == 2) push(c, (u64) in.ip);
+            u64 t = rdm(c, &in, &m, slot);
+            if (ext == 2) push_n(c, (u64) in.ip, slot);
             c->rip = t; return;
-        } else if (op == 0xFF && ext == 6) { u64 v = rdm(c, &in, &m, 8); push(c, v); }
+        } else if (op == 0xFF && ext == 6) { const int n_ = m32 && in.p66 ? 2 : slot; u64 v = rdm(c, &in, &m, n_); push_n(c, v, n_); }
         else goto bad;
         break; }
     case 0xC4:                                                /* three-byte VEX: only the BMI1 / BMI2 general-register instructions (bmi.inc.h); AVX and the rest are #UD */
@@ -341,7 +357,7 @@ static void step(CPU*c) {
     case 0x0F: {
         u8 o2 = *in.ip++;
         switch (o2) {
-        case 0x05: { c->rip = (u64) in.ip; c->r[RCX] = c->rip; c->r[11] = RF(c); g_os->syscall(c); return; }
+        case 0x05: { if (m32) goto bad; c->rip = (u64) in.ip; c->r[RCX] = c->rip; c->r[11] = RF(c); g_os->syscall(c); return; }
         case 0x0B: goto bad;
         case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
             modrm(c, &in, &m, 0); break;
@@ -352,8 +368,8 @@ static void step(CPU*c) {
             else if (b == 0xF9) { u64 t = tsc_now(); c->r[RAX] = (u32) t; c->r[RDX] = t >> 32; c->r[RCX] = 0; }
             else goto bad;
             break; }
-        case 0xA0: case 0xA8: push(c, 0); break;              /* push fs / gs: the selector reads as 0 */
-        case 0xA1: case 0xA9: (void) pop(c); break;           /* pop fs / gs: ignored (the base is set with arch_prctl) */
+        case 0xA0: case 0xA8: push_n(c, m32 ? c->sel[o2 == 0xA0 ? 4 : 5] : 0, slot); break;    /* push fs / gs: the selector reads as 0 in 64-bit mode */
+        case 0xA1: case 0xA9: { u64 v_ = pop_n(c, slot); if (m32 && load_sreg32(c, o2 == 0xA1 ? 4 : 5, (u16) v_)) { gp_fault(c); return; } break; }   /* pop fs / gs: ignored in 64-bit mode (arch_prctl) */
         case 0xC3: {                                          /* movnti */
             modrm(c, &in, &m, 0);
             if (!m.ismem) goto bad;
@@ -389,7 +405,7 @@ static void step(CPU*c) {
             u8 o3 = *in.ip++;
             if (sse38(c, &in, o3, o2 == 0x3A) < 0) undef(c, start, o2 == 0x3A ? "0F3A" : "0F38");
             break; }
-        case 0xA2: cpuid(c); break;
+        case 0xA2: { u32 leaf_ = (u32) c->r[RAX]; cpuid(c); if (m32 && leaf_ == 0x80000001u) { c->r[RDX] &= ~(u64)((1u << 11) | (1u << 29)); c->r[RCX] &= ~1ULL; } break; }   /* no syscall / long mode */
         case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
         case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F: {
             modrm(c, &in, &m, 0); u64 v = rdm(c, &in, &m, opsz);
@@ -502,4 +518,5 @@ static void step(CPU*c) {
     }
     c->rip = (u64) in.ip;
 }
-
+static void step(CPU*c) { step_mode(c, 0); }
+static __attribute__((noinline)) void step32(CPU*c) { step_mode(c, 1); c->rip = (u32) c->rip; }

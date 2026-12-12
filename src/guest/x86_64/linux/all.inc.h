@@ -5,6 +5,7 @@
 #include "guest.inc.h"                            /* x86_64 hooks for the shared files: ELF machine, auxv, registers, thread / clone, fault pc */
 #include "../../../os/linux/signal.inc.h"
 #include "sigframe.inc.h"                         /* x86_64 signal frame (deliver_sig, rt_sigreturn) */
+#include "sigframe32.inc.h"                       /* i386 signal frame (deliver_sig32, sigreturn), for a guest in 32-bit mode */
 #include "abi.inc.h"                              /* open flags, struct stat, MAP_32BIT; includes os/linux/brk.inc.h */
 #include "../../../os/linux/pidns.inc.h"           /* PID namespaces: table, numbering, init exit */
 #include "../../../os/linux/pidns_futex.inc.h"     /* PI and robust futexes inside a PID namespace */
@@ -15,6 +16,7 @@
 #include "procfake.inc.h"                         /* /proc/cpuinfo, /proc/self/exe patching, getdents */
 #include "image_syscalls.inc.h"                         /* image rootfs (--img): syscalls on image paths and image fds, mmap; used first by core_sys */
 #include "uring.inc.h"                           /* io_uring emulated in userspace (io_uring_setup / enter / register); runs ring operations through gsys_body */
+#include "compat32.inc.h"                         /* i386 syscall ABI (int 0x80): compat32_gsys() and the parts it includes */
 #include "syscall.inc.h"                          /* dispatch: core_sys, gsys, do_syscall */
 #include "pidns_sys.inc.h"                        /* PID namespaces: gsys_body() around gsys_raw() */
 #include "cpu_loop.inc.h"

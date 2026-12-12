@@ -50,7 +50,11 @@ static long clone_thread(CPU*c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 tl
     if (!t) return -ENOMEM;
     { long pe = pns_thread_reserve(want, nwant, &t->rt); if (pe < 0) { free(t); return pe; } }
     mt_barriers();
-    t->sct = core_sct; pcap_save(&t->cr); t->cpu = *c; t->cpu.pw = 0; t->flags = flags; t->ptid = ptid; t->ctid = ctid; volatile int tidv = 0; t->tidout = &tidv;
+    t->sct = core_sct; pcap_save(&t->cr); t->cpu = *c;
+#ifdef GUEST_CLONE_REGS
+    GUEST_CLONE_REGS(&t->cpu, c);
+#endif
+    t->cpu.pw = 0; t->flags = flags; t->ptid = ptid; t->ctid = ctid; volatile int tidv = 0; t->tidout = &tidv;
     if (stack) guest_set_sp(&t->cpu, stack);
     if (flags & 0x00080000) guest_set_tls(&t->cpu, tls);                           /* SETTLS */
     guest_set_retval(&t->cpu, 0);

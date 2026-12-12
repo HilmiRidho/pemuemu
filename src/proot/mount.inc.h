@@ -100,6 +100,7 @@ static int core_fuse_lseek(uint64_t a0, uint64_t a1, uint64_t a2, long *res) {
 /* the mount(2) entry of the guest: a "fuse" type is served here, anything else is a bind (or EPERM) */
 static long core_mount_any(const char *src, const char *tgt, const char *fstype, unsigned long flags, const char *data) {
     if (core_on && fstype && (!strcmp(fstype, "fuse") || !strncmp(fstype, "fuse.", 5))) return core_fuse_mount(src, tgt, fstype, flags, data);
+    { long sr; if (sqm_mount(src, tgt, fstype, flags, data, &sr)) return sr; }              /* squashfs, tmpfs, remount, propagation, pseudo file systems (loopdev.inc.h) */
     return core_mount(src, tgt, flags);
 }
 static long core_umount(const char *tgt) {
@@ -114,8 +115,10 @@ static long core_umount(const char *tgt) {
         if (!core_b[i].off && !strcmp(core_b[i].g, gc) && (best < 0 || core_b[i].ord > core_b[best].ord)) best = i;
     if (best >= 0) { snprintf(fh, sizeof fh, "%s", core_b[best].h); tb = core_b[best].tabbed; tab_begin(); core_b[best].off = 1; tab_end(); }
     core_unlock();
+    struct fuse_minfo sqi; int sqh = best >= 0 && sqm_on(fh) && sqm_entry(gc, fh, &sqi);          /* read before the entry goes (loopdev.inc.h) */
     if (best >= 0 && tb && !fuse_on(fh)) bindtab_del(gc, fh);   /* a plain bind of the shared table: the other processes drop it too */
     if (best >= 0 && fuse_on(fh)) fuse_teardown(fh);   /* a FUSE mount: the connection is closed (the server's read returns 0) and the cache goes */
+    if (best >= 0 && sqm_on(fh)) sqm_umounted(gc, fh, sqh ? &sqi : NULL); /* a squashfs / tmpfs mount (or a bind of one): its loop device and directory go with the last user (loopdev.inc.h) */
     return best >= 0 ? 0 : -EINVAL;                  /* not a mount point (or the rootfs itself) */
 }
 /* fanotify_mark(fd, flags, mask, dirfd, path): the path is a guest path */

@@ -1,0 +1,11 @@
+thread 0 -> 601
+thread 1 -> 702
+thread 2 -> 803
+thread 3 -> 904
+counter=80000 main tl=5
+waiter 42
+sem ok
+usr=1
+cancelled=0
+detached ok
+counter=680000

@@ -1,0 +1,18 @@
+socketpair 0
+read 5 hello
+setsockopt 0
+bind -1 listen 0
+port ok 1 len 16
+accept 1 fam 2
+recv 4 ping
+child 0
+rcvtimeo 1.500000 len 8
+so_error 0
+sendfd 1
+recvfd 1 read 6 fdpass
+sendmmsg 2 lens 0 0
+recvmmsg 2 one three
+recvfrom 2 fam 2 len 16
+unix bind 0
+nonblock recv 0 No such file or directory
+shutdown ok

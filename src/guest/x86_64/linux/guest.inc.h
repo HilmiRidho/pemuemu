@@ -1,6 +1,8 @@
 /* src/guest/x86_64/linux/guest.inc.h - what is specific to an x86_64 guest in process set-up and ELF loading. SPDX-License-Identifier: Apache-2.0
  * Used by src/os/linux/elfload.inc.h and src/os/linux/main.inc.h; a new guest provides the same names. */
 #define PEMU_ELF_MACHINE EM_X86_64
+#define PEMU_ELF_CLASS ELFCLASS64                               /* the native EI_CLASS; ELFCLASS32 with PEMU_ELF_MACHINE32 runs in 32-bit mode (docs/COMPAT32.md) */
+#define PEMU_ELF_MACHINE32 EM_386
 #define PEMU_ELF_NAME "x86_64"
 #ifdef HAVE_JIT
 #define PEMU_ELF_NOTE_RWX(s, len) jit_note_rwx((s), (len))      /* never translated: x86 code may modify itself */
@@ -27,5 +29,25 @@ static void guest_fault_regs(const CPU *c, char *b, size_t n) {   /* registers f
              (unsigned long long) c->r[RDX], (unsigned long long) c->r[RSI], (unsigned long long) c->r[RDI], (unsigned long long) c->r[RBP], (unsigned long long) c->r[RSP]);
 }
 static inline void guest_set_sp(CPU*c, u64 sp) { c->r[RSP] = sp; }        /* clone: stack of the child */
-static inline void guest_set_tls(CPU*c, u64 tls) { c->fs = tls; }         /* clone: CLONE_SETTLS */
+/* set_thread_area / CLONE_SETTLS of an i386 guest: ud is a struct user_desc (entry_number, base_addr, limit, flags) in guest memory.  The three TLS entries (GDT 12..14)
+ * are kept per thread in CPU.tls32; a segment register that holds such a selector takes the new base.  Returns 0 or -errno. */
+static long tls32_set(CPU*c, u32 ud) {
+    u32 idx = *(u32u*)(u64) ud, base = *(u32u*)((u64) ud + 4);
+    if (idx == 0xffffffffu) {
+        for (idx = 12; idx <= 14 && c->tls32[idx - 12]; idx++) {}
+        if (idx > 14) return -ESRCH;
+        *(u32u*)(u64) ud = idx;
+    }
+    if (idx < 12 || idx > 14) return -EINVAL;
+    c->tls32[idx - 12] = base;
+    for (int s = 4; s <= 5; s++) if (c->sel[s] >> 3 == idx) { if (s == 4) c->fs = base; else c->gs = base; }
+    return 0;
+}
+static inline void guest_set_tls(CPU*c, u64 tls) {                        /* clone: CLONE_SETTLS */
+    if (c->m32) { tls32_set(c, (u32) tls); return; }                      /* i386: tls is a struct user_desc, as for set_thread_area */
+    c->fs = tls;
+}
+/* i386 clone: the registers of the child are those of the parent's int 0x80, not the x86_64 ones compat32 loaded to call clone_common (eax and esp are set after) */
+static __thread const u64 *g_c32_regs;
+#define GUEST_CLONE_REGS(dst, src) do { if ((src)->m32 && g_c32_regs) memcpy((dst)->r, g_c32_regs, sizeof (dst)->r); } while (0)
 static inline void guest_set_retval(CPU*c, u64 v) { c->r[RAX] = v; }      /* clone: the child sees 0 */

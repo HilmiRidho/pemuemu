@@ -40,7 +40,7 @@ static uint32_t dec_crc32(uint32_t c, const unsigned char *p, size_t n) { while 
 
 /* ---- the decoder */
 struct dec_huff { uint16_t fast[1 << 10]; uint16_t cnt[16]; uint16_t sym[320]; };
-struct dec_gz { int st, last, members; uint32_t stored; struct dec_huff lit, dist; };
+struct dec_gz { int st, last, members, zlib; uint32_t stored; struct dec_huff lit, dist; };       /* zlib: a zlib stream (2-byte header, Adler-32 trailer), as squashfs stores it; dec_open_mem */
 
 struct dec_lenc { uint16_t c1, c2, low[16][8], mid[16][8], high[256]; };
 struct dec_lz {                                              /* the probabilities come first and are contiguous: a state reset is one fill */
@@ -75,6 +75,7 @@ struct dec_bz { int st, rl, prev, rnd; unsigned rngo, rnpos, level, nleft, ttsz;
 
 struct decomp {
     int fd, kind, err, ieof, done, ck, nofold; const char *why;       /* nofold: the check is fed by the output stage (xz filters), not from the ring */
+    const unsigned char *msrc; size_t mlen, mpos;                     /* dec_open_mem: the input is this buffer (fd is not used) */
     unsigned char ib[65536]; size_t ip, il; unsigned char pbb[8]; unsigned pbn;      /* input buffer, pushed-back bytes */
     unsigned char *win; size_t wsz, wp, rp, pend, cs;       /* output ring: write / read position, bytes not yet read, start of the unchecked part */
     uint64_t hist, out, cv;                                 /* bytes since the last dictionary reset / since the member or block began; running check */
@@ -86,12 +87,17 @@ static void dec_bad(struct decomp *d, const char *why) { if (!d->err) { d->err =
 static void dec_fail(struct decomp *d, int e, const char *why) { if (!d->err) { d->err = e; d->why = why; } }
 
 /* ---- input */
+static long dec_rd(struct decomp *d, void *b, size_t n) {         /* the next piece of the input: the file, or the buffer of dec_open_mem */
+    if (!d->msrc) return hs(HOP_read, d->fd, (long) b, (long) n, 0, 0, 0);
+    size_t c = d->mlen - d->mpos; if (c > n) c = n;
+    memcpy(b, d->msrc + d->mpos, c); d->mpos += c; return (long) c;
+}
 static int dec_next(struct decomp *d) {                         /* one byte, -1 at the end of the input (d->err is set by a read error) */
     if (d->pbn) return d->pbb[--d->pbn];
     if (d->ip == d->il) {
         if (d->ieof || d->err) return -1;
         for (;;) {
-            long r = hs(HOP_read, d->fd, (long) d->ib, (long) sizeof d->ib, 0, 0, 0);
+            long r = dec_rd(d, d->ib, sizeof d->ib);
             if (r == -EINTR) continue;
             if (r < 0) { dec_fail(d, -EIO, "read error"); return -1; }
             if (r == 0) { d->ieof = 1; return -1; }
@@ -106,7 +112,7 @@ static size_t dec_peek(struct decomp *d, size_t n) {            /* sniffing only
     if (d->il - d->ip < n && !d->ieof && !d->err) {
         memmove(d->ib, d->ib + d->ip, d->il - d->ip); d->il -= d->ip; d->ip = 0;
         while (d->il < n) {
-            long r = hs(HOP_read, d->fd, (long) (d->ib + d->il), (long) (sizeof d->ib - d->il), 0, 0, 0);
+            long r = dec_rd(d, d->ib + d->il, sizeof d->ib - d->il);
             if (r == -EINTR) continue;
             if (r < 0) { dec_fail(d, -EIO, "read error"); break; }
             if (r == 0) { d->ieof = 1; break; }
@@ -138,6 +144,9 @@ static void dec_chk_feed(struct decomp *d, const unsigned char *p, size_t n) {  
     case 3: { uint32_t x = (uint32_t) c; for (; n; n--) x = (x << 8) ^ dec_tbz[((x >> 24) ^ *p++) & 0xff]; c = x; break; }
     case 4: sha_update(&d->u.xz.sha, p, n); break;
     case 5: xx_update(&d->u.zs->xxh, p, n); break;
+    case 6: { uint32_t a = (uint32_t) c & 0xffff, b = (uint32_t) (c >> 16);            /* Adler-32 (zlib) */
+              while (n) { size_t k = n < 5552 ? n : 5552; n -= k; while (k--) { a += *p++; b += a; } a %= 65521; b %= 65521; }
+              c = (uint64_t) b << 16 | a; break; }
     }
     d->cv = c;
 }
@@ -150,15 +159,16 @@ static void sha_init(struct dec_sha *h);
 static void xx_init(struct dec_xxh *h);
 static uint64_t xx_digest(const struct dec_xxh *h);
 static void sha_final(struct dec_sha *h, unsigned char out[32]);
-/* kinds: 1 CRC32, 2 CRC64, 3 bzip2's CRC32, 4 SHA-256 (the digest is left in xz.shad), 5 XXH64 (returned: its low 32 bits) */
+/* kinds: 1 CRC32, 2 CRC64, 3 bzip2's CRC32, 4 SHA-256 (the digest is left in xz.shad), 5 XXH64 (returned: its low 32 bits), 6 Adler-32 */
 static void dec_ck_begin(struct decomp *d, int kind) {
-    dec_ck(d); d->ck = kind; d->cv = kind == 2 ? ~0ull : 0xFFFFFFFFull; d->out = 0;
+    dec_ck(d); d->ck = kind; d->cv = kind == 2 ? ~0ull : kind == 6 ? 1ull : 0xFFFFFFFFull; d->out = 0;
     if (kind == 4) sha_init(&d->u.xz.sha); else if (kind == 5) xx_init(&d->u.zs->xxh);
 }
 static uint64_t dec_ck_end(struct decomp *d) {
     dec_ck(d); uint64_t v;
     if (d->ck == 5) v = xx_digest(&d->u.zs->xxh) & 0xFFFFFFFFull;
     else if (d->ck == 4) { sha_final(&d->u.xz.sha, d->u.xz.shad); v = 0; }
+    else if (d->ck == 6) v = d->cv & 0xFFFFFFFFull;
     else v = d->ck == 2 ? ~d->cv : (~d->cv) & 0xFFFFFFFFull;
     d->ck = 0; return v;
 }
@@ -326,6 +336,12 @@ static void dec_gz_step(struct decomp *d) {
             break;
         case GZ_END: {
             unsigned sk = d->bc & 7; d->bb >>= sk; d->bc -= sk;
+            if (g->zlib) {                                    /* Adler-32 (big endian), then the end: squashfs blocks are one zlib stream each */
+                uint32_t ad = 0; for (int i = 0; i < 4; i++) ad = ad << 8 | dec_bbyte(d);
+                if (d->err) return;
+                if (ad != (uint32_t) dec_ck_end(d)) { dec_bad(d, "zlib Adler-32 error"); return; }
+                d->done = 1; return;
+            }
             uint32_t crc = 0, isz = 0;
             for (int i = 0; i < 4; i++) crc |= (uint32_t) dec_bbyte(d) << (8 * i);
             for (int i = 0; i < 4; i++) isz |= (uint32_t) dec_bbyte(d) << (8 * i);
@@ -820,11 +836,18 @@ static void dec_close(struct decomp *d) {
     if (d->kind == PD_ZS) free(d->u.zs);
     free(d->win); free(d);
 }
-static long dec_open(int fd, struct decomp **out, const char **why) {      /* why: the reason of a failure, a static string; may be NULL */
-    struct decomp *d = malloc(sizeof *d);
-    if (!d) return -ENOMEM;
-    memset(d, 0, sizeof *d);
-    d->fd = fd; dec_tables();
+static long dec_open_d(struct decomp *d, int zlib, struct decomp **out, const char **why) {      /* d: allocated, zeroed, input set; zlib: a zlib stream, nothing is sniffed */
+    dec_tables();
+    if (zlib) {                                              /* CMF/FLG: deflate, a window of at most 32 KiB, no preset dictionary, header check divisible by 31 */
+        int a = dec_next(d), b = dec_next(d); long r = 0;
+        if (a < 0 || b < 0 || (a & 0x0f) != 8 || (a >> 4) > 7 || ((a << 8) | b) % 31 || (b & 0x20)) { dec_bad(d, "not a zlib stream"); r = d->err; }
+        else {
+            d->kind = PD_GZ; d->u.gz.zlib = 1; d->u.gz.st = GZ_BLOCK; d->u.gz.members = 1; d->hist = 0;
+            if (dec_ring(d, 32768 + PDEC_CHUNK + PDEC_MARGIN)) r = d->err; else dec_ck_begin(d, 6);
+        }
+        if (r) { if (why) *why = d->why; dec_close(d); return r; }
+        *out = d; return 0;
+    }
     size_t n = dec_peek(d, 14); long r = 0;
     if (d->err) { r = d->err; if (why) *why = d->why; dec_close(d); return r; }
     const unsigned char *m = d->ib + d->ip;
@@ -845,6 +868,22 @@ static long dec_open(int fd, struct decomp **out, const char **why) {      /* wh
     else d->kind = PD_RAW;
     if (r) { if (why) *why = d->why; dec_close(d); return r; }
     *out = d; return 0;
+}
+static long dec_open(int fd, struct decomp **out, const char **why) {      /* why: the reason of a failure, a static string; may be NULL */
+    struct decomp *d = malloc(sizeof *d);
+    if (!d) return -ENOMEM;
+    memset(d, 0, sizeof *d);
+    d->fd = fd;
+    return dec_open_d(d, 0, out, why);
+}
+/* the same for data in memory (a compressed block of squashfs): zlib != 0 = a zlib stream (squashfs "gzip"); otherwise the format is sniffed, and PD_RAW comes back
+ * as d->kind == PD_RAW (the caller decides whether stored data is acceptable).  buf must stay valid until dec_close. */
+static long dec_open_mem(const void *buf, size_t n, int zlib, struct decomp **out, const char **why) {
+    struct decomp *d = malloc(sizeof *d);
+    if (!d) return -ENOMEM;
+    memset(d, 0, sizeof *d);
+    d->fd = -1; d->msrc = buf; d->mlen = n;
+    return dec_open_d(d, zlib, out, why);
 }
 static long dec_read(struct decomp *d, void *dst, size_t n) {
     unsigned char *o = dst; size_t got = 0;

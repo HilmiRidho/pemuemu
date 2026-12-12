@@ -1,0 +1,9 @@
+signal() old=0
+old-frame n=20
+sigaction 0 oldh 0
+n=20
+nested n=24 nested=4
+read eintr -1 Interrupted system call n=124
+fp keep=3.25 fpv=3
+sigsuspend n=20
+process signal handled 1

@@ -5,7 +5,8 @@ static int is_guest_elf(const char*p) {                  /* an ELF file of this 
     unsigned char h[20];
     ssize_t n = img_pread_any(fd, h, 20, 0);
     host_close(fd);
-    return n == 20 && !memcmp(h, "\177ELF", 4) && h[4] == 2 && *(u16*)(h + 18) == PEMU_ELF_MACHINE;
+    if (n != 20 || memcmp(h, "\177ELF", 4)) return 0;
+    return (h[4] == PEMU_ELF_CLASS && *(u16*)(h + 18) == PEMU_ELF_MACHINE) || (h[4] == ELFCLASS32 && *(u16*)(h + 18) == PEMU_ELF_MACHINE32);
 }
 static long do_execve(const char*path, char**argv, char**envp) {
     char host[PEMU_HP], gprog[PATH_MAX]; char**av = argv; const char*hp = path, *gp = path;

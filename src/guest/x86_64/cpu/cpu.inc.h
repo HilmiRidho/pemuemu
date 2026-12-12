@@ -15,7 +15,8 @@
  * with an x87 subset (all of D8-DF, precision control, tag word; no exception flags / unmasked exceptions). cpuid reports only
  * what is implemented: every instruction of an advertised feature must exist, because glibc picks its code paths from it.
  * Threads (CLONE_THREAD) are supported: each guest thread runs on its own host pthread with its own CPU state.
- * NOT supported: AVX/AVX2/FMA/F16C/XSAVE (no YMM state, no VEX vector instructions), x87 exception flags and unmasked x87 exceptions, 32-bit code.
+ * NOT supported: AVX/AVX2/FMA/F16C/XSAVE (no YMM state, no VEX vector instructions), x87 exception flags and unmasked x87 exceptions.
+ * 32-bit (i386) code: interpreter only, partial (docs/COMPAT32.md).
  *
  * JIT (aarch64 hosts): guest basic blocks are translated to AArch64 code (see the "JIT" section below). Anything the
  * translator does not know runs through the interpreter from inside the translated block, so behaviour is identical.
@@ -112,6 +113,10 @@ typedef struct {
     u64 mm[8];                                        /* MMX registers (kept apart from the x87 stack they alias on real hardware) */
     V x[16] __attribute__((aligned(16)));
     long double st[8];
+    /* 32-bit (i386) mode, docs/COMPAT32.md. Kept at the end: the JIT uses fixed offsets into the fields above. */
+    u8 m32;                                           /* 1 = this process runs i386 code (interpreter only) */
+    u16 sel[6];                                       /* es cs ss ds fs gs selectors */
+    u32 tls32[3];                                     /* bases of the GDT TLS entries 12..14 (set_thread_area) */
 } CPU;
 
 static CPU cpu;

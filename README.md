@@ -11,6 +11,8 @@ Supported (guest = the programs you run, host = the machine you run them on):
 | x86_64 | aarch64 (Termux, Android, arm64 Linux) | interpreter + JIT |
 | x86_64 | x86_64 (Debian, Ubuntu, ...) | interpreter only |
 
+Static i386 programs also run, with signals, threads, sockets and most system calls (experimental, interpreter only so slow: [docs/COMPAT32.md](docs/COMPAT32.md)).
+
 ## Install
 
 **.deb** (*Releases*: tagged builds; *Actions → Artifacts*: development builds). No dependencies; `curl` or `wget` is not needed: `pemu install` has its own downloader (TLS 1.3, encrypted, the server certificate is not verified) and uses curl / wget only as a fallback.
@@ -177,7 +179,7 @@ pemu implements the kernel side of FUSE itself (no libfuse, no host `/dev/fuse`)
 - the server must use `read`/`readv` and `write`/`writev` on the fd (libfuse does);
 - a request not answered within the timeout fails with `ETIMEDOUT`;
 - `ACCESS` is sent for `access`/`faccessat`/`faccessat2` and `chdir` (not with `default_permissions`): the server's error is the answer, its OK never widens the mode bits of the cache file; `LSEEK` for `SEEK_DATA`/`SEEK_HOLE`; `FLUSH` before each release of a fetched file (its result is not reported); forgets leave as `BATCH_FORGET`.
-- at most 16 mounts per session, FUSE mounts and `mount --bind` together (a bind made by any process, such as the `mount` program, is seen by every process of the session);
+- at most 32 mounts per session, FUSE, squashfs / tmpfs mounts and `mount --bind` together (a bind made by any process, such as the `mount` program, is seen by every process of the session);
 - not yet tested with a real AppImage runtime.
 
 ## Troubleshooting
@@ -210,3 +212,14 @@ The APK contains Termux:X11's X server ("lorie"), so graphical programs of a roo
 - `pemu login NAME` (in the app's shell) shares the socket directory of the server as `/tmp/.X11-unix` and sets `DISPLAY=:0`. Start the X server before the login.
 - Then, in the rootfs: `apt install xterm` and `xterm &`.
 - Source: `x11/lorie`, a trimmed copy of Termux:X11's X server and screen; see [x11/README.md](x11/README.md) for what was kept and how to fetch the X server's third-party sources (`x11/fetch-deps.sh`). `src/` (pemu itself) is not touched.
+
+## snapd (squashfs, loop devices, tmpfs)
+
+With fake root and a pemu temp directory, the kernel side that snapd and `mount` need is emulated (`src/proot/loopdev.inc.h`, `src/proot/squashfs.inc.h`):
+
+- `/dev/loop-control` and `/dev/loop0` .. `/dev/loop31` with the usual ioctls (`LOOP_CTL_*`, `LOOP_SET_FD`, `LOOP_CONFIGURE`, `LOOP_SET/GET_STATUS64`, `LOOP_CLR_FD`, `BLKGETSIZE64` ...), `LO_FLAGS_AUTOCLEAR` included. The backing file may be in the image or in a host bind.
+- `mount -t squashfs` (source `/dev/loopN` or a plain file; gzip, xz, zstd, lzma and lz4 blocks, not lzo): the file system is unpacked once into a private host directory and bound at the target, so it shows in `/proc/mounts` and mountinfo; the directory goes at umount. It costs the unpacked size and the unpacking time per mount.
+- `mount -t tmpfs|ramfs` (a private host directory; `mode=` honoured, `size=` not); `sysfs`, `cgroup2`, `devpts`, `mqueue`, `securityfs` ... are accepted and ignored; `remount` and `--make-*` propagation changes succeed.
+- `/proc/filesystems` lists squashfs.
+- Not emulated: `pivot_root`, `MS_MOVE`, mount namespaces of their own, AppArmor, so `snap-confine` cannot build its sandbox; `snap install`, mounting and listing snaps is what this covers. Reading or writing the loop device node itself is not served.
+- Tests: `tests/unit/test_squashfs.c` (images from `tests/guests/mksquashfs_min.py`, damaged and cut files included), `tests/integration/snapd.sh`.

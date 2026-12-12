@@ -226,6 +226,7 @@ static long gsys_raw(CPU*c, int*noset) {
     selfexe_patch(n, &a0, &a1);                                              /* /proc/self/exe -> the guest program (see is_selfexe) */
     if (sysv_hook(n, a0, a1, a2, a3, a4, &r)) return r;                           /* System V shm / semaphores / message queues: answered here, not by the host kernel, with or without a rootfs (shm.inc.h, sysv_ipc.inc.h) */
     if (aud_on && aud_sys(n, a0, a1, a2, a3, a4, &r)) return r;                  /* --audio: ALSA /dev/snd (proot/audio.inc.h) */
+    if (lp_on() && lp_sys(n, a0, a1, a2, a3, a4, &r)) return r;                  /* /dev/loop-control and /dev/loopN for snapd (proot/loopdev.inc.h) */
     if ((core_on || fakeroot || kset) && core_sys(n, a0, a1, a2, a3, a4, a5, &r)) return r;
     if (n == 202 && !g_internal && !a3 && ((a1 & 127) == 0 || ((a1 & 127) == 9 && (u32) a5 == 0xffffffffu))) {
         /* FUTEX_WAIT without a timeout: a signal that the host handler noted just before the host call would be seen only after the wait (a lost wake-up: the
@@ -466,6 +467,12 @@ static long gsys_raw(CPU*c, int*noset) {
 static void do_syscall(CPU*c) {
     int noset = 0;
     u64 n = c->r[RAX];
+    if (abi_is32(c)) {                                     /* i386 numbers and registers: none of the x86_64 tracing below applies */
+        long r32 = compat32_gsys(c, &noset);
+        if (g_trace) core_tr("pemu: syscall32 %u -> %ld\n", (unsigned) n, r32);
+        if (!noset) c->r[RAX] = (u32) r32;
+        return;
+    }
     u64 ta0 = c->r[RDI], ta1 = c->r[RSI], ta2 = c->r[RDX];
     if (g_trace) core_tr("pemu: syscall %llu (%lld, %llx, %llx) ...\n", (unsigned long long) n, (long long) ta0, (unsigned long long) ta1, (unsigned long long) ta2);
     if (g_trace) {   /* show the path argument of path-taking syscalls */

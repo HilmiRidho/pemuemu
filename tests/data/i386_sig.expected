@@ -1,0 +1,13 @@
+signal: got=1 sig=10
+siginfo: got=2 sig=12 code=0 pid=1
+segv addr=0x10 code=1
+recovered
+fpe=1
+alarm=1
+onalt=1
+blocked got=0 pending=1
+unblocked got=0
+child 7 got=1
+itimer ok
+sigtimedwait=12
+oneshot got=1

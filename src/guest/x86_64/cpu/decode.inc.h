@@ -1,6 +1,8 @@
 /* src/guest/x86_64/cpu/decode.inc.h - instruction decoder. SPDX-License-Identifier: Apache-2.0 */
 /* ------------------------------------------------------------ decoder */
-typedef struct { u8*ip; int rex, w, p66, rep, repne, addr32, lock; u64 seg; } I;
+/* 32-bit mode (docs/COMPAT32.md): step32() in interp.inc.h sets I.m32. It is a compile-time constant in both step() and step32(), so the 64-bit
+ * interpreter has no extra branch. */
+typedef struct { u8*ip; int rex, w, p66, rep, repne, addr32, lock, m32; u64 seg; } I;
 typedef struct { int mod, reg, rm, ismem; u64 ea; } M;
 
 static inline __attribute__((always_inline)) u64 getr(CPU*c, int n, int sz, int rex) {
@@ -35,12 +37,13 @@ static inline __attribute__((always_inline)) void modrm(CPU*c, I*in, M*m, int im
         else ea += c->r[base];
     } else if ((b & 7) == 5 && m->mod == 0) {
         s32 d = (s32) *(u32u*) in->ip; in->ip += 4;
-        ea = (u64)(in->ip + immbytes) + (u64)(s64) d;
+        ea = in->m32 ? (u64)(u32) d : (u64)(in->ip + immbytes) + (u64)(s64) d;   /* 32-bit: absolute, 64-bit: RIP-relative */
     } else ea = c->r[m->rm];
     if (m->mod == 1) { ea += (u64)(s64)(s8) *in->ip; in->ip += 1; }
     else if (m->mod == 2) { ea += (u64)(s64)(s32) *(u32u*) in->ip; in->ip += 4; }
-    if (in->addr32) ea &= 0xffffffffULL;
+    if (in->addr32 || in->m32) ea &= 0xffffffffULL;
     m->ea = ea + in->seg;
+    if (in->m32) m->ea &= 0xffffffffULL;              /* 32-bit linear addresses wrap after the segment base (negative TLS offsets) */
 }
 static inline u64 rdm(CPU*c, I*in, M*m, int sz) { return m->ismem ? mrd(m->ea, sz) : getr(c, m->rm, sz, in->rex); }
 static inline void wrm(CPU*c, I*in, M*m, int sz, u64 v) { if (m->ismem) mwr(m->ea, v, sz); else setr(c, m->rm, sz, in->rex, v); }
@@ -62,6 +65,15 @@ static inline u64 immz(I*in, int sz) {                       /* Iz sign-extended
 }
 static inline __attribute__((always_inline)) void push(CPU*c, u64 v) { c->r[RSP] -= 8; mwr(c->r[RSP], v, 8); }
 static inline __attribute__((always_inline)) u64 pop(CPU*c) { u64 v = mrd(c->r[RSP], 8); c->r[RSP] += 8; return v; }
+/* stack slot of sz bytes, for the code shared by both modes; sz is 8 (64-bit) or 4 / 2 (32-bit, ESP wraps at 4 GiB) */
+static inline __attribute__((always_inline)) void push_n(CPU*c, u64 v, int sz) {
+    if (sz == 8) { push(c, v); return; }
+    u32 sp = (u32) c->r[RSP] - (u32) sz; mwr(sp, v, sz); c->r[RSP] = sp;
+}
+static inline __attribute__((always_inline)) u64 pop_n(CPU*c, int sz) {
+    if (sz == 8) return pop(c);
+    u32 sp = (u32) c->r[RSP]; u64 v = mrd(sp, sz); c->r[RSP] = (u32)(sp + (u32) sz); return v;
+}
 
 static void undef(CPU*c, const u8*ip, const char*why) {
     fprintf(stderr, "pemu: unsupported instruction (%s) at rip=%#llx: %02x %02x %02x %02x %02x %02x\n", why, (unsigned long long) c->rip,

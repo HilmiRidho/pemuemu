@@ -4,7 +4,9 @@ static void fx_save(CPU*c, u8*p);                      /* FXSAVE image: fxsave, 
 static void fx_restore(CPU*c, const u8*p);
 static const int gidx[16] = {8, 9, 10, 11, 12, 13, 14, 15, 7, 6, 5, 3, 2, 0, 1, 4};
 #define SFRAME 1088
+static void deliver_sig32(CPU*c, int s);                    /* sigframe32.inc.h: the frame of an i386 guest */
 static void deliver_sig(CPU*c, int s) {
+    if (__builtin_expect(c->m32, 0)) { deliver_sig32(c, s); return; }
     struct gsa*h = &gsa[s];
     if (g_trace && s == SIGSEGV && g_fault == s && g_faddr < 0x10000) {                     /* a jump to a bogus address: who called, and with what */
         core_tr("pemu:   regs rax=%#llx rcx=%#llx rdx=%#llx rbx=%#llx rbp=%#llx rsi=%#llx rdi=%#llx r8=%#llx r9=%#llx r12=%#llx r13=%#llx r14=%#llx r15=%#llx\n",

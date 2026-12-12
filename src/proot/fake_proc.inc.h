@@ -100,6 +100,7 @@ static size_t mnt_line(int info, int id, int parent, const struct core_mi *m, co
     }
     return n > 0 && (size_t) n < sz ? (size_t) n : 0;
 }
+static size_t sqm_mnt_line(int info, int id, int parent, const struct fuse_minfo *mi, const char *egp, const char *esrc, const char *efs, char *o, size_t sz);   /* loopdev.inc.h */
 static int fakemounts(int info, char *b, size_t sz) {
     char rt[PATH_MAX]; root_get(rt);
     char *buf; struct core_mi *a; int n = mi_load(&buf, &a);
@@ -120,6 +121,13 @@ static int fakemounts(int info, char *b, size_t sz) {
     for (int k = 0; k < nb; k++) {
         unsigned long od; if (bind_at(idx[k], g, h, &od) != 0) continue;
         struct fuse_minfo fi;
+        if (sqm_on(h) && fuse_minfo_get(h, &fi)) {                                  /* a squashfs / tmpfs mount of loopdev.inc.h: its own type and source */
+            if (!full) {
+                char eg[2 * PATH_MAX], es[2 * sizeof fi.src], ef[2 * sizeof fi.fs]; mnt_esc(g, eg, sizeof eg); mnt_esc(fi.src, es, sizeof es); mnt_esc(fi.fs, ef, sizeof ef);
+                size_t w = sqm_mnt_line(info, id, 1, &fi, eg, es, ef, b + o, sz - o); if (w) o += w; else full = 1;
+            }
+            id++; continue;
+        }
         if (fuse_on(h) && fuse_minfo_get(h, &fi)) {                                 /* a FUSE mount: its own type and source, as the kernel lists it (fuse.inc.h) */
             if (!full) {
                 char eg[2 * PATH_MAX], es[2 * sizeof fi.src], ef[2 * sizeof fi.fs]; mnt_esc(g, eg, sizeof eg); mnt_esc(fi.src, es, sizeof es); mnt_esc(fi.fs, ef, sizeof ef);
@@ -152,11 +160,13 @@ static int is_mounts(const char *g, int *info) {
 static int (*pns_proc_view)(const char *, char *, size_t);
 static int (*pns_wopen_view)(const char *, int);   /* os/linux/pidns.inc.h: (g, -1) = does `g` accept a write (ns_last_pid)?  (g, fd) = mark that fake file's fd as the one the write hook serves */
 static int pns_proc(const char *g, char *b, size_t sz) { return pns_proc_view ? pns_proc_view(g, b, sz) : -1; }
+static int sq_proc(const char *g, char *b, size_t sz);     /* loopdev.inc.h: /proc/filesystems; -1 = not it */
 static int kuts_proc(const char *g, char *b, size_t sz);   /* kernel_release.inc.h: version / osrelease / hostname ... from the -k values; -1 = not one of them */
 static int fakeproc(const char *g, char *b, size_t sz) {
     { int mi; if (is_mounts(g, &mi)) return fakemounts(mi, b, sz); }
     { int k = kuts_proc(g, b, sz); if (k >= 0) return k; }
     { int k = pns_proc(g, b, sz); if (k >= 0) return k; }
+    { int k = sq_proc(g, b, sz); if (k >= 0) return k; }
     struct timespec ts; double up = 0;
     if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) up = (double) ts.tv_sec + ts.tv_nsec / 1e9;
     long ncpu = sysconf(_SC_NPROCESSORS_CONF); if (ncpu < 1) ncpu = 1;

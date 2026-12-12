@@ -1,6 +1,42 @@
 /* src/os/linux/main.inc.h - command line, process set-up, main; shared by every 64-bit guest. SPDX-License-Identifier: Apache-2.0
  * Needs from guest/<arch>/linux/guest.inc.h (included before): GUEST_DESCRIPTION, GUEST_PLATFORM, GUEST_HWCAP, guest_install_tramp(), guest_cpu_start(sp, entry),
  * and from the Linux layer the objects `cpu`, run(), g_tramp; hsegv / hsys come from os/linux/signal.inc.h. */
+/* brk area, stack, argv / envp / auxv of a 32-bit process: the same layout as in main() with 4-byte words, all below 4 GiB. Does not return on success. */
+static int start32(const ElfInfo*prg, const ElfInfo*itp, u64 entry, const char*prog, const char*argv0, char**pav, int pac) {
+    u64 heap = low32_reserve(256UL << 20, 0), ssz = 8UL << 20, stk = low32_reserve(ssz, 0);
+    if (!heap || !stk || host_mprotect((void*) heap, 256UL << 20, PROT_READ | PROT_WRITE) || host_mprotect((void*) stk, ssz, PROT_READ | PROT_WRITE)) {
+        core_err("pemu: %s: no room below 4 GiB\n", prog); return 127; }
+    brk_base = brk_cur = heap; brk_end = heap + (256UL << 20);
+    u64 sp = stk + ssz;
+    u64 execfn = push_str(&sp, prog);
+    int ec = 0; while (environ[ec]) ec++;
+    u32 *as = calloc((size_t) pac + 1, 4), *es = calloc((size_t) ec + 1, 4);
+    if (!as || !es) return 1;
+    for (int k = ec - 1; k >= 0; k--) es[k] = (u32) push_str(&sp, environ[k]);
+    for (int k = pac - 1; k >= 0; k--) as[k] = (u32) push_str(&sp, k == 0 && argv0 ? argv0 : pav[k]);
+    if (pac > 0) { g_arg_lo = as[0]; g_arg_hi = as[pac - 1] + strlen((pac == 1 && argv0) ? argv0 : pav[pac - 1]) + 1; }
+    u64 plat = push_str(&sp, "i686");
+    sp &= ~15ULL; sp -= 16; u64 rnd = sp; if (host_syscall_e(HOP_getrandom, (void*) rnd, 16, 0) < 0) memset((void*) rnd, 0x5a, 16);
+    u64 aux[][2] = {
+        {AT_PHDR, prg->phdr}, {AT_PHENT, sizeof(Elf32_Phdr)}, {AT_PHNUM, prg->phnum}, {AT_PAGESZ, 4096},
+        {AT_BASE, itp->base}, {AT_FLAGS, 0}, {AT_ENTRY, prg->entry}, {AT_UID, at_uid()}, {AT_EUID, at_euid()},
+        {AT_GID, at_gid()}, {AT_EGID, at_egid()}, {AT_HWCAP, GUEST_HWCAP}, {AT_CLKTCK, 100}, {AT_SECURE, 0},
+        {AT_RANDOM, rnd}, {AT_PLATFORM, plat}, {AT_EXECFN, execfn}, {AT_HWCAP2, 0}, {AT_NULL, 0}};
+    int na = (int)(sizeof aux / sizeof aux[0]);
+    u64 words = 1 + (u64) pac + 1 + (u64) ec + 1 + 2 * (u64) na;
+    sp -= words * 4; sp &= ~15ULL;
+    u32*w = (u32*) sp; int k = 0;
+    w[k++] = (u32) pac;
+    for (int j = 0; j < pac; j++) w[k++] = as[j];
+    w[k++] = 0;
+    for (int j = 0; j < ec; j++) w[k++] = es[j];
+    w[k++] = 0;
+    for (int j = 0; j < na; j++) { w[k++] = (u32) aux[j][0]; w[k++] = (u32) aux[j][1]; }
+    free(as); free(es);
+    guest32_cpu_start(sp, entry);
+    run(&cpu);                                             /* interpreter only: the JIT translates 64-bit code */
+    return 0;
+}
 int main(int argc, char**argv) {
     log_init();                                                          /* .pemu/pemu.log: where it goes is decided before anything touches the environment */
     const char*argv0 = NULL; int a = 1, pr, nojit = 0;
@@ -65,15 +101,17 @@ int main(int argc, char**argv) {
         if (core_on) { long e = core_path(AT_FDCWD, ip, 1, ih, sizeof ih, NULL); if (e < 0) { core_err("pemu: %s: %s\n", ip, strerror((int) -e)); return 127; } if (e == 0) ip = ih; }
         g_load_name = prg.interp;
         if (load_elf(ip, &itp) < 0) return 127;
+        if (itp.m32 != prg.m32) { core_err("pemu: %s: interpreter of the wrong ELF class\n", ip); return 127; }
     }
     if (prg.has_interp) entry = itp.entry;
+    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = hsegv; sa.sa_flags = SA_SIGINFO | SA_NODEFER; sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
+    { struct sigaction ss; memset(&ss, 0, sizeof ss); ss.sa_sigaction = hsys; ss.sa_flags = SA_SIGINFO; sigemptyset(&ss.sa_mask); sigaction(SIGSYS, &ss, NULL); }
+    if (prg.m32) return start32(&prg, &itp, entry, prog, argv0, pav, pac);
     brk_end = (u64) host_mmap(NULL, 1ULL << 30, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     brk_base = brk_cur = brk_end; brk_end += 1ULL << 30;
     g_tramp = (u64) host_mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     guest_install_tramp();
-    struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = hsegv; sa.sa_flags = SA_SIGINFO | SA_NODEFER; sigemptyset(&sa.sa_mask);
-    sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
-    { struct sigaction ss; memset(&ss, 0, sizeof ss); ss.sa_sigaction = hsys; ss.sa_flags = SA_SIGINFO; sigemptyset(&ss.sa_mask); sigaction(SIGSYS, &ss, NULL); }
     size_t ssz = 8UL << 20;
     u64 top = (u64) host_mmap(NULL, ssz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0) + ssz;
     u64 sp = top;

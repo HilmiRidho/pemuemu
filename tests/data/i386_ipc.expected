@@ -1,0 +1,11 @@
+shmget 1
+shmat low 1
+stat 0 size 8192 nattch 1 mode 600
+child wrote shared!
+shmdt 0 rmid 0
+setval 0 getval 0
+semop 0 val 3
+semstat 0 nsems 2
+msgsnd 0
+msgrcv 6 type 7 hello
+msgstat 0 qnum 1

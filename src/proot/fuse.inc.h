@@ -63,7 +63,7 @@
  *     sent an INTERRUPT; no notification is ever handled; an error of FLUSH is not reported (nothing maps to the close() of a fetch);
  *   - the server must run as a separate process (or thread) from whoever first touches the mount: a server that touches its own mount before it reads
  *     requests would wait for itself, as it would on a real kernel;
- *   - at most FUSE_NTAB mounts at a time in a session (FUSE mounts and plain binds made by mount(2) share the table); a server that dies without umount leaves its clients with ENOTCONN (their connection closes).
+ *   - at most FUSE_NTAB (32) mounts at a time in a session (FUSE mounts, squashfs / tmpfs mounts and plain binds made by mount(2) share the table); a server that dies without umount leaves its clients with ENOTCONN (their connection closes).
  * Pure C, no libc: only hs()/host_*() and the libc-free runtime of host/rt/ are used. */
 #ifndef PEMU_FUSE_H
 #define PEMU_FUSE_H
@@ -130,12 +130,14 @@ struct fuse_pollfd { int fd; short events, revents; };
 #define FUSE_POLLERR 8
 #define FUSE_POLLHUP 16
 /* ---- state of this process */
-#define FUSE_NTAB 16
+#define FUSE_NTAB 32
 struct fuse_tab_e { volatile uint32_t used; char g[PATH_MAX], h[PATH_MAX]; char fs[64], src[128]; uint32_t flags, uid, gid, opts; };   /* fs / src / flags / uid / gid / opts: what /proc/mounts shows */
 #define FUSE_OPT_ALLOW_OTHER 1u
 #define FUSE_OPT_DEFAULT_PERMS 2u
 struct fuse_minfo { char fs[64], src[128]; uint32_t flags, uid, gid, opts; int idx; };
-struct fuse_tab { volatile uint32_t gen, pad; struct fuse_tab_e e[FUSE_NTAB]; };       /* the shared table of mounts: gen is odd while an edit runs */
+#define SQ_NLOOP 32                                         /* loop devices of a session (loopdev.inc.h) */
+struct sq_loop { volatile uint32_t used, kind, ino, flags, mounts; uint64_t off, szlimit, size; char h[PATH_MAX], name[64]; };      /* kind: 0 = no backing file, 1 = a host file (h), 2 = a file of the image (ino) */
+struct fuse_tab { volatile uint32_t gen, lpseen; struct fuse_tab_e e[FUSE_NTAB]; struct sq_loop lp[SQ_NLOOP]; };       /* lpseen: a loop device was ever opened (loopdev.inc.h) */       /* the shared table of mounts: gen is odd while an edit runs */
 static char fuse_base[PATH_MAX];                        /* "<tmp>/.pemu-fuse-<uid>-<pid>/" (trailing slash, a real path); "" = FUSE off */
 static size_t fuse_bl;
 static pid_t fuse_owner;                                /* the launching pemu: removes fuse_base when the session ends */
@@ -152,7 +154,9 @@ struct fuse_srv {                                       /* a /dev/fuse this proc
 };
 static struct fuse_srv fuse_s[4]; static int fuse_nsrv;                         /* fuse_nsrv: 0 = no server here, fuse_sys costs nothing */
 
-static inline int fuse_on(const char *host) { return fuse_bl && !memcmp(host, fuse_base, fuse_bl); }
+/* <base>mnt/ holds the host directories of squashfs / tmpfs mounts (loopdev.inc.h): they are plain binds, not FUSE caches, so fuse_on() leaves them out */
+static inline int sqm_on(const char *h) { return fuse_bl && !memcmp(h, fuse_base, fuse_bl) && h[fuse_bl] == 'm' && h[fuse_bl + 1] == 'n' && h[fuse_bl + 2] == 't' && h[fuse_bl + 3] == '/'; }
+static inline int fuse_on(const char *host) { return fuse_bl && !memcmp(host, fuse_base, fuse_bl) && !(host[fuse_bl] == 'm' && host[fuse_bl + 1] == 'n' && host[fuse_bl + 2] == 't' && (host[fuse_bl + 3] == '/' || !host[fuse_bl + 3])); }
 static uint64_t fuse_h64(const char *s, size_t n) { uint64_t h = 1469598103934665603ULL; for (size_t i = 0; i < n; i++) { h ^= (uint8_t) s[i]; h *= 1099511628211ULL; } return h; }
 static void fuse_atfork_child(void) { fuse_lk = 0; fuse_slk = 0; }
 static void fuse_slock(void) { while (__sync_lock_test_and_set(&fuse_slk, 1)) sched_yield(); }
@@ -840,7 +844,7 @@ static int fuse_minfo_get(const char *h, struct fuse_minfo *o) {
         int found = 0;
         for (int i = 0; i < FUSE_NTAB; i++) {
             struct fuse_tab_e *e = &fuse_tab->e[i];
-            if (e->used && !strcmp(e->h, h)) {
+            if (e->used && e->fs[0] && !strcmp(e->h, h)) {          /* a plain bind of the same directory (fs empty) is not what /proc/mounts shows */
                 memcpy(o->fs, e->fs, sizeof o->fs); memcpy(o->src, e->src, sizeof o->src); o->fs[sizeof o->fs - 1] = o->src[sizeof o->src - 1] = 0;
                 o->flags = e->flags; o->uid = e->uid; o->gid = e->gid; o->opts = e->opts; o->idx = i; found = 1; break;
             }

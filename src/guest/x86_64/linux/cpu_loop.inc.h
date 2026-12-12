@@ -51,7 +51,7 @@ static void run(CPU*c) {
         if (g_jit_on && t_jt.ic) { if (*PENDP()) { c->patch = 0; check_pending(c); } jit_dispatch(c); continue; }
 #endif
         if (*PENDP()) check_pending(c);
-        step(c);
+        if (__builtin_expect(c->m32, 0)) step32(c); else step(c);
     }
 }
 
