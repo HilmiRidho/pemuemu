@@ -36,25 +36,36 @@ static int fault_was_write(void*u) {
  * The emulator forwards guest syscalls to the host, so turn such a kill into -ENOSYS: guests (glibc) then fall back. */
 static __thread int g_internal;                         /* a thread of pemu's own (io_uring service / worker): SIGSYS from tgkill only interrupts its system call */
 static void hsys(int s, siginfo_t*si, void*u) {
-    ucontext_t*uc = u; (void) s;
+    ucontext_t*uc = u; long ans = -ENOSYS; (void) s;
     if (g_internal && si && si->si_code == -6 /* SI_TKILL */) return;
 #ifdef si_syscall
-    if (si) log_ev("host-seccomp", (unsigned long long) si->si_syscall + 1, "the host's seccomp filter blocked host syscall %d (forwarded for the guest), answered ENOSYS", (int) si->si_syscall);
+    /* set_robust_list, name_to_handle_at, faccessat2, fchmodat2: refused by number, and the guest has a fallback for each.  Learn it (hs() answers
+     * without trapping from now on, host_syscall.inc.h), answer this call the same way from the registers it was made with, say nothing here and keep
+     * log_check_result() quiet about the ENOSYS of this one call. */
+    unsigned lb = si ? hs_learn((long) si->si_syscall) : 0;
+    if (lb) {
+        log_noted = 1;
+#if defined(__aarch64__)
+        ans = hs_blocked_answer(lb, (long) uc->uc_mcontext.regs[0], (long) uc->uc_mcontext.regs[1], (long) uc->uc_mcontext.regs[2], (long) uc->uc_mcontext.regs[3]);
+#elif defined(__x86_64__)
+        ans = hs_blocked_answer(lb, (long) uc->uc_mcontext.gregs[REG_RDI], (long) uc->uc_mcontext.gregs[REG_RSI], (long) uc->uc_mcontext.gregs[REG_RDX], (long) uc->uc_mcontext.gregs[REG_R10]);
+#endif
+    } else if (si) log_ev("host-seccomp", (unsigned long long) si->si_syscall + 1, "the host's seccomp filter blocked host syscall %d (forwarded for the guest), answered ENOSYS", (int) si->si_syscall);
 #else
     log_ev("host-seccomp", 0, "the host's seccomp filter blocked a forwarded syscall, answered ENOSYS");
 #endif
 #ifdef si_syscall
-    if (g_trace && si) core_tr("pemu: host seccomp blocked syscall %d -> ENOSYS\n", (int) si->si_syscall);
+    if (g_trace && si) core_tr("pemu: host seccomp blocked syscall %d -> %ld\n", (int) si->si_syscall, ans);
 #else
     (void) si;
     if (g_trace) core_tr("pemu: host seccomp blocked a syscall -> ENOSYS\n");
 #endif
 #if defined(__aarch64__)
-    uc->uc_mcontext.regs[0] = (u64)(s64) -ENOSYS;
+    uc->uc_mcontext.regs[0] = (u64) ans;
 #elif defined(__x86_64__)
-    uc->uc_mcontext.gregs[REG_RAX] = -ENOSYS;
+    uc->uc_mcontext.gregs[REG_RAX] = ans;
 #else
-    (void) uc;
+    (void) uc; (void) ans;
 #endif
 }
 static void hsig(int s, siginfo_t*si, void*u) { (void) u; if (si) pinfo[s] = *si; __atomic_or_fetch(PENDP(), 1ULL << s, __ATOMIC_SEQ_CST); }

@@ -47,6 +47,17 @@ static int step32_only(CPU*c, I*in, u8 op, int opsz) {
         return 1;
     case 0x82: return 2;                                      /* alias of 0x80 that no compiler emits */
     case 0x62: case 0x63: case 0x9A: case 0xC5: case 0xCE: case 0xEA: return 2;   /* bound, arpl, far call, lds, into, far jmp */
+    case 0xCF: {                                              /* iret / iretd: Wine's i386 syscall dispatcher and context restore return to user code this way */
+        /* User mode is always CPL 3 and the return is to CPL 3, so the processor pops only EIP, CS and EFLAGS (3 slots; ESP and SS only come with a change of
+         * privilege).  Peek first: a #GP leaves the stack as it was.  CS must be the flat 32-bit user code selector; a far return into 64-bit code (0x33)
+         * is a mode switch this interpreter does not make: #GP -> SIGSEGV instead of running 32-bit bytes as 64-bit. */
+        u32 sp = (u32) c->r[RSP];
+        u64 nip = mrd(sp, n), cs = mrd((u32)(sp + (u32) n), n) & 0xffff, fl = mrd((u32)(sp + 2u * (u32) n), n);
+        if (cs != 0x23 && cs != c->sel[1]) { gp_fault(c); return 3; }
+        c->sel[1] = (u16) cs;
+        c->r[RSP] = (u32)(sp + 3u * (u32) n);
+        RF(c) = (fl & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_)) | 0x202;           /* as iretq: the arithmetic flags and DF; IF stays set, IOPL / VM / TF are not ours */
+        c->rip = n == 2 ? (nip & 0xffff) : (u32) nip; return 3; }
     case 0xCD:                                                /* int n: 0x80 is the i386 system call */
         if (*in->ip == 0x80) { in->ip++; c->rip = (u64) in->ip; g_os->syscall(c); return 3; }
         gp_fault(c); return 3;

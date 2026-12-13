@@ -483,6 +483,8 @@ static void do_syscall(CPU*c) {
     }
     log_nr = n; log_noted = 0;
     long r = gsys(c, &noset);
+    if (r == -ENOSYS && g_hs_blocked &&                        /* the host filter refuses it and hs() says so (host_syscall.inc.h): the guest's libc has a fallback, nothing to report */
+        g_hs_blocked & (n == 273 ? HSB_ROBUST : n == 439 ? HSB_ACC2 : n == 452 ? HSB_CHMOD2 : 0u)) log_noted = 1;
     log_check_result(n, r); log_nr = ~0UL;                     /* .pemu/pemu.log: an ENOSYS answer nobody logged yet */
     if (g_trace) core_tr("pemu: syscall %llu -> %ld\n", (unsigned long long) n, r);
     if (g_trace && n == 7 && r > 0 && ta0 > 0x10000) { const short*pf = (const short*) (uintptr_t) ta0; core_tr("pemu:   poll fd0=%d events=%#x revents=%#x nfds=%llu\n", *(const int*) pf, pf[2], pf[3], (unsigned long long) ta1); }
