@@ -149,6 +149,7 @@ The log is always on, rotates at 8 MiB (`pemu.log.1`) and records requests pemu 
 | `PEMU_JIT=0` | disable the JIT |
 | `PEMU_JIT_CACHE=/abs/dir` | keep translated code between runs (off by default) |
 | `PEMU_JIT_OPT=MASK` | turn optional JIT translations on or off (bit mask, for debugging; what is off runs in the interpreter) |
+| `PEMU_X87_LEAN=0\|1` | the bit-level x87 paths (compare, `fld` / `fild` / `fst` / `fist` of common values without the soft-float library); default on where `long double` is IEEE quad (aarch64 hosts), off on x86_64. Same results either way (`tests/unit/test_x87_lean.c`); 0 is for comparing |
 | `PEMU_STRACE=1`, `PEMU_STRACE_FILE=/path` | trace syscalls (to stderr / appended to a file) |
 | `PEMU_SET_ENV=A=1,B=2` | extra guest environment |
 | `PEMU_SECURE_OPEN=0\|1` | race-free opens via `openat2` (default on, except Android) |

@@ -86,15 +86,117 @@ static long double x_nanpick(long double a, long double b) {     /* result of an
     return signbit(a) ? x_quiet(b) : x_quiet(a);
 }
 static int x_den(long double v) { return fpclassify(v) == FP_SUBNORMAL; }
+/* ---- lean paths. On a host whose long double is IEEE quad (aarch64) every comparison, conversion and rounding of a long double is a call into the soft-float library (tens
+ * to hundreds of instructions each); an x87 program that works on doubles and integers (sysbench, most i386 floating point code) spends nearly all its time there. The
+ * common case needs none of it: the register holds a normal number or a zero, and the 64-bit significand can be handled as an integer. Each xl_* function below does what the
+ * general code next to it does for such values, bit for bit (result, exception flags, C1), and returns 0 *without touching the CPU* for anything else (NaN, infinity,
+ * denormal, a result outside the range of the target format, a value with bits below the 64-bit significand): the general code then runs as before.
+ * Used on quad hosts by default; PEMU_X87_LEAN=0 / 1 (os/linux/main.inc.h) switches it off / on, so that tests/unit/test_x87_lean.c and tests/integration/x87.sh can compare
+ * both paths (and, on an x86_64 host, the lean one with the real FPU). */
+#if X87_NATIVE || LDBL_MANT_DIG == 113
+#define X87_LEAN 1
+#else
+#define X87_LEAN 0
+#endif
+#if X87_LEAN
+static int g_x87_lean = !X87_NATIVE;
+#define XL_ON (__builtin_expect(g_x87_lean, 1))
+#else
+#define XL_ON 0
+#endif
+static long double x_pack(u64 m, int e, int neg);
+static int x_rc(CPU*c);
+/* sign / biased exponent / significand of a register value. 2 = normal (m has the integer bit), 1 = zero, 0 = anything else (the general code handles it) */
+static inline int xl_cls(long double v, u64*m, int*e, int*neg) {
+#if X87_NATIVE
+    u16 se; memcpy(m, &v, 8); memcpy(&se, (const char*) &v + 8, 2);
+    *neg = se >> 15; *e = se & 0x7fff;
+    if (*e == 0) return *m == 0 ? 1 : 0;
+    if (*e == 0x7fff || !(*m >> 63)) return 0;
+    return 2;
+#elif LDBL_MANT_DIG == 113
+    u64 q[2]; memcpy(q, &v, 16);
+    *neg = (int)(q[1] >> 63); *e = (int)((q[1] >> 48) & 0x7fff);
+    if (q[0] & ((1ULL << 49) - 1)) return 0;                                       /* bits below the 64-bit significand: not a guest value */
+    if (*e == 0) { *m = 0; return ((q[1] & 0xffffffffffffULL) | q[0]) ? 0 : 1; }
+    if (*e == 0x7fff) return 0;
+    *m = (1ULL << 63) | ((q[1] & 0xffffffffffffULL) << 15) | (q[0] >> 49); return 2;
+#else
+    (void) v; (void) m; (void) e; (void) neg; return 0;
+#endif
+}
+/* -1 / 0 / 1: a < b, a == b, a > b, for two values that xl_cls accepted (+0 and -0 are equal) */
+static inline int xl_ord(int ca, u64 ma, int ea, int na, int cb, u64 mb, int eb, int nb) {
+    if (ca == 1 && cb == 1) return 0;
+    if (ca == 1) return nb ? 1 : -1;
+    if (cb == 1) return na ? -1 : 1;
+    if (na != nb) return na ? -1 : 1;
+    int o = ea != eb ? (ea < eb ? -1 : 1) : ma != mb ? (ma < mb ? -1 : 1) : 0;    /* order of the magnitudes */
+    return na ? -o : o;
+}
+/* round the magnitude n (the bits above the cut) up? rem = the bits below the cut, half = one half unit of the cut; rc as x_rc() */
+static inline int xl_up(int rc, int neg, u64 n, u64 rem, u64 half) {
+    switch (rc) {
+    case 0: return rem > half || (rem == half && (n & 1));
+    case 1: return rem != 0 && neg;
+    case 2: return rem != 0 && !neg;
+    default: return 0;
+    }
+}
+/* an integer as a register value (exact: at most 64 significant bits) */
+static inline long double xl_from_s64(s64 v) {
+    u64 n = v < 0 ? 0 - (u64) v : (u64) v;
+    if (!n) return x_pack(0, 0, 0);
+    int lz = __builtin_clzll(n);
+    return x_pack(n << lz, 16383 + 63 - lz, v < 0);
+}
+/* fst m64 / fst m32: the value rounded to 53 / 24 bits under the rounding control, PE and C1 as x_conv_flags. Normal results only (no overflow, no tiny result): else 0 */
+static inline int xl_to_fp(CPU*c, long double v, int dbl, u64*out) {
+    u64 m; int e, neg, k = xl_cls(v, &m, &e, &neg);
+    if (!k) return 0;
+    int zb = dbl ? 63 : 31;
+    if (k == 1) { *out = (u64) neg << zb; return 1; }
+    int E = e - 16383, emax = dbl ? 1023 : 127, emin = dbl ? -1022 : -126, sh = dbl ? 11 : 40, fb = dbl ? 52 : 23;
+    if (E > emax || E < emin) return 0;
+    u64 n = m >> sh, rem = m & ((1ULL << sh) - 1); int up = xl_up(x_rc(c), neg, n, rem, 1ULL << (sh - 1));
+    n += (u64) up;
+    if (n >> (fb + 1)) { n >>= 1; E++; if (E > emax) return 0; }                   /* the rounding carried into the next binade */
+    if (rem) { c->fsw |= X_PE; if (up) c->fsw |= X_C1; }
+    *out = ((u64) neg << zb) | ((u64)(E + (dbl ? 1023 : 127)) << fb) | (n & ((1ULL << fb) - 1));
+    return 1;
+}
+/* fist / fistp / fisttp: the value as an integer of sz bytes, PE and C1 as x_toint; out of range (or a value this does not handle): 0 */
+static inline int xl_toint(CPU*c, long double v, int sz, int trunc, u64*out) {
+    u64 m; int e, neg, k = xl_cls(v, &m, &e, &neg);
+    if (!k) return 0;
+    if (k == 1) { *out = 0; return 1; }
+    int E = e - 16383, lb = sz * 8 - 1;
+    if (E >= lb) return 0;                                                         /* |v| >= the limit (or exactly -limit): the general path */
+    u64 n, rem, half; int fr;
+    if (E >= 0) { int sh = 63 - E; n = m >> sh; rem = m & ((1ULL << sh) - 1); half = 1ULL << (sh - 1); fr = rem != 0; }
+    else { n = 0; fr = 1; if (E == -1) { rem = m; half = 1ULL << 63; } else { rem = 1; half = 2; } }         /* |v| < 1: E == -1 is [0.5, 1) (a tie only for exactly 0.5), below that the fraction is under one half */
+    int up = xl_up(trunc ? 3 : x_rc(c), neg, n, rem, half);
+    u64 r = n + (u64) up, lim = 1ULL << lb;
+    if (neg ? r > lim : r >= lim) return 0;
+    if (fr) { c->fsw |= X_PE; if (up) c->fsw |= X_C1; }
+    *out = neg ? 0 - r : r;
+    return 1;
+}
 static long double x_from_f(CPU*c, float f) {                    /* fld m32 */
+    if (XL_ON) { u32 b; memcpy(&b, &f, 4); u32 ex = (b >> 23) & 0xff, fr = b & 0x7fffff;
+        if (ex && ex != 0xff) return x_pack((1ULL << 63) | ((u64) fr << 40), (int) ex - 127 + 16383, (int)(b >> 31));
+        if (!ex && !fr) return x_pack(0, 0, (int)(b >> 31)); }
     if (isnan(f)) { u32 b; memcpy(&b, &f, 4); u8 o[10]; if (!(b & 0x400000)) x_exc(c, X_IE);
         *(u64u*) o = 0xC000000000000000ULL | ((u64)(b & 0x3fffff) << 40); *(u16u*)(o + 8) = (u16)((b >> 31) ? 0xffff : 0x7fff); return ld_from80(o); }
     if (fpclassify(f) == FP_SUBNORMAL) x_exc(c, X_DE);
     return f;
 }
 static long double x_from_d(CPU*c, double d) {                   /* fld m64 */
+    if (XL_ON) { u64 b; memcpy(&b, &d, 8); u64 ex = (b >> 52) & 0x7ff, fr = b & 0xfffffffffffffULL;
+        if (ex && ex != 0x7ff) return x_pack((1ULL << 63) | (fr << 11), (int) ex - 1023 + 16383, (int)(b >> 63));
+        if (!ex && !fr) return x_pack(0, 0, (int)(b >> 63)); }
     if (isnan(d)) { u64 b; memcpy(&b, &d, 8); u8 o[10]; if (!(b & 0x8000000000000ULL)) x_exc(c, X_IE);
-        *(u64u*) o = 0xC000000000000000ULL | ((b & 0x3ffffffffffffULL) << 11); *(u16u*)(o + 8) = (u16)((b >> 63) ? 0xffff : 0x7fff); return ld_from80(o); }
+        *(u64u*) o = 0xC000000000000000ULL | ((b & 0x7ffffffffffffULL) << 11); *(u16u*)(o + 8) = (u16)((b >> 63) ? 0xffff : 0x7fff); return ld_from80(o); }
     if (fpclassify(d) == FP_SUBNORMAL) x_exc(c, X_DE);
     return d;
 }
@@ -385,12 +487,16 @@ static int x_endm(CPU*c, u16 o, int mask) {
 static long double xop(CPU*c, int r, long double a, long double b) { return x_arith(c, r, a, b); }
 /* fcom / fucom family: ordered = 1 raises IE for any NaN, 0 only for a signalling NaN */
 static void x_cc(CPU*c, long double a, long double b, int ordered) {
+    if (XL_ON) { u64 ma, mb; int ea, eb, na, nb, ca = xl_cls(a, &ma, &ea, &na), cb = xl_cls(b, &mb, &eb, &nb);
+        if (ca && cb) { int o = xl_ord(ca, ma, ea, na, cb, mb, eb, nb); c->fsw &= ~0x4700; if (o < 0) c->fsw |= 0x0100; else if (!o) c->fsw |= 0x4000; return; } }
     c->fsw &= ~0x4700;
     if (isnan(a) || isnan(b)) { c->fsw |= 0x4500; if (ordered || x_issnan(a) || x_issnan(b)) x_exc(c, X_IE); return; }
     if (x_den(a) || x_den(b)) x_exc(c, X_DE);
     if (a < b) c->fsw |= 0x0100; else if (a == b) c->fsw |= 0x4000;
 }
 static void x_flags(CPU*c, long double a, long double b, int ordered) {
+    if (XL_ON) { u64 ma, mb; int ea, eb, na, nb, ca = xl_cls(a, &ma, &ea, &na), cb = xl_cls(b, &mb, &eb, &nb);
+        if (ca && cb) { int o = xl_ord(ca, ma, ea, na, cb, mb, eb, nb); RF(c) &= ~(u64)(OF_ | SF_ | AF_ | ZF_ | PF_ | CF_); c->fsw &= ~X_C1; if (o < 0) RF(c) |= CF_; else if (!o) RF(c) |= ZF_; return; } }
     RF(c) &= ~(u64)(OF_ | SF_ | AF_ | ZF_ | PF_ | CF_);
     c->fsw &= ~X_C1;
     if (isnan(a) || isnan(b)) { RF(c) |= ZF_ | PF_ | CF_; if (ordered || x_issnan(a) || x_issnan(b)) x_exc(c, X_IE); return; }
@@ -399,6 +505,7 @@ static void x_flags(CPU*c, long double a, long double b, int ordered) {
 }
 /* fist / fisttp: trunc = 1 truncates whatever the rounding mode says. Out of range or NaN: IE and the integer indefinite; a rounded value: PE (C1 = rounded up) */
 static u64 x_toint(CPU*c, long double v, int sz, int trunc) {
+    if (XL_ON) { u64 r; if (xl_toint(c, v, sz, trunc, &r)) return r; }
     long double lim = sz == 2 ? 32768.0L : sz == 4 ? 2147483648.0L : 9223372036854775808.0L;
     u64 ind = sz == 2 ? 0x8000 : sz == 4 ? 0x80000000ULL : 0x8000000000000000ULL;
     if (isnan(v)) { x_exc(c, X_IE); return ind; }
@@ -420,14 +527,16 @@ static void x_conv_flags(CPU*c, long double v, long double back, long double tin
 /* the host conversion under the guest's rounding control */
 static int x_hostmode(CPU*c) { static const int m[4] = { FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO }; return m[x_rc(c)]; }
 static float x_to_f(CPU*c, long double v) {
+    if (XL_ON) { u64 b; if (xl_to_fp(c, v, 0, &b)) { u32 w = (u32) b; float o; memcpy(&o, &w, 4); return o; } }
     if (isnan(v)) { u8 b[10]; if (x_issnan(v)) x_exc(c, X_IE); ld_to80(v, b); u32 f = (u32)((b[9] & 0x80) << 24) | 0x7fc00000u | (u32)(((*(u64u*) b) >> 40) & 0x3fffff); float o; memcpy(&o, &f, 4); return o; }
     volatile long double vv = v; int old = fegetround(); fesetround(x_hostmode(c)); volatile float f = (float) vv; fesetround(old);
-    x_conv_flags(c, v, (long double) f, 1.17549435082228750797e-38L, 0x1p128L); return f;
+    x_conv_flags(c, v, (long double) f, 0x1p-126L, 0x1p128L);   /* exact powers of two: the decimal spelling of the smallest normal is a hair above it in quad, which flagged UE for the smallest normal itself */ return f;
 }
 static double x_to_d(CPU*c, long double v) {
+    if (XL_ON) { u64 b; if (xl_to_fp(c, v, 1, &b)) { double o; memcpy(&o, &b, 8); return o; } }
     if (isnan(v)) { u8 b[10]; if (x_issnan(v)) x_exc(c, X_IE); ld_to80(v, b); u64 f = ((u64)(b[9] & 0x80) << 56) | 0x7ff8000000000000ULL | (((*(u64u*) b) >> 11) & 0x7ffffffffffffULL); double o; memcpy(&o, &f, 8); return o; }
     volatile long double vv = v; int old = fegetround(); fesetround(x_hostmode(c)); volatile double d = (double) vv; fesetround(old);
-    x_conv_flags(c, v, (long double) d, 2.2250738585072013831e-308L, 0x1p1024L); return d;
+    x_conv_flags(c, v, (long double) d, 0x1p-1022L, 0x1p1024L); return d;
 }
 /* ---- extended precision helpers for the transcendental instructions: the result is computed in (at least) 113 bits and rounded once to 64 */
 #if defined(__SIZEOF_FLOAT128__) && X87_NATIVE
@@ -621,8 +730,10 @@ static long double x_rint(CPU*c, long double v) {
     if (r != v && isfinite(v)) { x_exc(c, X_PE); if (fabsl(r) > fabsl(v)) c->fsw |= X_C1; }
     return r;
 }
-static int x87(CPU*c, I*in, u8 op) {
-    M m; modrm(c, in, &m, 0);
+/* the body of x87(), given the decoded modrm. A register form (mod == 3) needs nothing from the instruction bytes, so the JIT's helper (jh_hci) calls this directly with a modrm it builds from
+ * the byte it already has, without the generic decode state. Returns -1 for an opcode that does not exist. */
+static int x87m(CPU*c, u8 op, const M*pm) {
+    M m = *pm;
     int r = m.reg & 7, i = m.rm & 7;
     /* the control instructions that neither wait for nor raise a pending unmasked exception: fldenv fldcw fnstenv fnstcw, frstor fnsave fnstsw, fnclex fninit (and the 8087 nops), fnstsw ax */
     int nowait = m.ismem ? ((op == 0xD9 && r >= 4) || (op == 0xDD && (r == 4 || r >= 6))) : ((op == 0xDB && r == 4) || (op == 0xDF && r == 4 && i == 0));
@@ -634,8 +745,8 @@ static int x87(CPU*c, I*in, u8 op) {
             u16 o = x_begin(c);
             if (op == 0xD8) { float f; memcpy(&f, (void*) ea, 4); v = x_from_f(c, f); }
             else if (op == 0xDC) { double d; memcpy(&d, (void*) ea, 8); v = x_from_d(c, d); }
-            else if (op == 0xDA) v = (long double)(s32) mrd(ea, 4);
-            else v = (long double)(s16) mrd(ea, 2);
+            else if (op == 0xDA) { s64 iv = (s32) mrd(ea, 4); v = XL_ON ? xl_from_s64(iv) : (long double) iv; }
+            else { s64 iv = (s16) mrd(ea, 2); v = XL_ON ? xl_from_s64(iv) : (long double) iv; }
             if (r == 2 || r == 3) { x_cc(c, SR(0), v, 1); if (x_end(c, o)) return 0; if (r == 3) xpop(c); }
             else { long double q = xop(c, r, SR(0), v); if (x_end(c, o)) return 0; ST(0) = q; }
             return 0; }
@@ -669,7 +780,7 @@ static int x87(CPU*c, I*in, u8 op) {
             return -1;
         case 0xDB:
             switch (r) {
-            case 0: xpush(c, (long double)(s32) mrd(ea, 4)); return 0;
+            case 0: { s64 iv = (s32) mrd(ea, 4); xpush(c, XL_ON ? xl_from_s64(iv) : (long double) iv); } return 0;
             case 2: case 3: { u16 o = x_begin(c); u64 val = x_toint(c, SR(0), 4, 0); if (x_endm(c, o, X_IE)) return 0; mwr(ea, val, 4); if (r == 3) xpop(c); return 0; }
             case 5: xpush(c, ld_from80((u8*) ea)); return 0;
             case 7: ld_to80(SR(0), (u8*) ea); xpop(c); return 0;
@@ -678,9 +789,9 @@ static int x87(CPU*c, I*in, u8 op) {
             return -1;
         case 0xDF:
             switch (r) {
-            case 0: xpush(c, (long double)(s16) mrd(ea, 2)); return 0;
+            case 0: { s64 iv = (s16) mrd(ea, 2); xpush(c, XL_ON ? xl_from_s64(iv) : (long double) iv); } return 0;
             case 2: case 3: { u16 o = x_begin(c); u64 val = x_toint(c, SR(0), 2, 0); if (x_endm(c, o, X_IE)) return 0; mwr(ea, val, 2); if (r == 3) xpop(c); return 0; }
-            case 5: xpush(c, (long double)(s64) mrd(ea, 8)); return 0;
+            case 5: { s64 iv = (s64) mrd(ea, 8); xpush(c, XL_ON ? xl_from_s64(iv) : (long double) iv); } return 0;
             case 7: { u16 o = x_begin(c); u64 val = x_toint(c, SR(0), 8, 0); if (x_endm(c, o, X_IE)) return 0; mwr(ea, val, 8); xpop(c); return 0; }
             case 1: { u16 o = x_begin(c); u64 val = x_toint(c, SR(0), 2, 1); if (x_endm(c, o, X_IE)) return 0; mwr(ea, val, 2); xpop(c); return 0; }                     /* fisttp m16int (SSE3) */
             case 4: {                                                                          /* fbld: 18 packed BCD digits (low nibble first), sign in bit 7 of byte 9 */
@@ -792,4 +903,5 @@ static int x87(CPU*c, I*in, u8 op) {
     }
     return -1;
 }
+static int x87(CPU*c, I*in, u8 op) { M m; modrm(c, in, &m, 0); return x87m(c, op, &m); }
 

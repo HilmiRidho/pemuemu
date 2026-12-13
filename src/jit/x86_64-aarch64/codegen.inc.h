@@ -166,6 +166,10 @@ static unsigned long long jst_hci[1 << 14];                                     
 static void jh_hci(CPU *c, u64 ip, u64 pk) {
     int cls = (int)(pk & 15), rex = (int)((pk >> 16) & 255), seg = (int)((pk >> 24) & 3), op = (int)((pk >> 40) & 255); u32 pf = (u32)((pk >> 8) & 255);
     if (__builtin_expect(g_jstats, 0)) __atomic_fetch_add(&jst_hci[(pf & 7) << 11 | (cls & 7) << 8 | (op & 255)], 1, __ATOMIC_RELAXED);
+    if (cls == 3) {                                              /* x87, register form: nothing but the opcode and the modrm byte is needed (r = reg, i = rm, REX does not matter), no decode state */
+        u8 mb = ((const u8*) ip)[(pk >> 32) & 255];
+        if ((mb >> 6) == 3) { M m; m.mod = 3; m.reg = (mb >> 3) & 7; m.rm = mb & 7; m.ismem = 0; m.ea = 0; c->rip = ip; if (x87m(c, (u8) op, &m) < 0) undef(c, (const u8*) ip, "x87"); return; }
+    }
     I in; memset(&in, 0, sizeof in);
     in.m32 = c->m32;
     in.rex = rex; in.w = (rex >> 3) & 1; in.p66 = pf & 1; in.rep = (pf >> 1) & 1; in.repne = (pf >> 2) & 1; in.addr32 = (pf >> 3) & 1; in.lock = (pf >> 4) & 1;

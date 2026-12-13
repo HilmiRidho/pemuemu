@@ -45,7 +45,7 @@ summary() {
 }
 unit() {      # compile tests/unit/<n>.c against src/proot with the system's libc and run it
   f=tests/unit/$1.c
-  $CC -O0 -DPEMU_UNIT_TEST_LIBC -Wno-unused-function -Isrc/proot -o "$OUT/$1" "$f" $TPTH || return 1
+  $CC -O0 -DPEMU_UNIT_TEST_LIBC -Wno-unused-function -Isrc/proot -o "$OUT/$1" "$f" $TPTH -lm || return 1
   if head -5 "$f" | grep -q 'run: quiet-stderr'; then "$OUT/$1" 2>/dev/null; else "$OUT/$1"; fi
 }
 names | while read -r n; do wanted "$n" && echo "$n"; done > "$TESTHOME/.sel"

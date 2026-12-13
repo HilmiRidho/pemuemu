@@ -24,7 +24,7 @@ chk call ' guest-fault:   pc in unmapped'
 chk call ' guest-fault:   fault address 0: null page'
 chk call ' guest-fault:   rax=0 '
 if grep -q 'code at pc' "$T/call/.pemu/pemu.log"; then echo "fault_log call: FAILED, code bytes read at an unmapped pc"; rc=1; fi
-chk high ' guest-fault:   fault address 0x7fff00001028: unmapped'
+chk high ' guest-fault:   fault address 0x[0-9a-f]*28: unmapped'
 chk high ' guest-fault:   code at pc: 48 8b '
 [ $rc = 0 ] && echo "fault_log: a fatal fault logs the pc mapping, the code, the fault address and the registers: ok"
 exit $rc

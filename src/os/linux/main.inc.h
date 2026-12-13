@@ -56,6 +56,9 @@ int main(int argc, char**argv) {
 #else
     (void) nojit;
 #endif
+#if X87_LEAN
+    { const char*ev = getenv("PEMU_X87_LEAN"); if (ev && (!strcmp(ev, "0") || !strcmp(ev, "1"))) g_x87_lean = ev[0] == '1'; }   /* the bit-level x87 paths (x87.inc.h): on for quad long double hosts, off for the others; 0 / 1 forces */
+#endif
     for (; a < argc && argv[a][0] == '-' && argv[a][1]; a++) {
         const char*o = argv[a];
         if (!strcmp(o, "--")) { a++; break; }
