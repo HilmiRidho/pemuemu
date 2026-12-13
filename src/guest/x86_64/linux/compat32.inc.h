@@ -4,6 +4,7 @@
  * seccomp, the PID namespace) is shared with the 64-bit guest.  A call that is not listed here returns -ENOSYS and is logged: it is never passed
  * through untranslated.  What is missing (signals, threads, sockets, ...) is listed in docs/COMPAT32.md. */
 static long gsys(CPU *c, int *noset);                     /* syscall.inc.h */
+static int sc_gate(CPU *c, int *noset, int a32, u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *rv);   /* syscall.inc.h: the guest's seccomp filter */
 static inline int abi_is32(const CPU *c) { return c->m32; }
 
 /* ---- guest address space: everything a 32-bit guest can see must lie below 4 GiB */
@@ -122,6 +123,17 @@ static long c32_vfat_readdir(CPU *c, int *noset, u32 fd, u32 req, u32 arg) {
     return r;
 }
 
+/* seccomp(SECCOMP_SET_MODE_FILTER) and prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER): struct sock_fprog is { u16 len; struct sock_filter *filter; }, the pointer is
+ * 4 bytes here and 8 there.  struct sock_filter (8 bytes) and the filter's input (struct seccomp_data, with arch AUDIT_ARCH_I386 and the i386 numbers: see
+ * compat32_gsys) are the same in both, so only the program header is rebuilt.  The filter itself is run by pemu (proot/seccomp.inc.h), never by the host kernel. */
+static long c32_seccomp_prog(CPU *c, int *noset, u32 flags, u32 uprog, int viaprctl) {
+    struct { u16 len; u16 pad[3]; u64 filter; } fp;
+    if (!uprog) return -EFAULT;
+    memset(&fp, 0, sizeof fp);
+    fp.len = *(const u16u*) PTR(uprog); fp.filter = *(const u32u*) PTR(uprog + 4);
+    return viaprctl ? S(157, 22, 2, (uintptr_t) &fp, 0, 0, 0) : S(317, 1, flags, (uintptr_t) &fp, 0, 0, 0);
+}
+
 /* ioctl: only requests whose argument has the same layout in both ABIs; struct ifreq is 32 bytes here and 40 there */
 static long c32_ioctl(CPU *c, int *noset, u32 fd, u32 req, u32 arg) {
     long snd;
@@ -132,6 +144,12 @@ static long c32_ioctl(CPU *c, int *noset, u32 fd, u32 req, u32 arg) {
         return S(16, SX(fd), (req & ~0x3fff0000u) | 0x00080000u, arg, 0, 0, 0);
     case 0x82187201u: case 0x82187202u:
         return c32_vfat_readdir(c, noset, fd, req, arg);
+    /* FICLONE (cp --reflink, which asks first and falls back to a plain copy on EOPNOTSUPP / EXDEV / ENOTTY), FICLONERANGE, FIDEDUPERANGE: the arguments are an int or
+     * structs of fixed-width fields with the same offsets and size in both ABIs, so the numbers are the same too.  The file system answers, not pemu. */
+    case 0x40049409u: case 0x4020940du: case 0xc0189436u:
+    /* SECCOMP_IOCTL_NOTIF_RECV / SEND / ID_VALID / ADDFD / SET_FLAGS on a listener of a seccomp filter this guest installed: fixed-width structs, same in both ABIs */
+    case 0xc0502100u: case 0xc0182101u: case 0x40082102u: case 0x40182103u: case 0x40082104u:
+        return S(16, SX(fd), req, arg, 0, 0, 0);
     /* FS_IOC_FIEMAP (dpkg): struct fiemap and struct fiemap_extent hold fixed-width fields at the same offsets in both ABIs */
     case 0xc020660bu:
     /* ALSA control device, the requests whose argument is the same in both ABIs (Wine probes them): PVERSION, CARD_INFO, SUBSCRIBE_EVENTS,
@@ -166,6 +184,9 @@ static long c32_fcntl(CPU *c, int *noset, u32 fd, u32 cmd, u32 arg) {
 static long compat32_gsys(CPU *c, int *noset) {
     u32 n = (u32) c->r[RAX], a = (u32) c->r[RBX], b = (u32) c->r[RCX], d = (u32) c->r[RDX], e = (u32) c->r[RSI], f = (u32) c->r[RDI], g = (u32) c->r[RBP];
     u8 st[144]; long r;
+    /* the guest's own seccomp filter sees an i386 call as it is on a real kernel: AUDIT_ARCH_I386, the i386 number, the six register arguments.  gsys() skips its own
+     * check for a guest in 32-bit mode, so the translated call below is not filtered a second time (with numbers the filter was not written for). */
+    if (PEMU_SC_ACTIVE() && sc_gate(c, noset, 1, n, a, b, d, e, f, g, &r)) return r;
     switch (n) {
     case 1:   return S(60, a, 0, 0, 0, 0, 0);                              /* exit */
     case 2:   return S(57, 0, 0, 0, 0, 0, 0);                              /* fork */
@@ -336,7 +357,9 @@ static long compat32_gsys(CPU *c, int *noset) {
     case 159: return S(146, a, 0, 0, 0, 0, 0);
     case 160: return S(147, a, 0, 0, 0, 0, 0);
     case 163: return c32_mremap(c, noset, a, b, d, e, f);
-    case 172: return S(157, a, b, d, e, f, 0);                             /* prctl */
+    case 172:                                                              /* prctl */
+        if (a == 22 /*PR_SET_SECCOMP*/ && b == 2 /*SECCOMP_MODE_FILTER*/) return c32_seccomp_prog(c, noset, 0, d, 1);
+        return S(157, a, b, d, e, f, 0);
     case 173: g_sigreturn32(c, 1); *noset = 1; return 0;                   /* rt_sigreturn */
     case 174: return c32_rt_sigaction(c, noset, a, b, d, e);
     case 176: return S(127, a, b, 0, 0, 0, 0);                             /* rt_sigpending */
@@ -420,7 +443,11 @@ static long compat32_gsys(CPU *c, int *noset) {
     case 340: return S(302, a, b, d, e, 0, 0);                             /* prlimit64 */
     case 344: return S(306, SX(a), 0, 0, 0, 0, 0);                         /* syncfs */
     case 345: return c32_mmsg(c, noset, 0, a, b, d, e, 0, 0);              /* sendmmsg */
+    case 351: return S(314, a, b, d, 0, 0, 0);                             /* sched_setattr(pid, attr, flags): struct sched_attr has fixed-width fields only */
+    case 352: return S(315, a, b, d, e, 0, 0);                             /* sched_getattr(pid, attr, size, flags) */
     case 353: return S(316, SX(a), b, SX(d), e, f, 0);                     /* renameat2 */
+    case 354: return a == 1 ? c32_seccomp_prog(c, noset, b, d, 0)          /* seccomp: SET_MODE_FILTER takes a struct sock_fprog with a pointer; STRICT, GET_ACTION_AVAIL and GET_NOTIF_SIZES do not */
+                            : S(317, a, b, d, 0, 0, 0);
     case 356: return S(319, a, b, 0, 0, 0, 0);                             /* memfd_create */
     case 358: return execve_32x(c, noset, 1, a, b, d, e, f);               /* execveat */
     case 359: return c32_sock(c, noset, 1, a, b, d, 0, 0, 0);              /* the direct socket calls (kernel 4.3+) */

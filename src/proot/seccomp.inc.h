@@ -377,15 +377,16 @@ static long sc_listener_new(int *gfd, int *tfd) {
 }
 
 /* ---- the check done by gsys() for every guest syscall */
-static uint32_t sc_audit(void) { return 0xC000003Eu; }   /* AUDIT_ARCH_X86_64 */
+static uint32_t sc_audit(int a32) { return a32 ? 0x40000003u : 0xC000003Eu; }   /* AUDIT_ARCH_I386 for an int 0x80 guest, AUDIT_ARCH_X86_64 otherwise */
 /* RUN: let the call go on.  DONE: answer *val.  TRAP: SIGSYS with si_errno *val.  KILLT / KILLP: end the thread / process with signal *val. */
-static int sc_enter(uint64_t n, uint64_t ip, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, long *val) {
+static int sc_enter_a(int a32, uint64_t n, uint64_t ip, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, long *val) {
     if (core_sct.strict || sc_gstrict) {          /* mode 1: read, write, exit, sigreturn; anything else is SIGKILL */
         static const uint16_t ok[4] = { 0, 1, 60, 15 };   /* read, write, exit, rt_sigreturn */
-        for (int i = 0; i < 4; i++) if (n == ok[i]) return PEMU_SC_RUN;
+        static const uint16_t ok32[4] = { 3, 4, 1, 119 }; /* the i386 numbers: read, write, exit, sigreturn */
+        for (int i = 0; i < 4; i++) if (n == (a32 ? ok32[i] : ok[i])) return PEMU_SC_RUN;
         *val = SIGKILL; return PEMU_SC_KILLP;
     }
-    struct sc_data d = { (int32_t) n, sc_audit(), ip, { a0, a1, a2, a3, a4, a5 } };
+    struct sc_data d = { (int32_t) n, sc_audit(a32), ip, { a0, a1, a2, a3, a4, a5 } };
     const struct sc_node *win;
     uint32_t ret = sc_decide(&d, &win), data = ret & PEMU_SC_DATA;
     switch (ret & PEMU_SC_ACTION_FULL) {
@@ -398,13 +399,17 @@ static int sc_enter(uint64_t n, uint64_t ip, uint64_t a0, uint64_t a1, uint64_t 
     default: *val = SIGSYS; return PEMU_SC_KILLP;      /* KILL_PROCESS and every unknown action */
     }
 }
+static int sc_enter(uint64_t n, uint64_t ip, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, long *val) {
+    return sc_enter_a(0, n, ip, a0, a1, a2, a3, a4, a5, val);
+}
 /* the siginfo of a SECCOMP_RET_TRAP, written raw so that no libc version matters: si_call_addr, si_syscall, si_arch at 16 / 24 / 28 */
-static void sc_siginfo(siginfo_t *si, uint32_t data, uint64_t n, uint64_t ip) {
+static void sc_siginfo_a(int a32, siginfo_t *si, uint32_t data, uint64_t n, uint64_t ip) {
     uint8_t *p = (uint8_t *) si;
     memset(si, 0, sizeof *si);
     *(int32_t *) p = SIGSYS; *(int32_t *) (p + 4) = (int32_t) data; *(int32_t *) (p + 8) = 1 /*SYS_SECCOMP*/;
-    *(uint64_t *) (p + 16) = ip; *(int32_t *) (p + 24) = (int32_t) n; *(uint32_t *) (p + 28) = sc_audit();
+    *(uint64_t *) (p + 16) = ip; *(int32_t *) (p + 24) = (int32_t) n; *(uint32_t *) (p + 28) = sc_audit(a32);
 }
+static void sc_siginfo(siginfo_t *si, uint32_t data, uint64_t n, uint64_t ip) { sc_siginfo_a(0, si, data, n, ip); }
 /* the process ends by the signal, as a killed process does for its parent (the same way a fatal guest fault does) */
 static void sc_die(int sig, uint64_t n, uint64_t ip) {
     log_ev("guest-fault", n, "seccomp: syscall %llu at rip=%#llx is killed by the guest's filter (signal %d)", (unsigned long long) n, (unsigned long long) ip, sig);

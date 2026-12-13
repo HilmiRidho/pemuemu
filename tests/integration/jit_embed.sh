@@ -4,7 +4,7 @@
 # inplace: shl/shr/sar/rol/ror by an immediate and imul on pinned registers with the flags dead (tests/guests/jit_inplace_gen.py, ~23000 cases), one host instruction each.
 # pin: guest r8..r15 pinned to host registers: ~9000 generated cases (tests/guests/jit_pin_gen.py, needs python3) with every register live and different, native vs interpreter vs JIT.
 # JIT tests for translations that have no AArch64 hardware in the loop: the 66 0F 38 instructions (tests/guests/jit_sse4_*.c), imul / rol / ror with live flags (tests/guests/jit_alu.c)
-# cvttss2si / cvttsd2si (tests/guests/jit_cvt.c) pmuludq (tests/guests/jit_pmul.c) and packed float arithmetic (tests/guests/jit_pfp.c).
+# cvttss2si / cvttsd2si (tests/guests/jit_cvt.c), cvtpi2ps / cvt(t)ps2pi and the pd forms with an MMX register (tests/guests/mmx_cvt.c) pmuludq (tests/guests/jit_pmul.c) and packed float arithmetic (tests/guests/jit_pfp.c).
 # BMI1 / BMI2 (VEX), ADX, MOVBE, LZCNT / TZCNT, RDRAND / RDSEED (tests/guests/jit_bmi.c) AES-NI / PCLMULQDQ (tests/guests/jit_crypto.c) and the SHA extensions (tests/guests/jit_sha.c).
 # jrcxz / jecxz in every flag state and as a loop head, rdrand / rdseed behind a branch never taken (tests/guests/jit_jrcxz.c).
 # fldcw / fnstcw m16 in every addressing form, with the effect on rounding and precision and a faulting access (tests/guests/jit_fcw.c).
@@ -24,8 +24,8 @@ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
 $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
 rc=0
 export PEMU_X87_LEAN=1          # the bit-level x87 paths on (an aarch64 host runs them by default, an x86_64 host has them off): the x87 guest must give the FPU's results through them
-for g in sse4_reg sse4_mem alu muldiv ext cvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87; do
-    case $g in sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg|bmi) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; crypto) f=tests/guests/jit_$g.c; fl="-maes -mpclmul -msse4.2" ;; sha) f=tests/guests/jit_$g.c; fl="-msha -msse4.2" ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
+for g in sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87; do
+    case $g in mmxcvt) f=tests/guests/mmx_cvt.c; fl= ;; sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg|bmi) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; crypto) f=tests/guests/jit_$g.c; fl="-maes -mpclmul -msse4.2" ;; sha) f=tests/guests/jit_$g.c; fl="-msha -msse4.2" ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
     if [ $g = pin ]; then
         command -v python3 >/dev/null || { echo "jit_embed pin: python3 missing, skipping"; continue; }
         python3 tests/guests/jit_pin_gen.py > "$T/jit_pin.c"; f=$T/jit_pin.c; fl=-no-pie     # fixed addresses: pointers in registers print the same natively and emulated

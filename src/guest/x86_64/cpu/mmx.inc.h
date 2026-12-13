@@ -100,16 +100,25 @@ static int sse(CPU*c, I*in, int op) {
         if (m.ismem) memcpy((void*) m.ea, d, 16); else c->x[m.rm] = *d;
         break;
     case 0x2A: {
+        if (pf <= 1) {                                                                     /* cvtpi2ps xmm, mm/m64 (no prefix) / cvtpi2pd (66): two int32 from an MMX register or memory */
+            u64 q = m.ismem ? *(u64u*) m.ea : c->mm[m.rm & 7]; s32 lo = (s32) q, hi = (s32)(q >> 32);
+            if (pf == 0) { d->f[0] = (float) lo; d->f[1] = (float) hi; }                    /* the upper two floats are kept */
+            else { d->df[0] = (double) lo; d->df[1] = (double) hi; }
+            break; }
         u64 v = rdm(c, in, &m, in->w ? 8 : 4);
         if (pf == 3) d->f[0] = (float)(in->w ? (s64) v : (s64)(s32) v);
-        else if (pf == 2) d->df[0] = (double)(in->w ? (s64) v : (s64)(s32) v);
-        else return -1;
+        else d->df[0] = (double)(in->w ? (s64) v : (s64)(s32) v);
         break; }
     case 0x2C: case 0x2D: {
-        int sz = in->w ? 8 : 4;
-        if (pf == 3) { SRC(4); setr(c, m.reg, sz, 0, cvt_i((double) s->f[0], sz, op == 0x2C)); }
-        else if (pf == 2) { SRC(8); setr(c, m.reg, sz, 0, cvt_i(s->df[0], sz, op == 0x2C)); }
-        else return -1;
+        int sz = in->w ? 8 : 4, tr = op == 0x2C;
+        if (pf <= 1) {                                                                     /* cvt(t)ps2pi mm, xmm/m64 (no prefix) / cvt(t)pd2pi (66): two values to two int32 in an MMX register */
+            u64 lo, hi;
+            if (pf == 0) { SRC(8); lo = cvt_i((double) s->f[0], 4, tr); hi = cvt_i((double) s->f[1], 4, tr); }
+            else { SRC(16); lo = cvt_i(s->df[0], 4, tr); hi = cvt_i(s->df[1], 4, tr); }
+            c->mm[m.reg & 7] = (lo & 0xffffffffULL) | (hi << 32);
+            break; }
+        if (pf == 3) { SRC(4); setr(c, m.reg, sz, 0, cvt_i((double) s->f[0], sz, tr)); }
+        else { SRC(8); setr(c, m.reg, sz, 0, cvt_i(s->df[0], sz, tr)); }
         break; }
     case 0x2E: case 0x2F: {
         double a, b;

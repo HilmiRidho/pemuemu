@@ -174,6 +174,24 @@ int main(void) {
     { siginfo_t si; sc_siginfo(&si, 0x42, 102, 0xdeadbeef); uint8_t *p = (uint8_t *) &si;
       CHECK(*(int32_t *) p == SIGSYS && *(int32_t *) (p + 4) == 0x42 && *(int32_t *) (p + 8) == 1 && *(uint64_t *) (p + 16) == 0xdeadbeef && *(int32_t *) (p + 24) == 102 && *(uint32_t *) (p + 28) == 0xC000003Eu, "siginfo layout"); }
 
+    /* 11. an int 0x80 guest: the filter sees AUDIT_ARCH_I386 and the i386 numbers (getpid 20, getppid 64, read 3, write 4, exit 1, sigreturn 119) */
+    reset();
+    { struct core_bpf f[] = { LD_ARCH, JEQ(0x40000003u, 1, 0), RET(PEMU_SC_RET_KILL_PROCESS), LD_NR, JEQ(64, 0, 1), RET(PEMU_SC_RET_ERRNO | 13), RET(PEMU_SC_RET_ALLOW) };
+      core_sct.nnp = 1;
+      CHECK(install(f, ARRSZ(f), 0) == 0, "i386 filter refused");
+      CHECK(sc_enter_a(1, 64, 0x1000, 0, 0, 0, 0, 0, 0, &v) == PEMU_SC_DONE && v == -13, "i386 getppid (64) -> EACCES: %ld", v);
+      CHECK(sc_enter_a(1, 20, 0x1000, 0, 0, 0, 0, 0, 0, &v) == PEMU_SC_RUN, "i386 getpid (20) must run");
+      CHECK(sc_enter_a(0, 64, 0x1000, 0, 0, 0, 0, 0, 0, &v) == PEMU_SC_KILLP, "an x86_64 call against an i386-only filter must be killed");
+      CHECK(sc_enter(64, 0x1000, 0, 0, 0, 0, 0, 0, &v) == PEMU_SC_KILLP, "sc_enter is the x86_64 form"); }
+    reset(); core_sct.strict = 1;
+    { static const int ok32[] = { 3, 4, 1, 119 };
+      for (unsigned i = 0; i < ARRSZ(ok32); i++) CHECK(sc_enter_a(1, ok32[i], 0x1000, 0, 0, 0, 0, 0, 0, &v) == PEMU_SC_RUN, "strict mode, i386 call %d must run", ok32[i]);
+      CHECK(sc_enter_a(1, 20, 0x1000, 0, 0, 0, 0, 0, 0, &v) == PEMU_SC_KILLP && v == SIGKILL, "strict mode, i386 getpid must be SIGKILL");
+      CHECK(sc_enter_a(1, 0, 0x1000, 0, 0, 0, 0, 0, 0, &v) == PEMU_SC_KILLP, "strict mode: 0 is restart_syscall on i386, not read"); }
+    reset();
+    { siginfo_t si; sc_siginfo_a(1, &si, 0x42, 20, 0xdeadbeef); uint8_t *p = (uint8_t *) &si;
+      CHECK(*(int32_t *) (p + 24) == 20 && *(uint32_t *) (p + 28) == 0x40000003u, "i386 siginfo: syscall and arch"); }
+
     if (fails) { printf("test_seccomp: %d FAILED\n", fails); return 1; }
     printf("test_seccomp: ok\n");
     return 0;

@@ -199,21 +199,27 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
 #undef RET
 }
 
+/* the guest's own seccomp filter, on the guest's numbers and its architecture (a32: an int 0x80 call, i386 numbers; 0: x86_64).  1 = the call is answered
+ * (or fails) here, with *rv as its result (and *noset as the caller's flag for "do not store rax"); 0 = let it go on. */
+static int sc_gate(CPU*c, int*noset, int a32, u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *rv) {
+    long sv; int sk = sc_enter_a(a32, n, c->rip, a0, a1, a2, a3, a4, a5, &sv);
+    if (sk == PEMU_SC_DONE) { log_noted = 1; *rv = sv; return 1; }
+    if (sk == PEMU_SC_TRAP) {
+        if (gsa[SIGSYS].handler <= 1) sc_die(SIGSYS, n, c->rip);   /* forced: default action when there is no handler, even if blocked or ignored */
+        sc_siginfo_a(a32, &pinfo[SIGSYS], (uint32_t) sv, n, c->rip);
+        __atomic_or_fetch(PENDP(), 1ULL << SIGSYS, __ATOMIC_SEQ_CST);   /* delivered before the next instruction; rax still holds the syscall number, as on Linux */
+        *noset = 1; log_noted = 1; *rv = -EPERM; return 1;
+    }
+    if (sk == PEMU_SC_KILLT && g_is_thread) thread_exit(c);             /* does not return */
+    if (sk != PEMU_SC_RUN) sc_die((int) sv, n, c->rip);
+    return 0;
+}
 static long gsys(CPU*c, int*noset) {
     u64 n = c->r[RAX], a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], a3 = c->r[10], a4 = c->r[8], a5 = c->r[9];
     long r;
-    if (PEMU_SC_ACTIVE()) {                                                  /* the guest's own seccomp filter, on the guest's numbers, before anything else (proot/seccomp.inc.h) */
-        long sv; int sk = sc_enter(n, c->rip, a0, a1, a2, a3, a4, a5, &sv);
-        if (sk == PEMU_SC_DONE) { log_noted = 1; return sv; }
-        if (sk == PEMU_SC_TRAP) {
-            if (gsa[SIGSYS].handler <= 1) sc_die(SIGSYS, n, c->rip);   /* forced: default action when there is no handler, even if blocked or ignored */
-            sc_siginfo(&pinfo[SIGSYS], (uint32_t) sv, n, c->rip);
-            __atomic_or_fetch(PENDP(), 1ULL << SIGSYS, __ATOMIC_SEQ_CST);   /* delivered before the next instruction; rax still holds the syscall number, as on Linux */
-            *noset = 1; log_noted = 1; return -EPERM;
-        }
-        if (sk == PEMU_SC_KILLT && g_is_thread) thread_exit(c);             /* does not return */
-        if (sk != PEMU_SC_RUN) sc_die((int) sv, n, c->rip);
-    }
+    /* the guest's own seccomp filter, before anything else (proot/seccomp.inc.h).  An i386 guest was checked on its own numbers by compat32_gsys() already: what
+     * arrives here is the translation of that call, which the filter never saw on a real kernel */
+    if (PEMU_SC_ACTIVE() && !c->m32 && sc_gate(c, noset, 0, n, a0, a1, a2, a3, a4, a5, &r)) return r;
     if (sc_call(n, a0, a1, a2, a3, a4, &r)) return r;   /* prctl(NO_NEW_PRIVS / SECCOMP), seccomp() */
     return gsys_body(c, noset);
 }
