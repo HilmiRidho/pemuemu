@@ -2,7 +2,7 @@
  * Needs from guest/<arch>/linux/guest.inc.h (included before): GUEST_DESCRIPTION, GUEST_PLATFORM, GUEST_HWCAP, guest_install_tramp(), guest_cpu_start(sp, entry),
  * and from the Linux layer the objects `cpu`, run(), g_tramp; hsegv / hsys come from os/linux/signal.inc.h. */
 /* brk area, stack, argv / envp / auxv of a 32-bit process: the same layout as in main() with 4-byte words, all below 4 GiB. Does not return on success. */
-static int start32(const ElfInfo*prg, const ElfInfo*itp, u64 entry, const char*prog, const char*argv0, char**pav, int pac) {
+static int start32(const ElfInfo*prg, const ElfInfo*itp, u64 entry, const char*prog, const char*argv0, char**pav, int pac, int nojit) {
     u64 heap = low32_reserve(256UL << 20, 0), ssz = 8UL << 20, stk = low32_reserve(ssz, 0);
     if (!heap || !stk || host_mprotect((void*) heap, 256UL << 20, PROT_READ | PROT_WRITE) || host_mprotect((void*) stk, ssz, PROT_READ | PROT_WRITE)) {
         core_err("pemu: %s: no room below 4 GiB\n", prog); return 127; }
@@ -34,7 +34,17 @@ static int start32(const ElfInfo*prg, const ElfInfo*itp, u64 entry, const char*p
     for (int j = 0; j < na; j++) { w[k++] = (u32) aux[j][0]; w[k++] = (u32) aux[j][1]; }
     free(as); free(es);
     guest32_cpu_start(sp, entry);
-    run(&cpu);                                             /* interpreter only: the JIT translates 64-bit code */
+#ifdef HAVE_JIT
+    if (!nojit) {                                          /* the JIT translates i386 code too (g_j32: 32-bit decoding, address wrap and stack slots, docs/COMPAT32.md) */
+        if (!jcache_set) { const char *ce = getenv("PEMU_JIT_CACHE"); snprintf(core_jcache, sizeof core_jcache, "%s", ce && *ce ? ce : "-"); jcache_set = 1; }
+        jit_cache_dir(strcmp(core_jcache, "-") ? core_jcache : NULL);
+        g_j32 = 1;
+        if (jit_init() == 0) g_jit_on = 1; else g_j32 = 0;
+    }
+#else
+    (void) nojit;
+#endif
+    run(&cpu);
     return 0;
 }
 int main(int argc, char**argv) {
@@ -107,7 +117,7 @@ int main(int argc, char**argv) {
     struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = hsegv; sa.sa_flags = SA_SIGINFO | SA_NODEFER; sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
     { struct sigaction ss; memset(&ss, 0, sizeof ss); ss.sa_sigaction = hsys; ss.sa_flags = SA_SIGINFO; sigemptyset(&ss.sa_mask); sigaction(SIGSYS, &ss, NULL); }
-    if (prg.m32) return start32(&prg, &itp, entry, prog, argv0, pav, pac);
+    if (prg.m32) return start32(&prg, &itp, entry, prog, argv0, pav, pac, nojit);
     brk_end = (u64) host_mmap(NULL, 1ULL << 30, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     brk_base = brk_cur = brk_end; brk_end += 1ULL << 30;
     g_tramp = (u64) host_mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

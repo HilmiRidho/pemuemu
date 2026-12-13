@@ -11,7 +11,7 @@ Supported (guest = the programs you run, host = the machine you run them on):
 | x86_64 | aarch64 (Termux, Android, arm64 Linux) | interpreter + JIT |
 | x86_64 | x86_64 (Debian, Ubuntu, ...) | interpreter only |
 
-Static i386 programs also run, with signals, threads, sockets and most system calls (experimental, interpreter only so slow: [docs/COMPAT32.md](docs/COMPAT32.md)).
+Static i386 programs also run, with signals, threads, sockets and most system calls (experimental, JIT on aarch64 hosts, interpreter on x86_64: [docs/COMPAT32.md](docs/COMPAT32.md)).
 
 ## Install
 

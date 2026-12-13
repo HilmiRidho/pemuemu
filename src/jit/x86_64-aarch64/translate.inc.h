@@ -126,7 +126,7 @@ static void jtranslate_one(u64 pc) {                      /* the caller is not a
         else if (ji[i].sz >= 4) ji[i].fuse = 2;                       /* the exits that may read the flags rebuild them (fl_mat) */
         if (ji[i].fuse == 1 && ji[i].sz < 4 && c->t >= 2 && c->t <= 7) ji[i].fn = 1;      /* b, ae, e, ne, be, a: Z and C only */
     }
-    if (!g_jmt && pin(RSP) >= 0)                                      /* consecutive push / pop of pinned registers (function prologues and epilogues): one stp / ldp for two */
+    if (!g_jmt && !g_j32 && pin(RSP) >= 0)                            /* consecutive push / pop of pinned registers (function prologues and epilogues): one stp / ldp for two */
         for (int i = 0; i + 1 < n; i++) {
             JI *a = &ji[i], *b = &ji[i + 1];
             if (a->op != b->op || (a->op != JO_PUSH && a->op != JO_POP) || a->at != OT_REG || b->at != OT_REG) continue;
@@ -212,16 +212,17 @@ static void jit_dispatch(CPU *c) {
         if (c->patch == 1) {                                  /* the block ended with an instruction the translator does not handle: interpret it here */
             c->patch = 0;
             if (__builtin_expect(g_jstats, 0)) { jdyn[jfb_idx((const u8*) pc)]++; jdynv[jfb_key((const u8*) pc)]++; JST3(jdyn3, pc); jst_dyn++; }
-            if (((const u8*) pc)[0] == 0x0F && ((const u8*) pc)[1] == 0x05) {   /* syscall: what step() does for it, without decoding the instruction again */
+            if (!c->m32 && ((const u8*) pc)[0] == 0x0F && ((const u8*) pc)[1] == 0x05) {   /* syscall: what step() does for it, without decoding the instruction again */
                 c->rip = pc + 2; c->r[RCX] = c->rip; c->r[11] = RF(c); g_os->syscall(c); return;
             }
-            step(c); return;
+            if (c->m32) step32(c); else step(c);
+            return;
         }
         jreg_enter(t, c);
         u32 *code = jfind(pc);
         if (!code) {
             jreg_leave(t);
-            if ((pc & 0xfff) > 4096 - 16 || jit_is_rwx(pc)) { c->patch = 0; step(c); return; }     /* interpret: see header comment */
+            if ((pc & 0xfff) > 4096 - 16 || jit_is_rwx(pc)) { c->patch = 0; if (c->m32) step32(c); else step(c); return; }     /* interpret: see header comment */
             jtranslate(pc);
             continue;
         }

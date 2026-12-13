@@ -40,7 +40,7 @@ static void jfb_keyname(unsigned k, char *out) {
 }
 static void jh_step(CPU *c) {
     if (__builtin_expect(g_jstats, 0)) { jdyn[jfb_idx((const u8*) c->rip)]++; jdynv[jfb_key((const u8*) c->rip)]++; JST3(jdyn3, c->rip); jst_dyn++; }
-    step(c);
+    if (c->m32) step32(c); else step(c);
 }
 
 /* condition helper: after an interpreter fallback the flags live in memory, so jcc/setcc/cmov evaluate them with this
@@ -77,11 +77,17 @@ static u64 jh_cvttf(u64 bits, u64 fl) {                          /* cvttss2si / 
 enum { LZ_CFX = 64, LZ_ZFX };
 /* cpuid / rdtsc / xgetbv / rdtscp (k = JI.t) and the string instructions (a = kind | size << 4 | rep << 8 | repne << 9): the helper works on the CPU struct */
 static void jh_sysi(CPU *c, u64 k) {
-    if (k == 0) cpuid(c);
+    if (k == 0) {
+        u32 leaf = (u32) c->r[RAX]; cpuid(c);
+        if (c->m32 && leaf == 0x80000001u) { c->r[RDX] &= ~(u64)((1u << 11) | (1u << 29)); c->r[RCX] &= ~1ULL; }      /* an i386 process sees no syscall / long mode (as the interpreter) */
+    }
     else if (k == 2) { c->r[RAX] = 3; c->r[RDX] = 0; }                    /* XCR0 = x87 | SSE (see the interpreter) */
     else { u64 t = tsc_now(); c->r[RAX] = (u32) t; c->r[RDX] = t >> 32; if (k == 3) c->r[RCX] = 0; }
 }
-static void jh_str(CPU *c, u64 a) { str_op(c, (int)(a & 15), (int)((a >> 4) & 15), (int)((a >> 8) & 1), (int)((a >> 9) & 1)); }
+static void jh_str(CPU *c, u64 a) {
+    str_op(c, (int)(a & 15), (int)((a >> 4) & 15), (int)((a >> 8) & 1), (int)((a >> 9) & 1));
+    if (c->m32) { c->r[RSI] = (u32) c->r[RSI]; c->r[RDI] = (u32) c->r[RDI]; }     /* as the interpreter does for i386 */
+}
 /* rol / ror of an 8 or 16 bit operand with the flags wanted: jh_rotn returns the result (bits 0-15), CF (bit 32), OF (bit 33) and "flags changed" (bit 34; a count
  * of 0 mod 32 leaves them alone); jh_rotf writes CF / OF after the store, so that a faulting store leaves the flags as they were */
 static u64 jh_rotn(u64 v, u64 n, u64 ts) {
@@ -128,6 +134,7 @@ static void jh_hci(CPU *c, u64 ip, u64 pk) {
     int cls = (int)(pk & 15), rex = (int)((pk >> 16) & 255), seg = (int)((pk >> 24) & 3), op = (int)((pk >> 40) & 255); u32 pf = (u32)((pk >> 8) & 255);
     if (__builtin_expect(g_jstats, 0)) __atomic_fetch_add(&jst_hci[(pf & 7) << 11 | (cls & 7) << 8 | (op & 255)], 1, __ATOMIC_RELAXED);
     I in; memset(&in, 0, sizeof in);
+    in.m32 = c->m32;
     in.rex = rex; in.w = (rex >> 3) & 1; in.p66 = pf & 1; in.rep = (pf >> 1) & 1; in.repne = (pf >> 2) & 1; in.addr32 = (pf >> 3) & 1; in.lock = (pf >> 4) & 1;
     in.seg = seg == 1 ? c->fs : seg == 2 ? c->gs : 0; in.ip = (u8*) ip + ((pk >> 32) & 255); c->rip = ip;
     switch (cls) {
@@ -208,7 +215,50 @@ static void a_jcond_to(int cc, u32 *target) {                   /* backward (or 
     if (!(cc & JCB)) { E(0x54000000u | ((u32)(target - jcur) & 0x7ffff) << 5 | (u32) cc); return; }
     E(((cc & 64) ? 0x80000000u : 0u) | ((cc & 32) ? 0x35000000u : 0x34000000u) | ((u32)(target - jcur) & 0x7ffff) << 5 | (u32)(cc & 31));
 }
+static void a_addsh32(int rd, int rn, int rm, int lsl) { E(0x0B000000u | (u32) rm << 16 | (u32) lsl << 10 | (u32) rn << 5 | (u32) rd); }     /* add wd, wn, wm, lsl #n */
+static void a_addi32s(int sub, int rd, int rn, u32 imm12, int sh12) { E(0x11000000u | (sub ? 0x40000000u : 0) | (u32) sh12 << 22 | (imm12 & 0xfff) << 10 | (u32) rn << 5 | (u32) rd); }
+/* i386 (g_j32): the same, with the address arithmetic of a 32-bit process. base + index << scale + displacement wraps at 2^32 (a negative index is 0xFFFFFFFF.. in its
+ * register: with 64-bit adds [ebx + ecx*4] would leave the 32-bit space), and so does the segment base added to it (%gs:(%eax) with a negative TLS offset). A bare
+ * disp32 is an unsigned absolute address (the decoder keeps it zero-extended). Every register holds a zero-extended 32-bit value, so a base plus a small signed
+ * displacement needs no wrap of its own: it is the same 64-bit sum unless the address is really outside the 32-bit space, where the guest faults either way. */
+static void j_ea32(const JI *j, int sz, int ui, int *rb, int *roff) {
+    u32 d = (u32) j->disp; s32 sd = (s32) d;
+    int rbase = -1, ridx = -1, cur, lg = sz == 1 ? 0 : sz == 2 ? 1 : sz == 4 ? 2 : 3;
+    if (j->base < 0 && j->index < 0) {
+        if (!j->seg) {
+            u64 lo = d & 0xfff;
+            if (ui && (lo < 256 || !(lo & (u64)(sz - 1)))) { a_movia(12, (u64) d & ~0xfffULL); *rb = 12; *roff = lo < 256 ? (int) lo : (int)(JEA_UI | lo); return; }
+            a_movia(12, (u64) d); *rb = 12; *roff = 0; return;
+        }
+        c_ld(12, j->seg == 1 ? OFF_FS : OFF_GS); cur = 12;
+    } else {
+        if (j->base >= 0) { int h = pin(j->base); if (h >= 0) rbase = h; else { c_ld(12, OFF_R(j->base)); rbase = 12; } }
+        if (j->index >= 0) { int h = pin(j->index); if (h >= 0) ridx = h; else { c_ld(16, OFF_R(j->index)); ridx = 16; } }
+        if (rbase >= 0 && ridx >= 0) { a_addsh32(12, rbase, ridx, j->scale); cur = 12; }
+        else if (rbase >= 0) cur = rbase;
+        else { a_lsl(0, 12, ridx, j->scale); cur = 12; }
+        if (j->seg) { c_ld(16, j->seg == 1 ? OFF_FS : OFF_GS); a_addsh32(12, cur, 16, 0); cur = 12; }
+    }
+    if (sd >= -256 && sd <= 255) { *rb = cur; *roff = sd; return; }
+    if (ui && sd > 0) {
+        s64 hi = sd >> 12, lo = sd & 0xfff;
+        if (sd < ((s64) 4096 << lg) && !(sd & (sz - 1))) { *rb = cur; *roff = (int)(JEA_UI | (u32) sd); return; }
+        if (hi < 4096 && !(lo & (sz - 1))) { a_addi32s(0, 12, cur, (u32) hi, 1); *rb = 12; *roff = lo ? (int)(JEA_UI | (u32) lo) : 0; return; }
+    }
+    if (sd > 0 && sd < (1 << 24)) {
+        if (sd & 0xfff) { a_addi32s(0, 12, cur, (u32) sd & 0xfff, 0); cur = 12; }
+        if (sd >> 12) { a_addi32s(0, 12, cur, (u32)(sd >> 12), 1); cur = 12; }
+    }
+    else if (sd < 0 && sd > -(1 << 24)) {
+        u32 mm = (u32) -sd;
+        if (mm & 0xfff) { a_addi32s(1, 12, cur, mm & 0xfff, 0); cur = 12; }
+        if (mm >> 12) { a_addi32s(1, 12, cur, mm >> 12, 1); cur = 12; }
+    }
+    else { a_movi(16, (u64) d); a_addsub(0, 0, 0, 12, cur, 16); cur = 12; }
+    *rb = cur; *roff = 0;
+}
 static void j_ea_g(const JI *j, int sz, int ui, int *rb, int *roff) {
+    if (g_j32) { j_ea32(j, sz, ui, rb, roff); return; }
     s64 d = j->disp;
     int rbase = -1, ridx = -1, cur, lg = sz == 1 ? 0 : sz == 2 ? 1 : sz == 4 ? 2 : 3;
     if (j->base < 0 && j->index < 0) {
@@ -251,7 +301,7 @@ static void j_ea(const JI *j, int *rb, int *roff) { j_ea_g(j, 1, 0, rb, roff); }
  * comes back as a register-offset address (JEA_RO, see m_ld) and costs no instruction of its own; a displacement that fits an unsigned scaled immediate (JEA_UI) costs no add.
  * Both only while the guest has one thread. Everything else is j_ea. */
 static void j_ea_x(const JI *j, int sz, int *rb, int *roff) {
-    if (!g_jmt && !j->seg && !j->a32 && j->base >= 0 && j->index >= 0 && j->disp == 0) {
+    if (!g_j32 && !g_jmt && !j->seg && !j->a32 && j->base >= 0 && j->index >= 0 && j->disp == 0) {
         int b = pin(j->base), i = pin(j->index), lg = sz == 1 ? 0 : sz == 2 ? 1 : sz == 4 ? 2 : 3;
         if (b >= 0 && i >= 0 && (j->scale == 0 || j->scale == lg)) { *rb = b; *roff = JEA_RO | i << 4 | (j->scale ? 1 : 0); return; }
     }
@@ -267,23 +317,21 @@ static void j_opld(int rt, const JI *j, int which, int sz, int rb, int off) {
 static void j_opst(int rt, const JI *j, int sz, int rb, int off) {
     if (j->at == OT_REG) g_st(rt, j->ar, sz, j->rex); else m_st(sz, rt, rb, off);
 }
-static void j_push(int rv) {                                    /* the store comes first: a fault leaves rsp unchanged */
-    int hs = pin(RSP);
-    if (hs >= 0 && !g_jmt && rv != hs) { a_ldst_pre(3, 0, rv, hs, -8); return; }      /* str rv, [rsp, #-8]!: one instruction, and a faulting store does not write the base back */
-    if (hs >= 0) { m_st(8, rv, hs, -8); a_addi(1, hs, hs, 8, 0); return; }
-    c_ld(1, OFF_R(RSP)); a_addi(1, 1, 1, 8, 0); m_st(8, rv, 1, 0); c_st(1, OFF_R(RSP));
+static void j_push(int rv) {                                    /* the store comes first: a fault leaves rsp unchanged. i386: a 4-byte slot (the low half of rv) */
+    int hs = pin(RSP), sl = g_j32 ? 4 : 8;
+    if (hs >= 0 && !g_jmt && rv != hs) { a_ldst_pre(g_j32 ? 2 : 3, 0, rv, hs, -sl); return; }      /* str rv, [rsp, #-8]!: one instruction, and a faulting store does not write the base back */
+    if (hs >= 0) { m_st(sl, rv, hs, -sl); a_addi(1, hs, hs, (u32) sl, 0); return; }
+    c_ld(1, OFF_R(RSP)); a_addi(1, 1, 1, (u32) sl, 0); m_st(sl, rv, 1, 0); c_st(1, OFF_R(RSP));
 }
 static void j_pop(int rv) {
-    int hs = pin(RSP);
-    if (hs >= 0 && !g_jmt && rv != hs) { a_ldst_post(3, 1, rv, hs, 8); return; }      /* ldr rv, [rsp], #8 */
-    if (hs >= 0) { m_ld(8, 0, 0, rv, hs, 0); a_addi(0, hs, hs, 8, 0); return; }
-    c_ld(1, OFF_R(RSP)); m_ld(8, 0, 0, rv, 1, 0); a_addi(0, 1, 1, 8, 0); c_st(1, OFF_R(RSP));
+    int hs = pin(RSP), sl = g_j32 ? 4 : 8;
+    if (hs >= 0 && !g_jmt && rv != hs) { a_ldst_post(g_j32 ? 2 : 3, 1, rv, hs, sl); return; }      /* ldr rv, [rsp], #8 */
+    if (hs >= 0) { m_ld(sl, 0, 0, rv, hs, 0); a_addi(0, hs, hs, (u32) sl, 0); return; }
+    c_ld(1, OFF_R(RSP)); m_ld(sl, 0, 0, rv, 1, 0); a_addi(0, 1, 1, (u32) sl, 0); c_st(1, OFF_R(RSP));
 }
 
 /* lea: the address is built straight into the destination, and for a 32-bit result (operand size 4: the low half of the sum, zero-extended) with w-form instructions, so that
  * the "add; mov w, w" pair is one instruction. Segment overrides do not occur (the decoder drops them). Returns 0 only for a displacement it does not handle. */
-static void a_addsh32(int rd, int rn, int rm, int lsl) { E(0x0B000000u | (u32) rm << 16 | (u32) lsl << 10 | (u32) rn << 5 | (u32) rd); }     /* add wd, wn, wm, lsl #n */
-static void a_addi32s(int sub, int rd, int rn, u32 imm12, int sh12) { E(0x11000000u | (sub ? 0x40000000u : 0) | (u32) sh12 << 22 | (imm12 & 0xfff) << 10 | (u32) rn << 5 | (u32) rd); }
 static int j_lea_fast(const JI *j, int t) {
     int w = j->sz == 4 || j->a32, rbase = -1, ridx = -1, cur;
     s64 d = j->disp;
@@ -356,7 +404,7 @@ static JStub jstub[2 * JMAXI]; static int jnstub;
  * a ret ubfx + add + ldp + cmp; there is no counter to restore after a miss, and longjmp / setjmp, calls that are not inline and a stack that is switched all just miss
  * (the guest return address is always compared) instead of shifting every ret below them. Used only while guest rsp is pinned. */
 static inline int jrsb_sp(void) { return (g_jopt & JOPT_RSB) ? pin(RSP) : -1; }
-static void jrsb_slot(int hs) { a_bfm(1, 0, 3, hs, 4, 3 + RSB_BITS); a_addsh(3, RCPU, 3, 4); }     /* x3 = &rsb[(rsp >> 4) & (RSB_N - 1)] */
+static void jrsb_slot(int hs) { if (g_j32) a_bfm(1, 0, 3, hs, 2, 1 + RSB_BITS); else a_bfm(1, 0, 3, hs, 4, 3 + RSB_BITS); a_addsh(3, RCPU, 3, 4); }      /* i386: (rsp >> 2): the slots are 4 bytes apart */     /* x3 = &rsb[(rsp >> 4) & (RSB_N - 1)] */
 static void jx_ret(int slot3) {                         /* guest return address in x0; slot3: x3 already holds the slot (taken before rsp was popped) */
     if (!(g_jopt & JOPT_RSB)) { jx_indirect(); return; }
     /* A hit returns at once without polling: every loop has a backward branch or an indirect jump, which poll, and a pending signal is seen there. A miss goes through jx_indirect, which polls. */
@@ -788,9 +836,9 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         if (j->pr == 2) break;                           /* done by the stp of the push before it */
         fl_flush(j->lvb);
         if (j->pr == 1) { int a = j_preg(j, 0, 8), b = j_preg(j + 1, 0, 8); E(0xA9800000u | (u32)(-2 & 0x7f) << 15 | (u32) a << 10 | (u32) pin(RSP) << 5 | (u32) b); break; }   /* push a; push b = stp b, a, [rsp, #-16]! (a faulting store does not write rsp back) */
-        if (j->at == OT_REG && j_preg(j, 0, 8) >= 0) { j_push(j_preg(j, 0, 8)); break; }      /* a pinned register is stored as it is */
-        if (j->at == OT_REG) g_ld(0, j->ar, 8, 0);
-        else if (j->at == OT_MEM) { j_ea_x(j, 8, &rb, &off); m_ld(8, 0, 0, 0, rb, off); }      /* push m64: the address is computed before rsp moves */
+        if (j->at == OT_REG && j_preg(j, 0, j->sz) >= 0) { j_push(j_preg(j, 0, j->sz)); break; }      /* a pinned register is stored as it is */
+        if (j->at == OT_REG) g_ld(0, j->ar, j->sz, 0);
+        else if (j->at == OT_MEM) { j_ea_x(j, j->sz, &rb, &off); m_ld(j->sz, 0, 0, 0, rb, off); }      /* push m64: the address is computed before rsp moves */
         else a_movi(0, j->imm);
         j_push(0); break;
     case JO_XCHGA: g_ld(0, RAX, sz, 0); g_ld(1, j->ar, sz, 0); g_st(1, RAX, sz, 0); g_st(0, j->ar, sz, 0); break;
@@ -806,17 +854,17 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         if (j->pr == 1) { E(0xA8C00000u | 2u << 15 | (u32) j_preg(j + 1, 0, 8) << 10 | (u32) pin(RSP) << 5 | (u32) j_preg(j, 0, 8)); break; }       /* pop a; pop b = ldp a, b, [rsp], #16 */
         if (j->at == OT_MEM) {                           /* pop m64: load [rsp], store to the address, then move rsp (a fault in either access leaves rsp unchanged) */
             int hs = pin(RSP);
-            if (hs >= 0) m_ld(8, 0, 0, 0, hs, 0); else { c_ld(1, OFF_R(RSP)); m_ld(8, 0, 0, 0, 1, 0); }
-            j_ea_x(j, 8, &rb, &off); m_st(8, 0, rb, off);
-            if (hs >= 0) a_addi(0, hs, hs, 8, 0); else { c_ld(1, OFF_R(RSP)); a_addi(0, 1, 1, 8, 0); c_st(1, OFF_R(RSP)); }
+            if (hs >= 0) m_ld(j->sz, 0, 0, 0, hs, 0); else { c_ld(1, OFF_R(RSP)); m_ld(j->sz, 0, 0, 0, 1, 0); }
+            j_ea_x(j, j->sz, &rb, &off); m_st(j->sz, 0, rb, off);
+            if (hs >= 0) a_addi(0, hs, hs, j->sz, 0); else { c_ld(1, OFF_R(RSP)); a_addi(0, 1, 1, j->sz, 0); c_st(1, OFF_R(RSP)); }
             break;
         }
-        if (j->ar != RSP && j_preg(j, 0, 8) >= 0 && pin(RSP) >= 0) { j_pop(j_preg(j, 0, 8)); break; }       /* load straight into the pinned register */
-        j_pop(0); g_st(0, j->ar, 8, 0); break;
+        if (j->ar != RSP && j_preg(j, 0, j->sz) >= 0 && pin(RSP) >= 0) { j_pop(j_preg(j, 0, j->sz)); break; }       /* load straight into the pinned register */
+        j_pop(0); g_st(0, j->ar, j->sz, 0); break;
     case JO_LEAVE:
         fl_flush(j->lvb);
-        if (pin(RBP) >= 0) { m_ld(8, 0, 0, 2, pin(RBP), 0); a_addi(0, pin(RSP), pin(RBP), 8, 0); a_mov(pin(RBP), 2); break; }
-        c_ld(0, OFF_R(RBP)); m_ld(8, 0, 0, 2, 0, 0); a_addi(0, 0, 0, 8, 0); c_st(0, OFF_R(RSP)); c_st(2, OFF_R(RBP)); break;
+        if (pin(RBP) >= 0) { m_ld(g_j32 ? 4 : 8, 0, 0, 2, pin(RBP), 0); a_addi(0, pin(RSP), pin(RBP), g_j32 ? 4 : 8, 0); a_mov(pin(RBP), 2); break; }
+        c_ld(0, OFF_R(RBP)); m_ld(g_j32 ? 4 : 8, 0, 0, 2, 0, 0); a_addi(0, 0, 0, g_j32 ? 4 : 8, 0); c_st(0, OFF_R(RSP)); c_st(2, OFF_R(RBP)); break;
     case JO_CWDE:
         if (sz == 8) { g_ld(0, RAX, 4, 0); a_sxtw(0, 0); g_st(0, RAX, 8, 0); }
         else if (sz == 4) { g_ld(0, RAX, 2, 0); a_sxth(0, 0, 0); g_st(0, RAX, 4, 0); }
@@ -1536,12 +1584,12 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
             if (j->imm) { a_movi(2, j->imm); a_addsh(hs, hs, 2, 0); }
             jx_ret(sl); return 1;
         }
-        c_ld(1, OFF_R(RSP)); m_ld(8, 0, 0, 0, 1, 0); a_addi(0, 1, 1, 8, 0);
+        c_ld(1, OFF_R(RSP)); m_ld(g_j32 ? 4 : 8, 0, 0, 0, 1, 0); a_addi(0, 1, 1, g_j32 ? 4 : 8, 0);
         if (j->imm) { a_movi(2, j->imm); a_addsh(1, 1, 2, 0); }
         c_st(1, OFF_R(RSP)); jx_ret(0); return 1;
     case JO_JMPI: case JO_CALLI:
         fl_flush(j->lvb);
-        if (j->at == OT_MEM) { j_ea_x(j, 8, &rb, &off); m_ld(8, 0, 0, 0, rb, off); } else g_ld(0, j->ar, 8, 0);
+        if (j->at == OT_MEM) { j_ea_x(j, j->sz, &rb, &off); m_ld(j->sz, 0, 0, 0, rb, off); } else g_ld(0, j->ar, j->sz, 0);
         if (j->op == JO_CALLI) { a_movia(4, j->imm); j_push(4); }      /* x4 stays the return address for the shadow stack push below */
         if (!j->cnt) { jx_indirect(); return 1; }
         {                                                /* indirect call: inline cache hit = blr, miss = leave through an out-of-line exit */

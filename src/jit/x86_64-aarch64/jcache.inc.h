@@ -80,7 +80,7 @@ static u64 jc_page_hash(u64 pg) {
     return h;
 }
 static u64 jc_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (u64) ts.tv_sec * 1000000000ULL + (u64) ts.tv_nsec; }
-static inline u32 jc_flags(void) { return (u32) g_jmt | (u32) g_jacq << 1 | (u32) g_jrcpc << 3; }
+static inline u32 jc_flags(void) { return (u32) g_jmt | (u32) g_jacq << 1 | (u32) g_jrcpc << 3 | (u32) g_j32 << 4; }
 static inline const u32 *jc_code(const JCRec *r) { return (const u32*) (r + 1); }
 static inline const JRel *jc_rels(const JCRec *r) { return (const JRel*) ((const u8*) (r + 1) + (((size_t) r->nw * 4 + 7) & ~7ULL)); }
 static inline const JCMap *jc_maps(const JCRec *r) { return (const JCMap*) (jc_rels(r) + r->nrel); }

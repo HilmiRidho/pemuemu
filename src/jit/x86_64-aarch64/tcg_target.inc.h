@@ -107,6 +107,7 @@ static volatile int g_jstop;
 static volatile u32 g_jgen;
 static int g_jacq;                                             /* JOPT_ACQ is on and the host has no FEAT_LRCPC2: 1 = ldar/stlr, 2 = ldapr/stlr (HWCAP_LRCPC) for aligned integer accesses */
 static int g_jrcpc;                                            /* JOPT_RCPC is on and the host has FEAT_LRCPC2 (HWCAP_ILRCPC) */
+static int g_j32;                                              /* the guest is an i386 process (docs/COMPAT32.md): 32-bit decoding, 4-byte stack slots, 32-bit address wrap; set once before jit_init() */
 static int g_jmt;                                              /* the guest has more than one thread: translated code carries x86 memory-ordering barriers */
 static u32 *jt_start; static u64 jt_pc;                        /* block being translated (visible to its own chained exits only) */
 static unsigned long long jst_blocks, jst_flush, jst_chain, jst_ins, jst_words;
