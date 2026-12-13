@@ -2,7 +2,7 @@
 /* ------------------------------------------------------------ decoder (static, no guest state) */
 enum { OT_NONE, OT_REG, OT_MEM, OT_IMM };
 enum { JO_FB, JO_FBT, JO_NOP, JO_MOV, JO_MOVX, JO_LEA, JO_PUSH, JO_POP, JO_ALU, JO_NOT, JO_NEG, JO_SHIFT, JO_IMUL,
-       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_JRCXZ };
+       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_MOVFS, JO_MOVTS, JO_PUSHSR, JO_POPSR, JO_CX, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_JRCXZ, JO_IRET };
 /* JO_VEX kinds (JI.t): the BMI1 / BMI2 general-register instructions behind a C4 prefix. The ones that write flags come first. */
 enum { VX_ANDN, VX_BLSR, VX_BLSMSK, VX_BLSI, VX_BZHI, VX_SHLX, VX_SARX, VX_SHRX, VX_RORX, VX_MULX, VX_PDEP, VX_PEXT };
 typedef struct {
@@ -146,6 +146,8 @@ static int jfb_bydesign(const u8 *q) {
     if (g_j32 && *q == 0xCD) return 1;                                                                      /* int n: int 0x80 is the system call */
     if (*q == 0x0F) {
         if (q[1] == 0xC7 && (q[2] >> 6) == 3 && ((q[2] >> 3) & 7) >= 6) return 1;                /* rdrand / rdseed: rare and cold, left to the interpreter on purpose (not logged as a jit-fallback) */
+        if (q[1] == 0xC7 && (q[2] >> 6) != 3 && ((q[2] >> 3) & 7) >= 3 && ((q[2] >> 3) & 7) <= 5) return 1;   /* xrstors / xsavec / xsaves: no XSAVE in CPUID (cpu.inc.h), the code that has them is guarded by that check; the static scan still sees it */
+        if (q[1] == 0x06 || q[1] == 0x07 || q[1] == 0x08 || q[1] == 0x09 || (q[1] >= 0x20 && q[1] <= 0x23) || q[1] == 0x30 || q[1] == 0x32 || q[1] == 0x33) return 1;   /* privileged: #GP -> SIGSEGV */
         return q[1] == 0x05 || q[1] == 0x0B || q[1] == 0xB9 || q[1] == 0xFF;       /* syscall, ud2, ud1, ud0 */
     }
     return *q == 0xF4 || *q == 0xCC || *q == 0xC4 || *q == 0xC5 || *q == 0x62 || *q == 0xCF || (*q >= 0xE4 && *q <= 0xE7) || (*q >= 0xEC && *q <= 0xEF) || *q == 0xFA || *q == 0xFB;
@@ -385,11 +387,21 @@ static int jdecode(JI *j, u64 ip) {
         break; }
     case 0x8C: {                                                                                           /* mov r/m16, Sreg: constant selectors (same table as the interpreter); Wine's syscall dispatcher stores cs / ss this way */
         static const u16 sel[6] = { 0 /*es*/, 0x33 /*cs*/, 0x2b /*ss*/, 0 /*ds*/, 0 /*fs*/, 0 /*gs*/ };
-        if (lock || m32) FB();                                                                              /* (i386: the selectors are c->sel) */
+        if (lock) FB();
+        if (m32) {                                                                                          /* i386: the selectors are c->sel (JO_MOVFS) */
+            if (!(g_jopt & JOPT_HC)) FB();
+            jmodrm(&p, j, &m, 0); if (BADM(m) || (m.reg & 7) > 5) FB();
+            j->op = JO_MOVFS; j->t = (u8)(m.reg & 7); j->sz = m.ismem ? 2 : (u8) opsz; SETRM(m, 0); break;
+        }
         jmodrm(&p, j, &m, 0); if (BADM(m) || (m.reg & 7) > 5) FB();
         j->op = JO_MOV; j->sz = m.ismem ? 2 : (u8) opsz; SETRM(m, 0); j->bt = OT_IMM; j->imm = sel[m.reg & 7]; break; }      /* a register destination is zero-extended to the operand size, as in the interpreter */
     case 0x8E: {                                                                                           /* mov Sreg, r/m16: flat model, the value is ignored (fs/gs bases come from arch_prctl); Wine reloads %fs on every system call */
-        if (lock || m32) FB();                                                                              /* (i386: a selector loads a base, load_sreg32) */
+        if (lock) FB();
+        if (m32) {                                                                                          /* i386: a selector loads a base (load_sreg32, JO_MOVTS) */
+            if (!(g_jopt & JOPT_HC)) FB();
+            jmodrm(&p, j, &m, 0); if (BADM(m) || (m.reg & 7) == 1 || (m.reg & 7) > 5) FB();
+            j->op = JO_MOVTS; j->t = (u8)(m.reg & 7); j->sz = 2; SETRM(m, 1); break;
+        }
         jmodrm(&p, j, &m, 0); if (BADM(m) || (m.reg & 7) == 1 || (m.reg & 7) > 5) FB();                    /* cs cannot be loaded */
         if (!m.ismem) { j->op = JO_NOP; break; }
         j->op = JO_LDD; j->sz = 2; SETRM(m, 1); break; }                                                  /* the memory source is still read: a bad address faults */
@@ -398,8 +410,18 @@ static int jdecode(JI *j, u64 ip) {
         jmodrm(&p, j, &m, 0); if (BADM(m) || (m.reg & 7)) FB();
         if (m.ismem && j->base == RSP) FB();                                                               /* the address is formed with rsp already moved up by 8: interpreter */
         j->op = JO_POP; j->sz = slot; SETRM(m, 0); break;
-    case 0x9C: if (m32 || lock || p66 || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_PUSHF; j->fr = 1; break;      /* pushf: reads every flag (the lazy state is flushed first) */
-    case 0x9D: if (m32 || lock || p66 || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_POPF; j->fw = 1; break;      /* popf: writes every flag the interpreter models */
+    case 0x9C: if (lock || (p66 && !m32) || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_PUSHF; j->sz = m32 && p66 ? 2 : slot; j->fr = 1; break;      /* pushf: reads every flag (the lazy state is flushed first); i386: 4-byte slot, 2 with 0x66 */
+    case 0x9D: if (lock || (p66 && !m32) || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_POPF; j->sz = m32 && p66 ? 2 : slot; j->fw = 1; break;      /* popf: writes every flag the interpreter models */
+    case 0x06: case 0x0E: case 0x16: case 0x1E:                                                            /* i386: push es / cs / ss / ds (the selector is c->sel) */
+        if (!m32 || lock || !(g_jopt & JOPT_HC)) FB();
+        j->op = JO_PUSHSR; j->t = (u8)(op >> 3); j->sz = (u8) opsz; break;
+    case 0x07: case 0x17: case 0x1F:                                                                       /* i386: pop es / ss / ds (a selector that would raise #GP is left to the interpreter) */
+        if (!m32 || lock || !(g_jopt & JOPT_HC)) FB();
+        j->op = JO_POPSR; j->t = (u8)(op >> 3); j->sz = (u8) opsz; break;
+    case 0xCF:                                                                                             /* iret / iretd / iretw (i386), iretq (REX.W): the frame is popped by a helper, the block ends with an indirect jump */
+        if (lock || !(g_jopt & JOPT_HC)) FB();
+        if (m32) j->sz = (u8) opsz; else if (w && !p66) j->sz = 8; else FB();
+        j->op = JO_IRET; break;
     case 0xFC: case 0xFD: if (!(g_jopt & JOPT_MISC) || lock || p66) FB(); j->op = JO_DF; j->t = op & 1; break;       /* cld / std: DF lives in c->rf, which lazy flags leave alone */
     case 0xE8: case 0xE9: {
         if (m32 && p66) FB();
@@ -441,6 +463,9 @@ static int jdecode(JI *j, u64 ip) {
         switch (o2) {
         case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
             p = jmodrm_skip(p); j->op = JO_NOP; break;
+        case 0xA1: case 0xA9:                                /* i386: pop fs / gs, as pop es / ss / ds: a #GP must leave the block, which a fallback in the middle of it would not do */
+            if (!m32 || lock || !(g_jopt & JOPT_HC)) FB();
+            j->op = JO_POPSR; j->t = o2 == 0xA1 ? 4 : 5; j->sz = (u8) opsz; break;
         case 0xA4: case 0xA5: case 0xAC: case 0xAD:          /* shld / shrd r/m, r, imm8|cl (32/64 bit): the result and the flags come from helpers, the flags after the store */
             if (!(g_jopt & JOPT_HC) || lock || pf3 || pf2 || opsz == 2) FB();
             jmodrm(&p, j, &m, (o2 & 1) ? 0 : 1); if (BADM(m)) FB();
@@ -670,6 +695,11 @@ static int jdecode(JI *j, u64 ip) {
             jmodrm(&p, j, &m, 1); if (m.ismem || lock) FB();
             int ext = m.reg & 7; if (ext != 2 && ext != 3 && ext != 6 && ext != 7) FB();
             j->op = JO_XSHI; j->t = (u8) ext; j->imm = *p++; j->br = (u8) m.rm; break; }
+        case 0xC7: {                                         /* cmpxchg8b m64 / cmpxchg16b m128 (REX.W), with or without lock: the address here, the compare and swap in jh_cx. rdrand / rdseed r and xsave*: the interpreter */
+            if (!(g_jopt & JOPT_HC) || pf3 || pf2 || p66 || (m32 && w)) FB();
+            if (((*p >> 3) & 7) != 1 || (*p >> 6) == 3) FB();
+            jmodrm(&p, j, &m, 0); if (a32 && m.ismem) FB();
+            j->op = JO_CX; j->sz = w ? 16 : 8; j->fr = 1; SETRM(m, 0); break; }               /* fr: only ZF is written, the other flags are kept */
         case 0xB0: case 0xB1: case 0xC0: case 0xC1:                                      /* cmpxchg / xadd r/m, r (memory form: LL/SC loop) */
             if (pf3 || pf2) FB();
             j->sz = (o2 & 1) ? (u8) opsz : 1; jmodrm(&p, j, &m, 0); if (BADA(m) || !m.ismem) FB();

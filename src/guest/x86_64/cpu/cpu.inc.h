@@ -108,6 +108,7 @@ typedef struct {
     volatile u64 pw;                                  /* events for the thread that runs this CPU (signals, bit 0 = leave the JIT cache). The JIT polls it with one load off x28 */
     u32 mxcsr; u16 fcw, fsw; int top;                 /* (small fields first: the JIT reaches fcw with a halfword immediate, 8190 bytes at most, so nothing big may sit before them) */
     u8 ftw;                                           /* x87 abridged tag word: bit n = physical register n is not empty (0 after reset = all empty) */
+    u16 sel[6];                                       /* i386: es cs ss ds fs gs selectors (docs/COMPAT32.md). Here, among the small fields, because the JIT reads them with a halfword immediate (mov r/m, Sreg) */
     u64 jscr[2];                                      /* JIT: scratch for the helpers that return their result and their flags in two steps (shld / shrd) */
     u64 rsbi; u64 rsb[RSB_N][2];                      /* JIT return stack buffer: (guest return address, host continuation) pairs, filled by call, checked by ret. OFF_RSB must stay below 512 (ldp immediate) */
     u64 mm[8];                                        /* MMX registers (kept apart from the x87 stack they alias on real hardware) */
@@ -115,7 +116,6 @@ typedef struct {
     long double st[8];
     /* 32-bit (i386) mode, docs/COMPAT32.md. Kept at the end: the JIT uses fixed offsets into the fields above. */
     u8 m32;                                           /* 1 = this process runs i386 code (interpreter only) */
-    u16 sel[6];                                       /* es cs ss ds fs gs selectors */
     u32 tls32[3];                                     /* bases of the GDT TLS entries 12..14 (set_thread_area) */
 } CPU;
 

@@ -66,8 +66,19 @@ static u64 jh_pdep(u64 src, u64 mask) { return bmi_pdep(src, mask); }
 static u64 jh_pext(u64 src, u64 mask) { return bmi_pext(src, mask); }
 static u64 jh_ptf(CPU *c, u64 zf, u64 cf) { u64 *f = &RF(c); *f &= ~(u64)(CF_ | OF_ | AF_ | SF_ | PF_ | ZF_); if (zf) *f |= ZF_; if (cf) *f |= CF_; return cf ? 1 : 0; }   /* ptest: OF = SF = AF = PF = 0; returns CF for the host flags (LZ_CFX) */
 static u64 jh_cof(CPU *c, u64 cf, u64 of) { u64 *f = &RF(c); *f &= ~(u64)(CF_ | OF_); if (cf) *f |= CF_; if (of) *f |= OF_; return cf ? 1 : 0; }   /* imul, rol, ror: only CF and OF change; returns CF for the host flags (LZ_CFX) */
-static void jh_pushf(CPU *c, u64 unused) { (void) unused; push(c, RF(c) | 2); }                       /* same as the interpreter's 9C: the store comes first, a fault leaves rsp unchanged */
-static void jh_popf(CPU *c, u64 unused) { (void) unused; u64 v = pop(c); RF(c) = (v & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_ | 0x40000 | 0x200000)) | 0x202; }   /* same as the interpreter's 9D (AC and ID kept) */
+/* pushf / popf with the slot size n (8, or 4 / 2 for i386): same as the interpreter's 9C / 9D (the store comes first, a fault leaves rsp unchanged; AC and ID are kept) */
+static void jh_pushf(CPU *c, u64 n) { push_n(c, RF(c) | 2, (int) n); }
+static void jh_popf(CPU *c, u64 n) {
+    u64 v = pop_n(c, (int) n); if (n == 2) v |= RF(c) & ~0xffffULL;
+    RF(c) = (v & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_ | 0x40000 | 0x200000)) | 0x202;
+}
+/* i386 segment registers and iret. The ones that can raise #GP (a bad selector, a bad return cs) return 1 WITHOUT having changed anything: the translated code then leaves
+ * through the dispatcher, which runs the very instruction in the interpreter and raises the fault from a clean guest state (the signal frame must not be built in the middle of a block). */
+static void jh_cx(CPU *c, u64 w, u64 ea) { cmpxchg_8b16b(c, ea, (int) w); }            /* cmpxchg8b (w = 0) / cmpxchg16b (w = 1) at ea, same code as the interpreter */
+static void jh_pushsr(CPU *c, u64 k) { push_n(c, c->sel[k & 7], (int)(k >> 4)); }       /* push es / cs / ss / ds: k = sreg | size << 4 */
+static u64 jh_popsr(CPU *c, u64 k) { return (u64) popsr32_try(c, (int)(k & 7), (int)(k >> 4)); }
+static u64 jh_ldsr(CPU *c, u64 sr, u64 v) { return (u64) load_sreg32(c, (int) sr, (u16) v); }   /* mov Sreg, r/m16 */
+static u64 jh_iret(CPU *c, u64 n) { if (n == 8) { iretq_do(c); return 0; } return (u64) iret32_try(c, (int) n); }
 static u64 jh_cvttf(u64 bits, u64 fl) {                          /* cvttss2si / cvttsd2si: fl bit 0 = source is a double, bit 1 = 64-bit result */
     double v; if (fl & 1) memcpy(&v, &bits, 8); else { u32 u = (u32) bits; float f; memcpy(&f, &u, 4); v = f; }
     return cvt_i(v, (fl & 2) ? 8 : 4, 1);
@@ -349,6 +360,13 @@ static int j_lea_fast(const JI *j, int t) {
     a_movi(17, (u64) d);                                          /* any other displacement: x17 is not used by the address code above */
     if (w) a_addsub(0, 0, 0, t, cur, 17); else a_addsub(1, 0, 0, t, cur, 17);
     return 1;
+}
+/* After a helper that returned 1 in x0 (it changed nothing): leave the cache with rip = this instruction and OFF_PATCH = 1, so that the dispatcher interprets it.
+ * The flags must be in memory (fl_flush(1) before the helper call) and the pinned registers are live, jepi writes them back. */
+static void j_bail_nz(const JI *j) {
+    u32 *ok = a_cbz_fwd(0, 0);
+    a_movi(0, j->ip); c_st(0, OFF_RIP); a_movi(0, 1); c_st(0, OFF_PATCH); a_b(jepi);
+    jpatch19(ok);
 }
 static void j_poll(int rt) { c_ld(rt, OFF_PW); }      /* rt = the pending-event word of this thread (one load: the word is in the CPU struct) */
 static void j_fb(const JI *j) {                       /* run one instruction through the interpreter */
@@ -1423,8 +1441,38 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_XRR:                                         /* xchg r, r */
         g_ld(0, j->ar, sz, j->rex); g_ld(1, j->br, sz, j->rex); g_st(1, j->ar, sz, j->rex); g_st(0, j->br, sz, j->rex); break;
     case JO_LDD: fl_flush(j->lvb); j_ea_x(j, 2, &rb, &off); m_ld(2, 0, 0, 0, rb, off); break;      /* mov Sreg, m16: the value is dropped, the load stays so that a bad address still faults */
-    case JO_PUSHF: fl_flush(1); j_hc(j, (void*) jh_pushf, 0); break;      /* flags to memory, then one helper call (rare: CPU feature probes) */
-    case JO_POPF:  fl_flush(1); j_hc(j, (void*) jh_popf, 0); break;
+    case JO_PUSHF: fl_flush(1); j_hc(j, (void*) jh_pushf, j->sz); break;      /* flags to memory, then one helper call (rare: CPU feature probes) */
+    case JO_POPF:  fl_flush(1); j_hc(j, (void*) jh_popf, j->sz); break;
+    case JO_MOVFS:                                       /* i386 mov r/m16|r32, Sreg: the selector is c->sel[t], a halfword load from the CPU struct */
+        if (j->at == OT_MEM) { fl_flush(j->lvb); j_ea_x(j, sz, &rb, &off); }
+        a_ldst_u(1, 1, 0, RCPU, OFF_SEL + 2u * j->t);
+        j_opst(0, j, sz, rb, off); break;
+    case JO_MOVTS:                                       /* i386 mov Sreg, r/m16: the value is read here (a bad address faults here), jh_ldsr loads the selector and the base of fs / gs */
+        fl_flush(1);
+        if (j->bt == OT_MEM) j_ea_x(j, 2, &rb, &off);
+        j_opld(2, j, 1, 2, rb, off);
+        a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t);
+        j_callraw((void*) jh_ldsr); j_pin_fill(); fl.nz = 0;
+        j_bail_nz(j); break;
+    case JO_PUSHSR: fl_flush(j->lvb); j_hc(j, (void*) jh_pushsr, (u64) j->t | (u64) sz << 4); break;
+    case JO_POPSR:
+        fl_flush(1);
+        a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t | (u64) sz << 4);
+        j_callraw((void*) jh_popsr); j_pin_fill(); fl.nz = 0;
+        j_bail_nz(j); break;
+    case JO_CX:                                          /* cmpxchg8b / cmpxchg16b: the address here, the compare and swap and ZF in jh_cx (the other flags are kept) */
+        fl_flush(1); fl.nz = 0;
+        j_ea(j, &rb, &off);
+        if (off >= 0) a_addi(0, 2, rb, (u32) off, 0); else a_addi(1, 2, rb, (u32) -off, 0);
+        a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) (sz == 16));
+        j_callraw((void*) jh_cx); j_pin_fill(); fl.nz = 0;
+        break;
+    case JO_IRET:                                        /* iret / iretd / iretw / iretq: jh_iret pops the frame and sets rip, then an indirect jump; a bad cs goes to the interpreter */
+        fl_flush(1);
+        a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) sz);
+        j_callraw((void*) jh_iret); j_pin_fill(); fl.nz = 0; fl.pend = 0;
+        j_bail_nz(j);
+        c_ld(0, OFF_RIP); jx_indirect(); return 1;
     case JO_DF:                                          /* cld / std */
         c_ld(0, OFF_RFL); a_movi(1, DF_);
         if (j->t) a_log(1, 1, 0, 0, 0, 1); else a_log(1, 0, 1, 0, 0, 1);

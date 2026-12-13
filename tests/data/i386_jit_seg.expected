@@ -1,0 +1,82 @@
+pushf cmp 00000095
+pushf xor 00000044
+pushf stc 00000045
+pushf slot 00000004
+pushfw slot 00000002
+popf 00000000
+popfw 00000000
+popf 00000001
+popfw 00000001
+popf 00000040
+popfw 00000040
+popf 00000080
+popfw 00000080
+popf 00000800
+popfw 00000800
+popf 000008d5
+popfw 000008d5
+popf 00000415
+popfw 00000415
+popf 000004d5
+popfw 000004d5
+popf zf jz 00000001
+popf nz jnz 00000001
+flags kept by push/pop ds 00000055
+ds == es 00000001
+ds == ss 00000001
+ds nonzero 00000001
+cs flat 00000001
+mov ds,eax upper 00000000
+mov ds,ax upper 0000abcd
+mov ds,cx upper 0000abcd
+mov ds,m16 00000001
+mov es,m16 00000001
+mov ds,r16 round trip 00000001
+mov ds,m16 round trip 00000001
+mov es,r16 round trip 00000001
+mov es,null 00000000
+push ds 00000001
+push es 00000001
+push ss 00000001
+push cs 00000001
+pushw ds 00000001
+push ds slot 00000004
+pushw ds slot 00000002
+push/pop es balanced 00000000
+pop es null 00000000
+pop ds round trip 00000001
+pop ss round trip 00000001
+mov es,bad: es kept 00000001
+mov es,bad: segv 00000001
+mov ds,[bad]: ds kept 00000001
+mov ds,[bad]: segv 00000001
+pop es,bad: es kept 00000001
+pop es,bad: segv 00000001
+pop es,bad: esp kept 00000001
+pop fs,bad: segv 00000001
+pop fs,bad: esp kept 00000001
+mov fs,bad: segv 00000001
+iret cs bad: segv 00000001
+cx8 ok eax 55667788
+cx8 ok edx 11223344
+cx8 ok zf 00000001
+cx8 ok lo deadbeef
+cx8 ok hi cafebabe
+cx8 fail eax 05060708
+cx8 fail edx 01020304
+cx8 fail zf 00000000
+cx8 fail lo 05060708
+cx8 fail hi 01020304
+cx8 nolock cell 00000009
+cx8 nolock flags 000000d5
+cx8 mis zf 00000001
+cx8 mis lo aaaaaaaa
+cx8 mis hi bbbbbbbb
+cx8 loop lo 00000064
+cx8 loop hi 00000064
+iret target 00000001
+iret frame consumed 00000000
+iret flags 0x85 00000085
+iret flags 0x8D5 000008d5
+iret flags 0 00000000
+iret loop 000000c8

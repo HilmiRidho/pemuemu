@@ -101,9 +101,32 @@ struct ts32 { s32 sec, nsec; };
 #include "compat32_sys.inc.h"                              /* select, wait4, statfs, mremap, futex, ... */
 #include "compat32_ipc.inc.h"                              /* System V IPC */
 
+/* VFAT_IOCTL_READDIR_BOTH / _SHORT (Wine asks for the short name of a file on a FAT volume): the argument is two struct __fat_dirent,
+ * 268 bytes each for i386 (ino 0, off 4, reclen 8, name 10) and 280 for x86_64 (ino 0, off 8, reclen 16, name 18), so the request number
+ * (the size is part of it) and the layout both differ. A file system that has no such ioctl answers ENOTTY, as before. */
+static long c32_vfat_readdir(CPU *c, int *noset, u32 fd, u32 req, u32 arg) {
+    u8 t[2 * 280]; long r; memset(t, 0, sizeof t);
+    r = S(16, SX(fd), req == 0x82187201u ? 0x82307201u : 0x82307202u, (uintptr_t) t, 0, 0, 0);
+    if (r >= 0) {
+        u8 *g = PTR(arg);
+        for (int k = 0; k < 2; k++) {
+            const u8 *s = t + k * 280; u8 *d = g + k * 268; u64 ino, off; u16 len;
+            memcpy(&ino, s, 8); memcpy(&off, s + 8, 8); memcpy(&len, s + 16, 2);
+            u32 i32 = (u32) ino, o32 = (u32) off;
+            memcpy(d, &i32, 4); memcpy(d + 4, &o32, 4); memcpy(d + 8, &len, 2); memcpy(d + 10, s + 18, 256);
+        }
+    }
+    return r;
+}
+
 /* ioctl: only requests whose argument has the same layout in both ABIs; struct ifreq is 32 bytes here and 40 there */
 static long c32_ioctl(CPU *c, int *noset, u32 fd, u32 req, u32 arg) {
     switch (req) {
+    /* FS_IOC_GETFLAGS / SETFLAGS / GETVERSION / SETVERSION (lsattr, chattr, Wine): the i386 numbers say sizeof(long) == 4, the argument is an int in both ABIs */
+    case 0x80046601u: case 0x40046602u: case 0x80047601u: case 0x40047602u:
+        return S(16, SX(fd), (req & ~0x3fff0000u) | 0x00080000u, arg, 0, 0, 0);
+    case 0x82187201u: case 0x82187202u:
+        return c32_vfat_readdir(c, noset, fd, req, arg);
     case 0x8913: case 0x8914: case 0x8915: case 0x8916: case 0x8919: case 0x891b: case 0x8921: case 0x8927: case 0x8933: case 0x8910: {
         u8 t[40]; long r; memset(t, 0, sizeof t); memcpy(t, PTR(arg), 32);
         r = S(16, SX(fd), req, (uintptr_t) t, 0, 0, 0);

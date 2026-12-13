@@ -13,6 +13,23 @@ static int load_sreg32(CPU*c, int sr, u16 v) {
     if (sr == 4) c->fs = base; else if (sr == 5) c->gs = base;   /* es / ss / ds stay flat */
     return 0;
 }
+/* pop es / ss / ds / fs / gs (sr = 0, 2..5), n = 4 or 2: the interpreter and the JIT (jh_popsr) share it. The selector is looked at before anything changes, so a #GP leaves the
+ * stack as it was: returns 1 for it (the caller raises the fault: ESP still points at the selector, as on the processor), 0 when done. */
+static int popsr32_try(CPU *c, int sr, int n) {
+    u32 sp = (u32) c->r[RSP]; u16 v = (u16) mrd(sp, n);
+    if (load_sreg32(c, sr, v)) return 1;
+    c->r[RSP] = (u32)(sp + (u32) n); return 0;
+}
+/* iret / iretd (n = 4) and iretw (n = 2) at CPL 3: the interpreter and the JIT (jh_iret) share it. Returns 1 for a #GP (nothing was changed), 0 when done (rip is set). */
+static int iret32_try(CPU *c, int n) {
+    u32 sp = (u32) c->r[RSP];
+    u64 nip = mrd(sp, n), cs = mrd((u32)(sp + (u32) n), n) & 0xffff, fl = mrd((u32)(sp + 2u * (u32) n), n);
+    if (cs != 0x23 && cs != c->sel[1]) return 1;
+    c->sel[1] = (u16) cs;
+    c->r[RSP] = (u32)(sp + 3u * (u32) n);
+    RF(c) = (fl & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_)) | 0x202;           /* as iretq: the arithmetic flags and DF; IF stays set, IOPL / VM / TF are not ours */
+    c->rip = n == 2 ? (nip & 0xffff) : (u32) nip; return 0;
+}
 /* 0 = not handled here (shared code), 1 = done, 2 = undefined instruction, 3 = done and rip is set */
 static int step32_only(CPU*c, I*in, u8 op, int opsz) {
     const int n = opsz;                                       /* 4, or 2 with 0x66 */
@@ -24,7 +41,7 @@ static int step32_only(CPU*c, I*in, u8 op, int opsz) {
     switch (op) {
     case 0x06: case 0x0E: case 0x16: case 0x1E: push_n(c, c->sel[op >> 3], n); return 1;     /* push es / cs / ss / ds */
     case 0x07: case 0x17: case 0x1F: {                        /* pop es / ss / ds */
-        u16 v = (u16) pop_n(c, n); if (load_sreg32(c, op >> 3, v)) { gp_fault(c); return 3; } return 1; }
+        if (popsr32_try(c, op >> 3, n)) { gp_fault(c); return 3; } return 1; }
     case 0x27: case 0x2F: {                                   /* daa / das */
         u8 al = (u8) c->r[RAX], old = al; int cf = !!(RF(c) & CF_), af = !!(RF(c) & AF_), ncf = 0, naf = 0, sub = op == 0x2F;
         if ((al & 15) > 9 || af) { naf = 1; ncf = cf || (sub ? al < 6 : al > 0xf9); al = sub ? al - 6 : al + 6; }
@@ -51,13 +68,8 @@ static int step32_only(CPU*c, I*in, u8 op, int opsz) {
         /* User mode is always CPL 3 and the return is to CPL 3, so the processor pops only EIP, CS and EFLAGS (3 slots; ESP and SS only come with a change of
          * privilege).  Peek first: a #GP leaves the stack as it was.  CS must be the flat 32-bit user code selector; a far return into 64-bit code (0x33)
          * is a mode switch this interpreter does not make: #GP -> SIGSEGV instead of running 32-bit bytes as 64-bit. */
-        u32 sp = (u32) c->r[RSP];
-        u64 nip = mrd(sp, n), cs = mrd((u32)(sp + (u32) n), n) & 0xffff, fl = mrd((u32)(sp + 2u * (u32) n), n);
-        if (cs != 0x23 && cs != c->sel[1]) { gp_fault(c); return 3; }
-        c->sel[1] = (u16) cs;
-        c->r[RSP] = (u32)(sp + 3u * (u32) n);
-        RF(c) = (fl & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_)) | 0x202;           /* as iretq: the arithmetic flags and DF; IF stays set, IOPL / VM / TF are not ours */
-        c->rip = n == 2 ? (nip & 0xffff) : (u32) nip; return 3; }
+        if (iret32_try(c, n)) { gp_fault(c); return 3; }
+        return 3; }
     case 0xCD:                                                /* int n: 0x80 is the i386 system call */
         if (*in->ip == 0x80) { in->ip++; c->rip = (u64) in->ip; g_os->syscall(c); return 3; }
         gp_fault(c); return 3;

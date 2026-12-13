@@ -69,6 +69,7 @@ extern void embed_clear(void);
 #define OFF_RFL    ((u32) offsetof(CPU, rf))
 #define OFF_FS     ((u32) offsetof(CPU, fs))
 #define OFF_GS     ((u32) offsetof(CPU, gs))
+#define OFF_SEL    ((u32) offsetof(CPU, sel))             /* es cs ss ds fs gs selectors (u16 each), read with ldrh */
 #define OFF_LA     ((u32) offsetof(CPU, la))
 #define OFF_LR     ((u32) offsetof(CPU, lr))
 #define OFF_LMETA  ((u32) offsetof(CPU, lmeta))
@@ -79,7 +80,7 @@ _Static_assert(offsetof(CPU, lr) == offsetof(CPU, la) + 16 && offsetof(CPU, lmet
 #define OFF_MXCSR  ((u32) offsetof(CPU, mxcsr))
 #define OFF_RSBI   ((u32) offsetof(CPU, rsbi))
 #define OFF_RSB    ((int) offsetof(CPU, rsb))      /* must stay below 512: ldp/stp immediate */
-_Static_assert(offsetof(CPU, rsb) <= 504 && offsetof(CPU, fcw) < 8190 && offsetof(CPU, mxcsr) < 16380 && offsetof(CPU, jscr) <= 504, "CPU field offsets the JIT reaches with immediates");
+_Static_assert(offsetof(CPU, rsb) <= 504 && offsetof(CPU, fcw) < 8190 && offsetof(CPU, mxcsr) < 16380 && offsetof(CPU, sel) + 12 < 8190 && (offsetof(CPU, sel) & 1) == 0 && offsetof(CPU, jscr) <= 504, "CPU field offsets the JIT reaches with immediates");
 
 typedef struct { u64 pc; u32 *code; } JEnt;
 static u32 *jbase, *jcur, *jlim, *jenter, *jepi;

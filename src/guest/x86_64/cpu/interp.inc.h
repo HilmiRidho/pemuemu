@@ -62,6 +62,35 @@ static int cas16(u64*p, u64*exp, u64 n0, u64 n1) {
 #endif
 }
 
+/* cmpxchg8b (w = 0) / cmpxchg16b (w = 1) on the address ea: the interpreter and the JIT (jh_cx) share it. ZF = the compare succeeded, no other flag changes;
+ * on failure rax:rdx (eax:edx) receive the value found. */
+static void cmpxchg_8b16b(CPU *c, u64 ea, int w) {
+    int ok;
+    if (w) {
+        u64 e[2] = { c->r[RAX], c->r[RDX] };
+        if (!(ea & 15)) ok = cas16((u64*) ea, e, c->r[RBX], c->r[RCX]);
+        else {                                        /* real hardware raises #GP; do it non-atomically instead */
+            u64 p0 = *(u64u*) ea, p1 = *(u64u*)(ea + 8);
+            ok = p0 == e[0] && p1 == e[1];
+            if (ok) { *(u64u*) ea = c->r[RBX]; *(u64u*)(ea + 8) = c->r[RCX]; } else { e[0] = p0; e[1] = p1; }
+        }
+        if (!ok) { c->r[RAX] = e[0]; c->r[RDX] = e[1]; }
+    } else {
+        u64 old = ((u64)(u32) c->r[RDX] << 32) | (u32) c->r[RAX], nv = ((u64)(u32) c->r[RCX] << 32) | (u32) c->r[RBX];
+        if (!(ea & 7)) ok = __atomic_compare_exchange_n((u64*) ea, &old, nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        else { u64 cur = *(u64u*) ea; ok = cur == old; if (ok) *(u64u*) ea = nv; else old = cur; }
+        if (!ok) { c->r[RAX] = (u32) old; c->r[RDX] = old >> 32; }
+    }
+    if (ok) RF(c) |= ZF_; else RF(c) &= ~(u64) ZF_;
+}
+
+/* iretq: the interpreter and the JIT (jh_iret) share it. Flat user-mode model: cs / ss are popped and ignored */
+static void iretq_do(CPU *c) {
+    u64 nip = pop(c); (void) pop(c); u64 fl = pop(c); u64 nsp = pop(c); (void) pop(c);
+    RF(c) = (fl & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_)) | 0x202;
+    c->r[RSP] = nsp; c->rip = nip;
+}
+
 static void cpuid(CPU*c) {
     u32 leaf = (u32) c->r[RAX], sub = (u32) c->r[RCX], a = 0, b = 0, cc = 0, d = 0;
     if (leaf == 0) { a = PEMU_CPUID_MAXLEAF; b = 0x756e6547; d = 0x49656e69; cc = 0x6c65746e; }          /* "GenuineIntel": glibc only reads leaf 1 for known vendors */
@@ -284,9 +313,7 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
     case 0xCC: c->rip = (u64) in.ip; g_os->exception(c, EXCP_BP); return;
     case 0xCF: {                                     /* iretq (REX.W): Wine's syscall dispatcher returns to user code this way. Flat user-mode model: cs/ss are popped and ignored */
         if (m32 || opsz != 8) goto bad;
-        u64 nip = pop(c); (void) pop(c); u64 fl = pop(c); u64 nsp = pop(c); (void) pop(c);
-        RF(c) = (fl & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_)) | 0x202;
-        c->r[RSP] = nsp; c->rip = nip; return; }
+        iretq_do(c); return; }
     case 0xE8: { s32 rel = imm32(&in); push_n(c, (u64) in.ip, slot); c->rip = (u64) in.ip + (u64)(s64) rel; return; }
     case 0xE9: { s32 rel = imm32(&in); c->rip = (u64) in.ip + (u64)(s64) rel; return; }
     case 0xEB: { s8 rel = (s8) *in.ip++; c->rip = (u64) in.ip + (u64)(s64) rel; return; }
@@ -359,6 +386,8 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
         switch (o2) {
         case 0x05: { if (m32) goto bad; c->rip = (u64) in.ip; c->r[RCX] = c->rip; c->r[11] = RF(c); g_os->syscall(c); return; }
         case 0x0B: goto bad;
+        case 0x06: case 0x07: case 0x08: case 0x09: case 0x20: case 0x21: case 0x22: case 0x23: case 0x30: case 0x32: case 0x33:
+            gp_fault(c); return;                              /* clts, sysret, invd, wbinvd, mov to/from cr/dr, wrmsr, rdmsr, rdpmc: #GP at CPL 3 -> SIGSEGV, not SIGILL (Wine maps it to EXCEPTION_PRIV_INSTRUCTION) */
         case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
             modrm(c, &in, &m, 0); break;
         case 0x31: { u64 t = tsc_now(); c->r[RAX] = (u32) t; c->r[RDX] = t >> 32; break; }
@@ -366,10 +395,11 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
             u8 b = *in.ip++;
             if (b == 0xD0) { c->r[RAX] = 3; c->r[RDX] = 0; }                                   /* XCR0 = x87 | SSE (no AVX state is emulated) */
             else if (b == 0xF9) { u64 t = tsc_now(); c->r[RAX] = (u32) t; c->r[RDX] = t >> 32; c->r[RCX] = 0; }
+            else if ((b < 0xC0 && (((b >> 3) & 7) == 2 || ((b >> 3) & 7) == 3 || ((b >> 3) & 7) >= 6)) || b == 0xC8 || b == 0xC9 || b == 0xD1 || b == 0xF8) { gp_fault(c); return; }   /* lgdt, lidt, lmsw, invlpg; monitor, mwait, xsetbv, swapgs */
             else goto bad;
             break; }
         case 0xA0: case 0xA8: push_n(c, m32 ? c->sel[o2 == 0xA0 ? 4 : 5] : 0, slot); break;    /* push fs / gs: the selector reads as 0 in 64-bit mode */
-        case 0xA1: case 0xA9: { u64 v_ = pop_n(c, slot); if (m32 && load_sreg32(c, o2 == 0xA1 ? 4 : 5, (u16) v_)) { gp_fault(c); return; } break; }   /* pop fs / gs: ignored in 64-bit mode (arch_prctl) */
+        case 0xA1: case 0xA9: { if (!m32) (void) pop_n(c, slot); else if (popsr32_try(c, o2 == 0xA1 ? 4 : 5, slot)) { gp_fault(c); return; } break; }   /* pop fs / gs: the value is ignored in 64-bit mode (arch_prctl) */
         case 0xC3: {                                          /* movnti */
             modrm(c, &in, &m, 0);
             if (!m.ismem) goto bad;
@@ -383,23 +413,7 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
                 break;
             }
             if (!m.ismem || (m.reg & 7) != 1) goto bad;
-            int ok;
-            if (in.w) {
-                u64 e[2] = { c->r[RAX], c->r[RDX] };
-                if (!(m.ea & 15)) ok = cas16((u64*) m.ea, e, c->r[RBX], c->r[RCX]);
-                else {                                        /* real hardware raises #GP; do it non-atomically instead */
-                    u64 p0 = *(u64u*) m.ea, p1 = *(u64u*)(m.ea + 8);
-                    ok = p0 == e[0] && p1 == e[1];
-                    if (ok) { *(u64u*) m.ea = c->r[RBX]; *(u64u*)(m.ea + 8) = c->r[RCX]; } else { e[0] = p0; e[1] = p1; }
-                }
-                if (!ok) { c->r[RAX] = e[0]; c->r[RDX] = e[1]; }
-            } else {
-                u64 old = ((u64)(u32) c->r[RDX] << 32) | (u32) c->r[RAX], nv = ((u64)(u32) c->r[RCX] << 32) | (u32) c->r[RBX];
-                if (!(m.ea & 7)) ok = __atomic_compare_exchange_n((u64*) m.ea, &old, nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-                else { u64 cur = *(u64u*) m.ea; ok = cur == old; if (ok) *(u64u*) m.ea = nv; else old = cur; }
-                if (!ok) { c->r[RAX] = (u32) old; c->r[RDX] = old >> 32; }
-            }
-            if (ok) RF(c) |= ZF_; else RF(c) &= ~(u64) ZF_;
+            cmpxchg_8b16b(c, m.ea, in.w);
             break; }
         case 0x38: case 0x3A: {                               /* SSSE3 / SSE4.1 / SSE4.2 / crc32 */
             u8 o3 = *in.ip++;
