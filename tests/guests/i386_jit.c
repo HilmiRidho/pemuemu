@@ -21,6 +21,22 @@ static u32 gv = 0x11223344;                                /* a global: an absol
 static u32 ret_slot, esp_before, esp_after;
 static int ncall;
 
+/* clc / stc / lahf, 16-bit push / pop, enter, xlat, movnti */
+static void small_ops(void) {
+    static u8 tab[256]; static u32 cell; u32 r, i;
+    for (i = 0; i < 256; i++) tab[i] = (u8) (i ^ 0x5a);
+    for (i = 0; i < 3; i++) {
+        __asm__ volatile("xorl %%eax,%%eax; stc; lahf; movl %%eax,%0" : "=r"(r) : : "eax"); hex("stclahf", r);
+        __asm__ volatile("xorl %%eax,%%eax; stc; clc; lahf; movl %%eax,%0" : "=r"(r) : : "eax"); hex("clclahf", r);
+        __asm__ volatile("movl $0x11112222,%%eax; movl $0x33334444,%%ecx; pushw %%ax; popw %%cx; movl %%ecx,%0" : "=r"(r) : : "eax", "ecx"); hex("push16", r);
+        __asm__ volatile("movl $-1,%%ecx; pushw $-2; popw %%cx; movl %%ecx,%0" : "=r"(r) : : "ecx"); hex("imm8w", r);
+        __asm__ volatile("xorl %%ecx,%%ecx; pushw $0x1234; popw %%cx; movl %%ecx,%0" : "=r"(r) : : "ecx"); hex("imm16", r);
+        __asm__ volatile("movl %%esp,%%ecx; enter $32,$0; movl %%ebp,%%eax; subl %%esp,%%eax; leave; subl %%esp,%%ecx; addl %%ecx,%%eax" : "=a"(r) : : "ecx"); hex("enter", r);
+        __asm__ volatile("xlatb" : "=a"(r) : "a"(0x77777707u), "b"(tab)); hex("xlat", r);
+        __asm__ volatile("movnti %1,%0" : "=m"(cell) : "r"(0xcafe0000u + i)); hex("movnti", cell);
+    }
+}
+
 __attribute__((noinline)) static u32 callee(u32 a, u32 b) { ncall++; return a * 3 + b; }
 static u32 viaptr(u32 (*f)(u32, u32), u32 a) { return f(a, 5); }
 struct ops { u32 (*f)(u32, u32); u32 pad; };
@@ -136,7 +152,7 @@ int main_(void) {
     hex("mmap", (u32) r == HI);
     if ((u32) r != HI) { str("no memory above 2 GiB\n"); return 1; }
     hi = (u32 *) HI;
-    addressing(); stack(); segment();
+    addressing(); small_ops(); stack(); segment();
     return 0;
 }
 __asm__(".globl _start\n_start: andl $-16,%esp; call main_; movl %eax,%ebx; movl $1,%eax; int $0x80\n");

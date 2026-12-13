@@ -35,7 +35,7 @@ EOF
     if cmp -s "$exp" "$T/jit-$id"; then echo "jit_embed32 $id (jit = native): ok"; else echo "jit_embed32 $id: the JIT differs from the native output"; diff "$exp" "$T/jit-$id" | head -20; rc=1; fi
     if ( "$T/g_$id" $arg > "$T/nat-$id" 2>/dev/null ); then cmp -s "$exp" "$T/nat-$id" || echo "jit_embed32 $id: the expected file differs from a native run (not a failure of the JIT)"; fi
     if ! grep -q 'guest instructions translated' "$T/stats-$id"; then echo "jit_embed32 $id: the JIT translated nothing: FAILED"; rc=1; fi
-    if grep 'interpreter fallbacks executed' "$T/stats-$id" | grep -E ' (4[0-9a-f]|5[0-9a-f]|e8|c3|c9|a[0-3]|e3) x' > /dev/null; then
+    if grep 'interpreter fallbacks executed' "$T/stats-$id" | grep -E ' (4[0-9a-f]|5[0-9a-f]|e8|c3|c8|c9|a[0-3]|e3|9f|f8|d7) x' > /dev/null; then
         grep 'interpreter fallbacks executed' "$T/stats-$id"; echo "jit_embed32 $id: inc / dec / push / pop / call / ret / leave / moffs / jecxz still fall back: FAILED"; rc=1
     fi
 done

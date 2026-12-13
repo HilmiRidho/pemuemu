@@ -18,8 +18,9 @@
  * select / pselect6 on a set of nothing but audio descriptors report the same readiness as poll.
  * epoll: audio descriptors can be added to an epoll set together with any other descriptor (EPOLLIN / EPOLLOUT, level-triggered, EPOLLET, EPOLLONESHOT; MOD and DEL);
  *     the readiness is the one poll reports.  The host epoll never sees them: pemu keeps their registration and merges them into epoll_wait / epoll_pwait.
- * The directory /dev/snd (stat, open, getdents64) and /proc/asound/{cards,version,devices,pcm,card0/id,card0/pcm0p/info,card0/pcm0c/info} are served too.
- * Not served: /dev/snd/timer and seq. */
+ * The directory /dev/snd (stat, open, getdents64) and /proc/asound/{cards,version,devices,pcm,card0/id,card0/pcm0p/info,card0/pcm0c/info,timers} are served too.
+ * i386 guests: their struct layouts are converted to these in guest/x86_64/linux/compat32_snd.inc.h.
+ * /dev/snd/timer (the system timer) and /dev/snd/seq (the ALSA sequencer, inside one process): audio_seq.inc.h. */
 #ifndef PEMU_AUDIO_H
 #define PEMU_AUDIO_H
 #define AUD_RATE   44100
@@ -28,23 +29,26 @@
 #define AUD_PCMVER 0x00020011u                            /* SNDRV_PCM_VERSION 2.0.17 */
 #define AUD_CTLVER 0x00020009u                            /* SNDRV_CTL_VERSION 2.0.9 */
 enum { AUD_CTL = 1, AUD_PCM = 2, AUD_CAP = 3, AUD_DIR = 4 /* /dev/snd */, AUD_PDIR = 5 /* /proc/asound */,
-       AUD_CDIR = 6 /* card0 */, AUD_PPDIR = 7 /* card0/pcm0p */, AUD_PCDIR = 8 /* card0/pcm0c */, AUD_PF = 16 /* AUD_PF + n: the text file aud_pfiles[n] of /proc/asound */ };
-static int aud_kdir(int kind) { return kind >= AUD_DIR && kind < AUD_PF; }
+       AUD_CDIR = 6 /* card0 */, AUD_PPDIR = 7 /* card0/pcm0p */, AUD_PCDIR = 8 /* card0/pcm0c */,
+       AUD_TIMER = 9, AUD_SEQ = 10, AUD_PF = 16 /* AUD_PF + n: the text file aud_pfiles[n] of /proc/asound */ };
+static int aud_kdir(int kind) { return kind >= AUD_DIR && kind <= AUD_PCDIR; }
+static int aud_ischr(int kind) { return kind <= AUD_CAP || kind == AUD_TIMER || kind == AUD_SEQ; }
 enum { AS_OPEN, AS_SETUP, AS_PREPARED, AS_RUNNING, AS_XRUN, AS_DRAINING, AS_PAUSED };
 static int aud_on;                                        /* --audio given */
-static struct aud_dev { int fd, kind, st, fmt, ch, tstype, refs, pos; uint32_t rate; uint64_t ps, bs, appl, availmin, boundary; uint32_t acc; int64_t dl, rem; uint8_t sub, pending; } aud_t[AUD_MAXFD];   /* fd: one live descriptor (for O_NONBLOCK), refs: how many, pos: getdents position */
+static struct aud_dev { int fd, kind, st, fmt, ch, tstype, refs, pos; uint32_t rate; uint64_t ps, bs, appl, availmin, boundary; uint32_t acc; int64_t dl, rem; uint8_t sub, pending, tread; } aud_t[AUD_MAXFD];   /* fd: one live descriptor (for O_NONBLOCK), refs: how many, pos: getdents position */
 static struct { int fd, dev; } aud_m[AUD_MAXMAP];                                  /* descriptor -> index in aud_t (fd 0 = free entry) */
 
 /* the text files of /proc/asound */
-static const char *const aud_pfiles[] = { "cards", "version", "devices", "pcm", "card0/id", "card0/pcm0p/info", "card0/pcm0c/info" };
+static const char *const aud_pfiles[] = { "cards", "version", "devices", "pcm", "card0/id", "card0/pcm0p/info", "card0/pcm0c/info", "timers" };
 #define AUD_PCMTEXT(stream) "card: 0\ndevice: 0\nsubdevice: 0\nstream: " stream "\nid: Pemu PCM\nname: Pemu dummy audio\nsubname: subdevice #0\n" \
     "class: 0\nsubclass: 0\nsubdevices_count: 1\nsubdevices_avail: 1\n"
 static const char *const aud_ptext[] = {
     " 0 [Pemu           ]: pemu - Pemu dummy audio\n                      Pemu dummy audio\n",
     "Advanced Linux Sound Architecture Driver Version k5.15.0.\n",
-    "  0: [ 0]   : control\n 16: [ 0- 0]: digital audio playback\n 24: [ 0- 0]: digital audio capture\n",
+    "  0: [ 0]   : control\n  1:        : sequencer\n 16: [ 0- 0]: digital audio playback\n 24: [ 0- 0]: digital audio capture\n 33:        : timer\n",
     "00-00: Pemu PCM : Pemu dummy audio : playback 1 : capture 1\n",
     "Pemu\n", AUD_PCMTEXT("PLAYBACK"), AUD_PCMTEXT("CAPTURE"),
+    "G0: system timer : 1000.000us (10000000 ticks)\n",
 };
 #define AUD_NPF ((int) (sizeof aud_pfiles / sizeof *aud_pfiles))
 
@@ -67,6 +71,8 @@ static int aud_path(const char *p) {
     if (!strcmp(p, "controlC0")) return AUD_CTL;
     if (!strcmp(p, "pcmC0D0p")) return AUD_PCM;
     if (!strcmp(p, "pcmC0D0c")) return AUD_CAP;
+    if (!strcmp(p, "timer")) return AUD_TIMER;
+    if (!strcmp(p, "seq")) return AUD_SEQ;
     return -1;
 }
 static struct aud_dev *aud_find(int fd) { if (fd <= 0) return NULL; for (int i = 0; i < AUD_MAXMAP; i++) if (aud_m[i].fd == fd) return &aud_t[aud_m[i].dev]; return NULL; }
@@ -86,13 +92,14 @@ static int aud_map_add(int fd, int dev) {
 #define AUD_MAXEP 128
 static struct aud_epe { int used, ep, fd, armed; uint32_t ev; uint64_t data; } aud_ep[AUD_MAXEP];   /* epoll registrations of audio descriptors: (epoll fd, audio fd) -> events, data */
 static void aud_ep_purge(int fd) { for (int i = 0; i < AUD_MAXEP; i++) if (aud_ep[i].used && (aud_ep[i].ep == fd || aud_ep[i].fd == fd)) aud_ep[i].used = 0; }
+static void asq_close(int slot);
 static void aud_unmap(int fd) {                                                   /* close(fd): the description goes when its last descriptor does */
     if (fd < 0) return;
     aud_ep_purge(fd);                                                          /* an epoll set that is closed, or an audio descriptor that leaves its sets */
     if (fd == 0) return;
     for (int i = 0; i < AUD_MAXMAP; i++) if (aud_m[i].fd == fd) {
         struct aud_dev *d = &aud_t[aud_m[i].dev]; aud_m[i].fd = 0;
-        if (--d->refs <= 0) { d->refs = 0; d->fd = 0; return; }
+        if (--d->refs <= 0) { d->refs = 0; d->fd = 0; if (d->kind == AUD_SEQ) asq_close((int) (d - aud_t)); return; }
         if (d->fd == fd) for (int j = 0; j < AUD_MAXMAP; j++) if (aud_m[j].fd > 0 && &aud_t[aud_m[j].dev] == d) { d->fd = aud_m[j].fd; break; }
         return;
     }
@@ -211,6 +218,15 @@ static long aud_open_text(const char *txt, long flags) {
     if (w != n) { hs(HOP_close, fd, 0, 0, 0, 0, 0); return w < 0 ? w : -EIO; }
     return fd;
 }
+static int64_t aud_mono(void) { struct { int64_t s, n; } ts; hs(HOP_clock_gettime, 1 /* CLOCK_MONOTONIC */, (long) &ts, 0, 0, 0, 0); return ts.s * 1000000000LL + ts.n; }
+static int aud_nonblock(struct aud_dev *d) { long f = hs(HOP_fcntl, d->fd, 3 /* F_GETFL */, 0, 0, 0, 0); return f >= 0 && (f & O_NONBLOCK); }
+static long aud_sleep_until(int64_t t) {
+    int64_t n = aud_mono(); if (t <= n) return 0;
+    struct { int64_t s, n; } ts = { (t - n) / 1000000000LL, (t - n) % 1000000000LL };
+    return hs(HOP_nanosleep, (long) &ts, 0, 0, 0, 0, 0) == -EINTR ? -EINTR : 0;
+}
+static int64_t aud_ns(uint64_t frames, uint32_t rate) { return (int64_t) (frames * 1000000000ull / (rate ? rate : AUD_RATE)); }
+#include "audio_seq.inc.h"
 static long aud_open(int kind, long flags) {
     if (kind >= AUD_PF) return (flags & 3) ? -EACCES : aud_open_text(aud_ptext[kind - AUD_PF], flags);
     if (kind == AUD_PCM && (flags & 3) == 0) return -EINVAL;                  /* the playback node is opened for writing */
@@ -227,16 +243,10 @@ static long aud_open(int kind, long flags) {
     struct aud_dev *d = &aud_t[slot];
     memset(d, 0, sizeof *d); d->fd = (int) fd; d->kind = kind; d->st = AS_OPEN; d->fmt = 2; d->ch = 2; d->rate = AUD_RATE;
     if (aud_map_add((int) fd, slot) < 0) { hs(HOP_close, fd, 0, 0, 0, 0, 0); return -EMFILE; }
+    if (kind == AUD_SEQ) asq_open(slot);
+    if (kind == AUD_TIMER) memset(&tm_t[slot], 0, sizeof tm_t[slot]);
     return fd;
 }
-static int64_t aud_mono(void) { struct { int64_t s, n; } ts; hs(HOP_clock_gettime, 1 /* CLOCK_MONOTONIC */, (long) &ts, 0, 0, 0, 0); return ts.s * 1000000000LL + ts.n; }
-static int aud_nonblock(struct aud_dev *d) { long f = hs(HOP_fcntl, d->fd, 3 /* F_GETFL */, 0, 0, 0, 0); return f >= 0 && (f & O_NONBLOCK); }
-static long aud_sleep_until(int64_t t) {
-    int64_t n = aud_mono(); if (t <= n) return 0;
-    struct { int64_t s, n; } ts = { (t - n) / 1000000000LL, (t - n) % 1000000000LL };
-    return hs(HOP_nanosleep, (long) &ts, 0, 0, 0, 0, 0) == -EINTR ? -EINTR : 0;
-}
-static int64_t aud_ns(uint64_t frames, uint32_t rate) { return (int64_t) (frames * 1000000000ull / (rate ? rate : AUD_RATE)); }
 /* the device clock: d->dl is when everything accepted so far has been consumed (playback) or delivered (capture).  A transfer of `frames` frames moves it on by
  * their duration; the caller waits until the buffer is no more than one buffer ahead (playback) / the frames have arrived (capture).
  * Playback that falls behind the clock just starts again from now.  Capture that falls behind keeps what arrived meanwhile, up to one buffer (an older
@@ -274,6 +284,7 @@ static long aud_frames(struct aud_dev *d, const uint8_t *in, size_t frames) {
 static long aud_write(struct aud_dev *d, const uint8_t *in, size_t n) {       /* write(2): whole frames only */
     size_t fs = (size_t) (aud_bps(d->fmt) * d->ch), fr = n / fs;
     if (aud_isdir(d)) return -EBADF;                                          /* opened read-only */
+    if (d->kind == AUD_SEQ) return asq_write(d, in, n);
     if (d->kind != AUD_PCM) return -EINVAL;
     long r = aud_frames(d, in, fr);
     return r < 0 ? r : (long) (fr * fs);
@@ -297,6 +308,8 @@ static long aud_read(struct aud_dev *d, uint8_t *out, size_t n) {              /
     size_t fs = (size_t) (aud_bps(d->fmt) * d->ch), fr = n / fs;
     if (aud_isdir(d)) return -EISDIR;
     if (d->kind == AUD_CTL) return aud_read_events(d, out, n);
+    if (d->kind == AUD_SEQ) return asq_read(d, out, n);
+    if (d->kind == AUD_TIMER) return tm_read(d, out, n);
     if (d->kind != AUD_CAP) return -EINVAL;
     long r = aud_capture(d, out, fr);
     return r < 0 ? r : (long) (fr * fs);
@@ -464,31 +477,33 @@ static long aud_ioctl_ctl(struct aud_dev *d, uint32_t cmd, long arg) {
 }
 static long aud_ioctl(struct aud_dev *d, uint64_t cmd, long arg) {
     if (aud_isdir(d)) return -ENOTTY;
+    if (d->kind == AUD_SEQ) return asq_ioctl(d, (uint32_t) cmd, arg);
+    if (d->kind == AUD_TIMER) return tm_ioctl(d, (uint32_t) cmd, arg);
     return d->kind == AUD_CTL ? aud_ioctl_ctl(d, (uint32_t) cmd, arg) : aud_ioctl_pcm(d, (uint32_t) cmd, arg);
 }
 
 /* ---- the nodes in stat / access: character devices 116:0 (controlC0), 116:16 (pcmC0D0p) and 116:24 (pcmC0D0c); the directories /dev/snd and /proc/asound;
  * the text files of /proc/asound (regular, 0444) */
-static uint32_t aud_minor(int kind) { return kind == AUD_CTL ? 0 : kind == AUD_PCM ? 16 : 24; }
+static uint32_t aud_minor(int kind) { return kind == AUD_CTL ? 0 : kind == AUD_SEQ ? 1 : kind == AUD_TIMER ? 33 : kind == AUD_PCM ? 16 : 24; }
 static uint32_t aud_smode(int kind) { return aud_kdir(kind) ? 040755 : kind >= AUD_PF ? 0100444 : 020660; }
-static uint32_t aud_sino(int kind) { return 100 + (kind <= AUD_CAP ? aud_minor(kind) : (uint32_t) kind); }
+static uint32_t aud_sino(int kind) { return 100 + (aud_ischr(kind) ? aud_minor(kind) : (uint32_t) kind); }
 static void aud_stat(uint8_t *st, int kind) {                                 /* struct stat, x86_64 */
     memset(st, 0, 144);
     *(uint64_t*) (st + 8) = aud_sino(kind); *(uint64_t*) (st + 16) = aud_kdir(kind) ? 2 : 1; *(uint32_t*) (st + 24) = aud_smode(kind);
-    if (kind <= AUD_CAP) *(uint64_t*) (st + 40) = (116u << 8) | aud_minor(kind);
+    if (aud_ischr(kind)) *(uint64_t*) (st + 40) = (116u << 8) | aud_minor(kind);
     *(int64_t*) (st + 56) = 4096;
 }
 static void aud_statx(uint8_t *st, int kind) {                                /* struct statx */
     memset(st, 0, 256);
     *(uint32_t*) st = 0x7ff; *(uint32_t*) (st + 4) = 4096; *(uint32_t*) (st + 16) = aud_kdir(kind) ? 2 : 1; *(uint16_t*) (st + 28) = (uint16_t) aud_smode(kind);
     *(uint64_t*) (st + 32) = aud_sino(kind);
-    if (kind <= AUD_CAP) { *(uint32_t*) (st + 128) = 116; *(uint32_t*) (st + 132) = aud_minor(kind); }
+    if (aud_ischr(kind)) { *(uint32_t*) (st + 128) = 116; *(uint32_t*) (st + 132) = aud_minor(kind); }
 }
 
 /* ---- the directories: getdents64 (and the old getdents) of /dev/snd and /proc/asound, answered from a short table; d->pos is the next entry */
 static long aud_getdents(struct aud_dev *d, uint8_t *buf, size_t sz, int old) {
-    static const struct { const char *n; uint8_t t; } snd[] = { { ".", 4 }, { "..", 4 }, { "controlC0", 2 }, { "pcmC0D0c", 2 }, { "pcmC0D0p", 2 } },
-        prc[] = { { ".", 4 }, { "..", 4 }, { "card0", 4 }, { "cards", 8 }, { "devices", 8 }, { "pcm", 8 }, { "version", 8 } },   /* DT_DIR, DT_CHR, DT_REG */
+    static const struct { const char *n; uint8_t t; } snd[] = { { ".", 4 }, { "..", 4 }, { "controlC0", 2 }, { "pcmC0D0c", 2 }, { "pcmC0D0p", 2 }, { "seq", 2 }, { "timer", 2 } },
+        prc[] = { { ".", 4 }, { "..", 4 }, { "card0", 4 }, { "cards", 8 }, { "devices", 8 }, { "pcm", 8 }, { "timers", 8 }, { "version", 8 } },   /* DT_DIR, DT_CHR, DT_REG */
         card[] = { { ".", 4 }, { "..", 4 }, { "id", 8 }, { "pcm0c", 4 }, { "pcm0p", 4 } }, pcm[] = { { ".", 4 }, { "..", 4 }, { "info", 8 } };
     const int dev = d->kind == AUD_DIR;
 #define AUD_TAB(t) (tab = (const void*) (t), cnt = (int) (sizeof (t) / sizeof *(t)))
@@ -531,7 +546,17 @@ static int64_t aud_ready_at(struct aud_dev *d) {
     return 0;
 }
 /* the events an audio descriptor can report as ready */
-static short aud_pollmine(const struct aud_dev *d) { return d->kind == AUD_PCM ? 4 /* POLLOUT */ : d->kind == AUD_CAP || d->kind == AUD_CTL ? 1 /* POLLIN */ : 5; }
+static short aud_pollmine(const struct aud_dev *d) { return d->kind == AUD_PCM ? 4 /* POLLOUT */ : d->kind == AUD_CAP || d->kind == AUD_CTL || d->kind == AUD_TIMER ? 1 /* POLLIN */ : 5; }
+/* which of the events `want` are ready now; when none is, *next is lowered to the time one may become so */
+static short aud_ready(struct aud_dev *d, short want, int64_t *next) {
+    if (d->kind == AUD_SEQ) return asq_ready(d, want, next);
+    if (d->kind == AUD_TIMER) return tm_ready(d, want, next);
+    int64_t t = aud_ready_at(d);
+    if (t == 0) return want;
+    if (t > 0 && (*next < 0 || t < *next)) *next = t;
+    return 0;
+}
+static int aud_shared(const struct aud_dev *d) { return d->sub || d->kind == AUD_SEQ || d->kind == AUD_TIMER; }   /* another thread may make it ready */
 /* returns the number of ready descriptors (0 = timeout), -errno, or -ENOTSUP when the set is not all audio (the host handles it); timeout_ns < 0: wait for ever */
 static long aud_poll(uint8_t *fds, uint64_t nfds, int64_t timeout_ns) {
     struct { int fd; short ev, rev; } *f = (void*) fds;
@@ -545,13 +570,12 @@ static long aud_poll(uint8_t *fds, uint64_t nfds, int64_t timeout_ns) {
         for (uint64_t i = 0; i < nfds; i++) {
             f[i].rev = 0; if (f[i].fd < 0) continue;
             struct aud_dev *d = aud_find(f[i].fd); short mine = (short) (f[i].ev & aud_pollmine(d)); if (!mine) continue;
-            int64_t t = aud_ready_at(d);
-            if (t == 0) { f[i].rev = mine; n++; }
-            else if (t > 0 && (next < 0 || t < next)) next = t;
+            f[i].rev = aud_ready(d, mine, &next);
+            if (f[i].rev) n++;
         }
         if (n) return n;
         int64_t now = aud_mono(); if (end >= 0 && now >= end) return 0;
-        for (uint64_t i = 0; i < nfds; i++) { struct aud_dev *d = f[i].fd >= 0 ? aud_find(f[i].fd) : NULL; if (d && d->sub && (next < 0 || next > now + 20000000LL)) next = now + 20000000LL; }   /* another thread may change an element */
+        for (uint64_t i = 0; i < nfds; i++) { struct aud_dev *d = f[i].fd >= 0 ? aud_find(f[i].fd) : NULL; if (d && aud_shared(d) && (next < 0 || next > now + 20000000LL)) next = now + 20000000LL; }   /* another thread may change an element */
         int64_t until = next; if (end >= 0 && (until < 0 || end < until)) until = end;
         if (until < 0) until = now + 1000000000LL;                              /* nothing can become ready and no timeout: sleep, a signal interrupts */
         long e = aud_sleep_until(until); if (e < 0) return e;
@@ -635,14 +659,14 @@ static long aud_epoll_wait(int ep, uint8_t *out, int max, int tmo_ms, long sm) {
             if (!d) { e->used = 0; continue; }
             uint32_t m = e->ev & (uint32_t) aud_pollmine(d);
             if (!m) continue;
-            if (d->sub) sub = 1;
-            int64_t t = aud_ready_at(d);
-            if (t == 0) {
+            if (aud_shared(d)) sub = 1;
+            m = (uint32_t) aud_ready(d, (short) m, &next);
+            if (m) {
                 if (!e->armed || n >= max) continue;
                 *(uint32_t*) (out + 12 * n) = m; *(uint64_t*) (out + 12 * n + 4) = e->data; n++;
                 if (e->ev & AUD_EPOLLONESHOT) e->ev = 0;                       /* disabled until the next EPOLL_CTL_MOD */
                 else if (e->ev & AUD_EPOLLET) e->armed = 0;                     /* edge: again only after it has been not ready */
-            } else { e->armed = 1; if (t > 0 && (next < 0 || t < next)) next = t; }
+            } else e->armed = 1;
         }
         now = aud_mono();
         int64_t until = next;

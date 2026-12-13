@@ -68,6 +68,28 @@ static u64 jh_ptf(CPU *c, u64 zf, u64 cf) { u64 *f = &RF(c); *f &= ~(u64)(CF_ | 
 static u64 jh_cof(CPU *c, u64 cf, u64 of) { u64 *f = &RF(c); *f &= ~(u64)(CF_ | OF_); if (cf) *f |= CF_; if (of) *f |= OF_; return cf ? 1 : 0; }   /* imul, rol, ror: only CF and OF change; returns CF for the host flags (LZ_CFX) */
 /* pushf / popf with the slot size n (8, or 4 / 2 for i386): same as the interpreter's 9C / 9D (the store comes first, a fault leaves rsp unchanged; AC and ID are kept) */
 static void jh_pushf(CPU *c, u64 n) { push_n(c, RF(c) | 2, (int) n); }
+static void jh_flagop(CPU *c, u64 op) {                 /* 0 sahf (SF ZF AF PF CF from AH), 1 cmc, 2 clc, 3 stc, 4 lahf */
+    u64 *f = &RF(c);
+    if (op == 1) *f ^= CF_;
+    else if (op == 2) *f &= ~(u64) CF_;
+    else if (op == 3) *f |= CF_;
+    else if (op == 4) c->r[RAX] = (c->r[RAX] & ~0xff00ULL) | (((*f & 0xd5) | 2) << 8);
+    else *f = (*f & ~0xd5ULL) | ((c->r[RAX] >> 8) & 0xd5);
+}
+/* i386 one-offs, a = kind | register << 8 | immediate << 16: push r16, pop r16, push imm16, enter imm16, 0, xlat */
+static void jh_small32(CPU *c, u64 a) {
+    int k = (int) (a & 255), r = (int) ((a >> 8) & 15); u64 imm = a >> 16;
+    switch (k) {
+    case 0: push_n(c, c->r[r], 2); break;
+    case 1: { u64 v = pop_n(c, 2); setr(c, r, 2, 0, v); break; }
+    case 2: push_n(c, imm, 2); break;
+    case 3: push_n(c, c->r[RBP], 4); c->r[RBP] = c->r[RSP]; c->r[RSP] = (u32) (c->r[RSP] - imm); break;
+    default: c->r[RAX] = (c->r[RAX] & ~0xffULL) | (mrd((u32) (c->r[RBX] + (c->r[RAX] & 0xff)), 1) & 0xff); break;
+    }
+}
+static void jh_pusha(CPU *c, u64 n) { u64 sp0 = c->r[RSP]; for (int r = 0; r < 8; r++) push_n(c, r == RSP ? sp0 : c->r[r], (int) n); }
+static void jh_popa(CPU *c, u64 n) { for (int r = 7; r >= 0; r--) { u64 v = pop_n(c, (int) n); if (r != RSP) setr(c, r, (int) n, 0, v); } }
+static u64 jh_loop(CPU *c, u64 a32) { u64 v = a32 ? (u64)(u32)(c->r[RCX] - 1) : c->r[RCX] - 1; c->r[RCX] = v; return v; }
 static void jh_popf(CPU *c, u64 n) {
     u64 v = pop_n(c, (int) n); if (n == 2) v |= RF(c) & ~0xffffULL;
     RF(c) = (v & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_ | 0x40000 | 0x200000)) | 0x202;
@@ -1441,6 +1463,9 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_XRR:                                         /* xchg r, r */
         g_ld(0, j->ar, sz, j->rex); g_ld(1, j->br, sz, j->rex); g_st(1, j->ar, sz, j->rex); g_st(0, j->br, sz, j->rex); break;
     case JO_LDD: fl_flush(j->lvb); j_ea_x(j, 2, &rb, &off); m_ld(2, 0, 0, 0, rb, off); break;      /* mov Sreg, m16: the value is dropped, the load stays so that a bad address still faults */
+    case JO_FLAGOP: fl_flush(1); j_hc(j, (void*) jh_flagop, j->t); break;
+    case JO_SMALL32: fl_flush(j->lvb); j_hc(j, (void*) jh_small32, j->imm); break;
+    case JO_PUSHA: fl_flush(j->lvb); j_hc(j, j->t ? (void*) jh_popa : (void*) jh_pusha, j->sz); break;
     case JO_PUSHF: fl_flush(1); j_hc(j, (void*) jh_pushf, j->sz); break;      /* flags to memory, then one helper call (rare: CPU feature probes) */
     case JO_POPF:  fl_flush(1); j_hc(j, (void*) jh_popf, j->sz); break;
     case JO_MOVFS:                                       /* i386 mov r/m16|r32, Sreg: the selector is c->sel[t], a halfword load from the CPU struct */
@@ -1607,6 +1632,12 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_JRCXZ: {                                     /* jrcxz / jecxz: no flag is read; both exits chain, the flags are written back for the code they lead to */
         u64 next = j->ip + j->len;
         fl_flush(1);
+        if (j->t) {                                      /* loop: decrement, taken while the count is not zero */
+            j_hc(j, (void*) jh_loop, j->a32);
+            u32 *z = a_cbz_fwd(0, 0);
+            jx_direct(j->ip, j->target); jpatch19(z); jx_direct(j->ip, next);
+            return 1;
+        }
         g_ld(0, RCX, j->a32 ? 4 : 8, 0);                 /* zero-extended, so a 64-bit cbz tests ecx too */
         u32 *bt = a_cbz_fwd(0, 0);                       /* cbz x0, target */
         jx_direct(j->ip, next); jpatch19(bt); jx_direct(j->ip, j->target);

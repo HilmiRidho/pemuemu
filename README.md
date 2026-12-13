@@ -73,7 +73,7 @@ Options go after the rootfs name; use `--` before a command that starts with `-`
 | `--no-root-id` | do not fake root |
 | `-l, --link2symlink` | emulate hard links with symlinks |
 | `--no-default-binds` | do not share `/dev`, `/proc`, `/sys` (and no private `/dev/shm`) |
-| `--audio` | a dummy ALSA card `/dev/snd/*` (`controlC0`, `pcmC0D0p`, `pcmC0D0c`, like `snd-dummy`): playback is discarded, capture is silence. No `/dev/snd/timer` or `seq` |
+| `--audio` | a dummy ALSA card `/dev/snd/*` (PCM, mixer, timer, seq): playback is discarded, capture is silence |
 | `--host-shm` | use the host's `/dev/shm` (default: a per-session directory) |
 | `--host-ipc` | send System V IPC to the host kernel (default: handled by pemu, one key space per session) |
 | `--no-uring` | `io_uring` answers `ENOSYS`, so programs fall back to plain system calls |

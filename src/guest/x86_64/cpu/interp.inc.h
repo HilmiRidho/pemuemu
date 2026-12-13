@@ -391,8 +391,26 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
         case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
             modrm(c, &in, &m, 0); break;
         case 0x31: { u64 t = tsc_now(); c->r[RAX] = (u32) t; c->r[RDX] = t >> 32; break; }
-        case 0x01: {                                          /* the register forms xgetbv (0F 01 D0) and rdtscp (0F 01 F9); the rest is privileged */
+        case 0x00: {                                          /* sldt / str as a Linux process sees them under UMIP; lldt / ltr are privileged */
+            u8 b = *in.ip; int g = (b >> 3) & 7;
+            if (g == 2 || g == 3) { gp_fault(c); return; }
+            if (g > 1) goto bad;                              /* verr / verw are not emulated */
+            modrm(c, &in, &m, 0);
+            u64 sv = g ? 0x40 : 0;
+            if (m.ismem) mwr(m.ea, sv, 2); else setr(c, m.rm, opsz, in.rex, sv);
+            break; }
+        case 0x01: {                                          /* sgdt / sidt / smsw, xgetbv (0F 01 D0), rdtscp (0F 01 F9); the rest is privileged */
             u8 b = *in.ip++;
+            int g = (b >> 3) & 7;
+            if ((b < 0xC0 && (g == 0 || g == 1 || g == 4)) || (b >= 0xE0 && b <= 0xE7)) {
+                /* The dummy values Linux gives a user process (arch/x86/kernel/umip.c): packers and copy protections run sidt. */
+                in.ip--; modrm(c, &in, &m, 0);
+                if (g == 4) { if (m.ismem) mwr(m.ea, 0x80050033u, 2); else setr(c, m.rm, opsz, in.rex, 0x80050033u); break; }
+                u64 base = g ? 0xffffffffffff0000ULL : 0xfffffffffffe0000ULL;
+                mwr(m32 ? (u64)(u32)(m.ea + 2) : m.ea + 2, base, m32 ? 4 : 8);
+                mwr(m.ea, 0, 2);
+                break;
+            }
             if (b == 0xD0) { c->r[RAX] = 3; c->r[RDX] = 0; }                                   /* XCR0 = x87 | SSE (no AVX state is emulated) */
             else if (b == 0xF9) { u64 t = tsc_now(); c->r[RAX] = (u32) t; c->r[RDX] = t >> 32; c->r[RCX] = 0; }
             else if ((b < 0xC0 && (((b >> 3) & 7) == 2 || ((b >> 3) & 7) == 3 || ((b >> 3) & 7) >= 6)) || b == 0xC8 || b == 0xC9 || b == 0xD1 || b == 0xF8) { gp_fault(c); return; }   /* lgdt, lidt, lmsw, invlpg; monitor, mwait, xsetbv, swapgs */

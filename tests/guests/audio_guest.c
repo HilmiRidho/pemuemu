@@ -51,7 +51,45 @@ static int elem_read(int c, const char *name, int64_t *l, int64_t *r) {
 }
 static void sw_availmin(int fd, uint64_t am) { uint8_t sw[136]; memset(sw, 0, sizeof sw); *(uint64_t*) (sw + 16) = am; CHECK(ioctl(fd, 0xc0884113, sw) == 0, "SW_PARAMS"); }
 
+/* /dev/snd/timer and /dev/snd/seq */
+static void timer_and_seq(void) {
+    int t = open("/dev/snd/timer", O_RDONLY | O_NONBLOCK); CHECK(t >= 0, "open timer");
+    int tsel[13] = { 1, 0, -1, 0, 0 }; CHECK(ioctl(t, 0x40345410, tsel) == 0, "timer SELECT");
+    uint32_t tp[20] = { 1 /* AUTO */, 10 /* ticks of 1 ms */, 128, 2 }; CHECK(ioctl(t, 0x40505412, tp) == 0, "timer PARAMS");
+    uint32_t rec[2]; errno = 0; CHECK(read(t, rec, 8) < 0 && errno == EAGAIN, "a stopped timer has nothing to read");
+    CHECK(ioctl(t, 0x54a0, 0) == 0, "timer START");
+    struct pollfd pt = { t, POLLIN, 0 }; double t0 = now();
+    CHECK(poll(&pt, 1, 1000) == 1 && now() - t0 > 0.008 && now() - t0 < 0.5, "poll waits for the timer period");
+    usleep(50000); CHECK(read(t, rec, 8) == 8 && rec[0] == 1000000 && rec[1] >= 50, "read: resolution and accumulated ticks");
+    CHECK(ioctl(t, 0x54a1, 0) == 0, "timer STOP"); close(t);
+
+    int s = open("/dev/snd/seq", O_RDWR | O_NONBLOCK), me = -1; CHECK(s >= 0, "open seq");
+    CHECK(ioctl(s, 0x80045301, &me) == 0 && me >= 128, "seq CLIENT_ID");
+    uint8_t a[168], b[168]; memset(a, 0, sizeof a); a[0] = (uint8_t) me; *(uint32_t*) (a + 68) = 1 | 32; memcpy(b, a, sizeof b); *(uint32_t*) (b + 68) = 2 | 64;
+    CHECK(ioctl(s, 0xc0a85320, a) == 0 && ioctl(s, 0xc0a85320, b) == 0 && a[1] != b[1], "seq CREATE_PORT twice");
+    uint8_t sub[80]; memset(sub, 0, sizeof sub); sub[0] = (uint8_t) me; sub[1] = a[1]; sub[2] = (uint8_t) me; sub[3] = b[1];
+    CHECK(ioctl(s, 0x40505330, sub) == 0, "seq SUBSCRIBE");
+    errno = 0; CHECK(ioctl(s, 0x40505330, sub) < 0 && errno == EBUSY, "the same subscription twice is EBUSY");
+    uint8_t ev[28], got[84]; memset(ev, 0, sizeof ev); ev[0] = 6 /* NOTEON */; ev[3] = 253; ev[13] = a[1]; ev[14] = 254; ev[17] = 60; ev[18] = 100;
+    CHECK(write(s, ev, 28) == 28 && read(s, got, sizeof got) == 28 && got[0] == 6 && got[17] == 60 && got[15] == b[1], "a direct event reaches the subscriber");
+
+    uint8_t q[140]; memset(q, 0, sizeof q); CHECK(ioctl(s, 0xc08c5332, q) == 0, "seq CREATE_QUEUE"); int qn = *(int*) q;
+    uint8_t st[28]; memset(st, 0, sizeof st); st[0] = 30 /* START */; st[3] = 253; st[14] = 0; st[15] = 0; st[16] = (uint8_t) qn;
+    CHECK(write(s, st, 28) == 28, "queue START event");
+    ev[3] = (uint8_t) qn; *(uint32_t*) (ev + 4) = 48;            /* half a beat at 120 bpm, 96 ppq: 250 ms */
+    t0 = now(); CHECK(write(s, ev, 28) == 28, "schedule an event");
+    errno = 0; CHECK(read(s, got, sizeof got) < 0 && errno == EAGAIN, "a scheduled event is not there early");
+    struct pollfd ps = { s, POLLIN, 0 }; CHECK(poll(&ps, 1, 2000) == 1 && now() - t0 > 0.2 && now() - t0 < 0.6, "poll wakes when the event is due");
+    CHECK(read(s, got, sizeof got) == 28 && got[0] == 6, "the scheduled event");
+
+    static const char sx[5] = { (char) 0xf0, 1, 2, 3, (char) 0xf7 };     /* sysex: a variable-length event */
+    uint8_t x[33]; memset(x, 0, sizeof x); x[0] = 130; x[1] = 4; x[3] = 253; x[13] = a[1]; x[14] = 254; *(uint32_t*) (x + 16) = 5; memcpy(x + 28, sx, 5);
+    CHECK(write(s, x, 33) == 33 && read(s, got, sizeof got) == 56 && !memcmp(got + 28, sx, 5), "sysex round trip");
+    close(s);
+}
+
 int main(void) {
+    timer_and_seq();
     int c = open("/dev/snd/controlC0", O_RDWR);
     CHECK(c >= 0, "open controlC0");
     int ver = 0; CHECK(ioctl(c, 0x80045500, &ver) == 0 && ver != 0, "ctl PVERSION");
@@ -294,14 +332,14 @@ int main(void) {
         if (dd) {
             struct dirent *de; int dfd = dirfd(dd);
             while ((de = readdir(dd))) {
-                if (!strcmp(de->d_name, "controlC0") || !strcmp(de->d_name, "pcmC0D0p") || !strcmp(de->d_name, "pcmC0D0c")) { seen++; CHECK(de->d_type == DT_CHR, "d_type of a node is DT_CHR"); }
+                if (!strcmp(de->d_name, "controlC0") || !strcmp(de->d_name, "pcmC0D0p") || !strcmp(de->d_name, "pcmC0D0c") || !strcmp(de->d_name, "seq") || !strcmp(de->d_name, "timer")) { seen++; CHECK(de->d_type == DT_CHR, "d_type of a node is DT_CHR"); }
                 else CHECK(!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."), "no other names in /dev/snd");
             }
-            CHECK(seen == 3, "readdir lists the three nodes");
+            CHECK(seen == 5, "readdir lists the five nodes");
             CHECK(fstatat(dfd, "pcmC0D0p", &st, 0) == 0 && S_ISCHR(st.st_mode), "fstatat relative to the directory descriptor");
             CHECK(faccessat(dfd, "nope", F_OK, 0) < 0, "an unknown name below the directory does not exist");
             int nfd = openat(dfd, "controlC0", O_RDWR); int v = 0; CHECK(nfd >= 0 && ioctl(nfd, 0x80045500, &v) == 0, "openat relative to the directory descriptor"); if (nfd >= 0) close(nfd);
-            rewinddir(dd); seen = 0; while ((de = readdir(dd))) seen++; CHECK(seen == 5, "rewinddir and a second pass");
+            rewinddir(dd); seen = 0; while ((de = readdir(dd))) seen++; CHECK(seen == 7, "rewinddir and a second pass");
             closedir(dd);
         }
         char buf[512]; int fd = open("/proc/asound/cards", O_RDONLY); ssize_t k = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;

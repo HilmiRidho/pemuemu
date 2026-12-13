@@ -28,7 +28,9 @@ static long sys64(CPU *c, int *noset, u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64
     u64 keep[16]; memcpy(keep, c->r, sizeof keep);
     c->r[RAX] = n; c->r[RDI] = a0; c->r[RSI] = a1; c->r[RDX] = a2; c->r[10] = a3; c->r[8] = a4; c->r[9] = a5;
     g_c32_regs = keep;                                    /* a thread made by clone starts with these (guest.inc.h) */
+    unsigned long keep_nr = log_nr; log_nr = n;            /* so that a "refused" line in pemu.log names the call */
     long r = gsys(c, noset);
+    log_nr = keep_nr;
     g_c32_regs = NULL;
     u64 ax = c->r[RAX], sp = c->r[RSP];
     memcpy(c->r, keep, sizeof keep);
@@ -100,6 +102,7 @@ struct ts32 { s32 sec, nsec; };
 #include "compat32_sock.inc.h"                             /* socketcall and the socket calls */
 #include "compat32_sys.inc.h"                              /* select, wait4, statfs, mremap, futex, ... */
 #include "compat32_ipc.inc.h"                              /* System V IPC */
+#include "compat32_snd.inc.h"                              /* ALSA ioctls of the --audio card */
 
 /* VFAT_IOCTL_READDIR_BOTH / _SHORT (Wine asks for the short name of a file on a FAT volume): the argument is two struct __fat_dirent,
  * 268 bytes each for i386 (ino 0, off 4, reclen 8, name 10) and 280 for x86_64 (ino 0, off 8, reclen 16, name 18), so the request number
@@ -121,12 +124,20 @@ static long c32_vfat_readdir(CPU *c, int *noset, u32 fd, u32 req, u32 arg) {
 
 /* ioctl: only requests whose argument has the same layout in both ABIs; struct ifreq is 32 bytes here and 40 there */
 static long c32_ioctl(CPU *c, int *noset, u32 fd, u32 req, u32 arg) {
+    long snd;
+    if (c32_snd(c, noset, fd, req, arg, &snd)) return snd;
     switch (req) {
     /* FS_IOC_GETFLAGS / SETFLAGS / GETVERSION / SETVERSION (lsattr, chattr, Wine): the i386 numbers say sizeof(long) == 4, the argument is an int in both ABIs */
     case 0x80046601u: case 0x40046602u: case 0x80047601u: case 0x40047602u:
         return S(16, SX(fd), (req & ~0x3fff0000u) | 0x00080000u, arg, 0, 0, 0);
     case 0x82187201u: case 0x82187202u:
         return c32_vfat_readdir(c, noset, fd, req, arg);
+    /* FS_IOC_FIEMAP (dpkg): struct fiemap and struct fiemap_extent hold fixed-width fields at the same offsets in both ABIs */
+    case 0xc020660bu:
+    /* ALSA control device, the requests whose argument is the same in both ABIs (Wine probes them): PVERSION, CARD_INFO, SUBSCRIBE_EVENTS,
+     * PCM_NEXT_DEVICE, PCM_INFO, PCM_PREFER_SUBDEVICE.  The element and PCM stream requests differ (pointers, long) and stay untranslated. */
+    case 0x80045500u: case 0x81785501u: case 0xc0045516u: case 0x80045530u: case 0xc1205531u: case 0x40045532u:
+        return S(16, SX(fd), req, arg, 0, 0, 0);
     case 0x8913: case 0x8914: case 0x8915: case 0x8916: case 0x8919: case 0x891b: case 0x8921: case 0x8927: case 0x8933: case 0x8910: {
         u8 t[40]; long r; memset(t, 0, sizeof t); memcpy(t, PTR(arg), 32);
         r = S(16, SX(fd), req, (uintptr_t) t, 0, 0, 0);
@@ -170,6 +181,7 @@ static long compat32_gsys(CPU *c, int *noset) {
     case 15:  return S(90, a, b, 0, 0, 0, 0);                              /* chmod */
     case 19:  { r = S(8, SX(a), SX(b), d, 0, 0, 0); return r > 0x7fffffffL ? -EOVERFLOW : r; }   /* lseek */
     case 20:  return S(39, 0, 0, 0, 0, 0, 0);                              /* getpid */
+    case 26:  return S(101, a, b, d, e, 0, 0);                             /* ptrace: refused by the deny table, EPERM, as for x86_64 guests */
     case 33:  return S(21, a, b, 0, 0, 0, 0);                              /* access */
     case 37:  return S(62, SX(a), b, 0, 0, 0, 0);                          /* kill */
     case 38:  return S(82, a, b, 0, 0, 0, 0);                              /* rename */
