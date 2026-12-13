@@ -455,6 +455,7 @@ static long compat32_gsys(CPU *c, int *noset) {
     case 400: return c32_msgsnd(c, noset, a, b, d, e);
     case 401: return c32_msgrcv(c, noset, a, b, d, e, f);
     case 402: return c32_ipcctl(c, noset, 2, a, 0, b, d);
+    case 384: return a == 0x1011 ? 1 : a == 0x1012 ? (b ? 0 : -ENODEV) : -EINVAL;   /* arch_prctl: cpuid on/off as for x86_64; glibc probes other codes at start-up and takes EINVAL */
     case 311: case 386: return -ENOSYS;                                    /* set_robust_list, rseq: libc carries on without them */
     default:
         log_ev("unsupported-syscall32", n, "i386 syscall %u is not translated yet", n);

@@ -853,7 +853,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_PUSH:
         if (j->pr == 2) break;                           /* done by the stp of the push before it */
         fl_flush(j->lvb);
-        if (j->pr == 1) { int a = j_preg(j, 0, 8), b = j_preg(j + 1, 0, 8); E(0xA9800000u | (u32)(-2 & 0x7f) << 15 | (u32) a << 10 | (u32) pin(RSP) << 5 | (u32) b); break; }   /* push a; push b = stp b, a, [rsp, #-16]! (a faulting store does not write rsp back) */
+        if (j->pr == 1) { int a = j_preg(j, 0, 8), b = j_preg(j + 1, 0, 8); E((g_j32 ? 0x29800000u : 0xA9800000u) | (u32)(-2 & 0x7f) << 15 | (u32) a << 10 | (u32) pin(RSP) << 5 | (u32) b); break; }   /* push a; push b = stp b, a, [rsp, #-16]! (a faulting store does not write rsp back) */
         if (j->at == OT_REG && j_preg(j, 0, j->sz) >= 0) { j_push(j_preg(j, 0, j->sz)); break; }      /* a pinned register is stored as it is */
         if (j->at == OT_REG) g_ld(0, j->ar, j->sz, 0);
         else if (j->at == OT_MEM) { j_ea_x(j, j->sz, &rb, &off); m_ld(j->sz, 0, 0, 0, rb, off); }      /* push m64: the address is computed before rsp moves */
@@ -869,7 +869,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_POP:
         if (j->pr == 2) break;
         fl_flush(j->lvb);
-        if (j->pr == 1) { E(0xA8C00000u | 2u << 15 | (u32) j_preg(j + 1, 0, 8) << 10 | (u32) pin(RSP) << 5 | (u32) j_preg(j, 0, 8)); break; }       /* pop a; pop b = ldp a, b, [rsp], #16 */
+        if (j->pr == 1) { E((g_j32 ? 0x28C00000u : 0xA8C00000u) | 2u << 15 | (u32) j_preg(j + 1, 0, 8) << 10 | (u32) pin(RSP) << 5 | (u32) j_preg(j, 0, 8)); break; }       /* pop a; pop b = ldp a, b, [rsp], #16 */
         if (j->at == OT_MEM) {                           /* pop m64: load [rsp], store to the address, then move rsp (a fault in either access leaves rsp unchanged) */
             int hs = pin(RSP);
             if (hs >= 0) m_ld(j->sz, 0, 0, 0, hs, 0); else { c_ld(1, OFF_R(RSP)); m_ld(j->sz, 0, 0, 0, 1, 0); }

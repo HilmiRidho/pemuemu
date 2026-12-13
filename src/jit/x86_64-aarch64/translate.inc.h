@@ -126,11 +126,11 @@ static void jtranslate_one(u64 pc) {                      /* the caller is not a
         else if (ji[i].sz >= 4) ji[i].fuse = 2;                       /* the exits that may read the flags rebuild them (fl_mat) */
         if (ji[i].fuse == 1 && ji[i].sz < 4 && c->t >= 2 && c->t <= 7) ji[i].fn = 1;      /* b, ae, e, ne, be, a: Z and C only */
     }
-    if (!g_jmt && !g_j32 && pin(RSP) >= 0)                            /* consecutive push / pop of pinned registers (function prologues and epilogues): one stp / ldp for two */
+    if (!g_jmt && pin(RSP) >= 0)                            /* consecutive push / pop of pinned registers (function prologues and epilogues): one stp / ldp for two */
         for (int i = 0; i + 1 < n; i++) {
             JI *a = &ji[i], *b = &ji[i + 1];
             if (a->op != b->op || (a->op != JO_PUSH && a->op != JO_POP) || a->at != OT_REG || b->at != OT_REG) continue;
-            int ra = j_preg(a, 0, 8), rb2 = j_preg(b, 0, 8);
+            int ra = j_preg(a, 0, a->sz), rb2 = j_preg(b, 0, b->sz);            /* sz: the stack slot, 8 or (i386) 4 */
             if (ra < 0 || rb2 < 0 || a->ar == RSP || b->ar == RSP) continue;
             if (a->op == JO_POP && ra == rb2) continue;                        /* ldp with the same destination twice is unpredictable */
             a->pr = 1; b->pr = 2; i++;
