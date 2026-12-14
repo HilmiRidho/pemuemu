@@ -55,6 +55,10 @@ static void same(const char *what, const CPU *a, const CPU *b, u64 va, u64 vb, l
         printf("\n");
     }
 }
+/* the bytes of a register value that mean something: on an x86_64 host the 80-bit format sits in the first 10 of the 16 bytes of a long double, the other 6 are padding
+ * whose content depends on the compiler (how the value left the x87 stack), so comparing sizeof (long double) bytes reported a difference where there was none */
+#define LD_SIG_BYTES (X87_NATIVE ? 10 : (int) sizeof(long double))
+static int ld_same(const long double *a, const long double *b) { return memcmp(a, b, (size_t) LD_SIG_BYTES) == 0; }
 static void fresh(CPU *c, u16 fcw) { memset(c, 0, sizeof *c); c->fcw = fcw; c->fsw = 0x0200 & (u16)(rnd() & 0x200); }
 static u64 bits_d(double d) { u64 b; memcpy(&b, &d, 8); return b; }
 static u64 bits_f(float f) { u32 b; memcpy(&b, &f, 4); return b; }
@@ -83,14 +87,14 @@ int main(void) {
         { u64 bd = rnd(); if (it & 1) { bd &= ~(0x7ffULL << 52); bd |= (u64)((it >> 1) % 0x7ff) << 52; if (!(it & 6)) bd &= ~0xfffffffffffffULL; } double dv; memcpy(&dv, &bd, 8);
           fresh(&c0, fcw); c1 = c0; g_x87_lean = 0; long double r0 = x_from_d(&c0, dv); g_x87_lean = 1; long double r1 = x_from_d(&c1, dv);
           u8 q0[10], q1[10]; ld_to80(r0, q0); ld_to80(r1, q1); u64 w0, w1; u16 s0, s1; memcpy(&w0, q0, 8); memcpy(&w1, q1, 8); memcpy(&s0, q0 + 8, 2); memcpy(&s1, q1 + 8, 2);
-          same("x_from_d", &c0, &c1, w0 ^ s0, w1 ^ s1, r0, r1); if (memcmp(q0, q1, 10) || memcmp(&r0, &r1, sizeof r0)) { nfail++; printf("MISMATCH x_from_d value %016llx\n", (unsigned long long) bd); }
+          same("x_from_d", &c0, &c1, w0 ^ s0, w1 ^ s1, r0, r1); if (memcmp(q0, q1, 10) || !ld_same(&r0, &r1)) { nfail++; printf("MISMATCH x_from_d value %016llx\n", (unsigned long long) bd); }
           u32 bf = (u32) rnd(); if (it & 1) { bf &= ~(0xffu << 23); bf |= (u32)((it >> 1) % 0xff) << 23; if (!(it & 6)) bf &= ~0x7fffffu; } float fv; memcpy(&fv, &bf, 4);
           fresh(&c0, fcw); c1 = c0; g_x87_lean = 0; r0 = x_from_f(&c0, fv); g_x87_lean = 1; r1 = x_from_f(&c1, fv);
           ld_to80(r0, q0); ld_to80(r1, q1);
-          same("x_from_f", &c0, &c1, 0, 0, r0, r1); if (memcmp(q0, q1, 10) || memcmp(&r0, &r1, sizeof r0)) { nfail++; printf("MISMATCH x_from_f value %08x\n", bf); }
+          same("x_from_f", &c0, &c1, 0, 0, r0, r1); if (memcmp(q0, q1, 10) || !ld_same(&r0, &r1)) { nfail++; printf("MISMATCH x_from_f value %08x\n", bf); }
           s64 iv = (s64)(rnd() >> (rnd() % 65)); if (rnd() & 1) iv = -iv; if (!(it & 63)) iv = (it & 64) ? INT64_MIN : (s64)(rnd() & 3) - 1;
           g_x87_lean = 0; r0 = (long double) iv; g_x87_lean = 1; r1 = xl_from_s64(iv);
-          nchk++; if (memcmp(&r0, &r1, sizeof r0)) { if (nfail++ < 30) printf("MISMATCH fild %lld\n", (long long) iv); } }
+          nchk++; if (!ld_same(&r0, &r1)) { if (nfail++ < 30) printf("MISMATCH fild %lld\n", (long long) iv); } }
     }
     printf("x87 lean: %lu comparisons, %lu mismatches\n", nchk, nfail);
     if (nfail) { printf("x87 lean: FAILED\n"); return 1; }
