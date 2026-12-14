@@ -1,0 +1,5 @@
+loop 00000bb8
+ret 00000064
+cross 00000001
+jcc32 0000000a
+done

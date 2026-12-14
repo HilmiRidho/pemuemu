@@ -51,7 +51,6 @@ static void jtranslate_one(u64 pc) {                      /* the caller is not a
     JI ji[JMAXI]; int n = 0; u64 ip = pc;
     int sb = !!(g_jopt & JOPT_SB), rsb = !!(g_jopt & JOPT_RSB);
     while (n < JMAXI) {                                   /* decoding reads guest code but touches no JIT state: a fault here is the guest's fault, and no lock is held */
-        if (n && (ip & 0xfff) > 4096 - 16) break;               /* an instruction may cross into a page we have not looked at */
         JI *j = &ji[n];
         if (!jdecode(j, ip)) { memset(j, 0, sizeof *j); j->ip = ip; j->op = JO_FBT; j->fr = j->fw = 1; n++; break; }
         n++;
@@ -84,7 +83,8 @@ static void jtranslate_one(u64 pc) {                      /* the caller is not a
     if ((u64)(jlim - jcur) < 2 * JBLOCK_MAX || jmapn + 4 * JMAXI > JMAP_CAP || jhn * 2 > (1u << JH_BITS) || jpgn > (1u << JPG_BITS) / 2) jit_stw_locked();   /* jpg: open addressing with no other exit, a full table would loop in jpg_add */
     for (int i = 0; i < n; i++)
         if (ji[i].op == JO_FB || ji[i].op == JO_FBT) {                  /* not translated: runs in the interpreter (once per opcode variant in the log) */
-            const u8 *q_ = (const u8*) ji[i].ip; char nm_[40]; if (jfb_bydesign(q_)) continue;
+            if ((ji[i].ip & 0xfff) > 4096 - 16) continue;      /* page-end instructions are not counted (they were interpreted one by one before too) */
+            u8 qb_[16]; const u8 *q_ = jbytes(ji[i].ip, qb_); char nm_[40]; if (jfb_bydesign(q_)) continue;
             jfb_keyname(jfb_key(q_), nm_);
             PEMU_NEG("jit-fallback", jfb_key(q_), "rip=%#llx instruction [%s] is not translated, runs in the interpreter: %02x %02x %02x %02x %02x %02x",
                      (unsigned long long) ji[i].ip, nm_, q_[0], q_[1], q_[2], q_[3], q_[4], q_[5]);
@@ -92,7 +92,7 @@ static void jtranslate_one(u64 pc) {                      /* the caller is not a
     if (g_jstats)
         for (int i = 0; i < n; i++)
             if (ji[i].op == JO_FB || ji[i].op == JO_FBT) {
-                jfbh[jfb_idx((const u8*) ji[i].ip)]++; jfbv[jfb_key((const u8*) ji[i].ip)]++; JST3(jfb3, ji[i].ip); jst_fb++;
+                if ((ji[i].ip & 0xfff) <= 4096 - 16) { u8 qb_[16]; const u8 *q_ = jbytes(ji[i].ip, qb_); jfbh[jfb_idx(q_)]++; jfbv[jfb_key(q_)]++; JST3(jfb3, ji[i].ip); jst_fb++; }
             }
     for (int i = 0; i < n; i++) {                                 /* pages that now hold translated code */
         jpg_add(ji[i].ip >> 12);
@@ -116,6 +116,10 @@ static void jtranslate_one(u64 pc) {                      /* the caller is not a
         JI *c = &ji[i + 1];
         if (c->op != JO_JCC || !(g_jopt & JOPT_FUSE)) continue;
         int freeexit = c->cnt ? (!c->lva && c->dt) : (c->dt && c->dn);
+        if (ji[i].op == JO_PTEST && c->t >= 2 && c->t <= 5) {            /* ptest + b / ae / e / ne, the flags dead afterwards: the host flags are set from the two 64-bit tests, no helper call */
+            if (freeexit) { ji[i].fuse = 3; ji[i].fn = c->t; }
+            continue;
+        }
         int kind = jfuse_form(&ji[i]);
         if (kind < 0 || !jmap_ok(kind, c->t)) continue;
         if (freeexit) {
@@ -211,7 +215,7 @@ static void jit_dispatch(CPU *c) {
         u64 pc = c->rip;
         if (c->patch == 1) {                                  /* the block ended with an instruction the translator does not handle: interpret it here */
             c->patch = 0;
-            if (__builtin_expect(g_jstats, 0)) { jdyn[jfb_idx((const u8*) pc)]++; jdynv[jfb_key((const u8*) pc)]++; JST3(jdyn3, pc); jst_dyn++; }
+            if (__builtin_expect(g_jstats, 0)) if ((pc & 0xfff) <= 4096 - 16) { u8 qb_[16]; const u8 *q_ = jbytes(pc, qb_); jdyn[jfb_idx(q_)]++; jdynv[jfb_key(q_)]++; JST3(jdyn3, pc); jst_dyn++; }
             if (!c->m32 && ((const u8*) pc)[0] == 0x0F && ((const u8*) pc)[1] == 0x05) {   /* syscall: what step() does for it, without decoding the instruction again */
                 c->rip = pc + 2; c->r[RCX] = c->rip; c->r[11] = RF(c); g_os->syscall(c); return;
             }
@@ -222,7 +226,7 @@ static void jit_dispatch(CPU *c) {
         u32 *code = jfind(pc);
         if (!code) {
             jreg_leave(t);
-            if ((pc & 0xfff) > 4096 - 16 || jit_is_rwx(pc)) { c->patch = 0; if (c->m32) step32(c); else step(c); return; }     /* interpret: see header comment */
+            if (jit_is_rwx(pc)) { c->patch = 0; if (c->m32) step32(c); else step(c); return; }     /* interpret: see header comment */
             jtranslate(pc);
             continue;
         }
@@ -397,7 +401,7 @@ static int jit_init(void) {
       } }
     for (int i = 0; i < 8; i++) {                                 /* the register map: see tcg_target.inc.h */
         jpin_map[i] = (g_jopt & JOPT_PIN) ? (s8) jpin_base[i] : -1;
-        jpin_map[8 + i] = (g_jopt & JOPT_PIN16) ? (s8) jpin_ext[i] : -1;
+        jpin_map[8 + i] = (g_jopt & JOPT_PIN16) && !g_j32 ? (s8) jpin_ext[i] : -1;     /* i386 has no r8..r15: nothing to save around a helper call or at a block exit */
     }
 #ifdef PEMU_JIT_EMBED
     g_jacq = !(g_jopt & JOPT_ACQ) ? 0 : getenv("PEMU_JIT_LDAPR") ? 2 : 1;      /* the interpreter of tests/oracle/aarch64/ executes ldar/stlr, and ldapr (PEMU_EMBED only) */

@@ -39,7 +39,7 @@ static void jfb_keyname(unsigned k, char *out) {
              (k >> 12) & 1 ? "w " : "", idx >= 256 ? "0f " : "", idx & 255, ext);
 }
 static void jh_step(CPU *c) {
-    if (__builtin_expect(g_jstats, 0)) { jdyn[jfb_idx((const u8*) c->rip)]++; jdynv[jfb_key((const u8*) c->rip)]++; JST3(jdyn3, c->rip); jst_dyn++; }
+    if (__builtin_expect(g_jstats, 0) && (c->rip & 0xfff) <= 4096 - 16) { u8 qb_[16]; const u8 *q_ = jbytes(c->rip, qb_); jdyn[jfb_idx(q_)]++; jdynv[jfb_key(q_)]++; JST3(jdyn3, c->rip); jst_dyn++; }
     if (c->m32) step32(c); else step(c);
 }
 
@@ -219,6 +219,7 @@ static void fl_flush(int live) {
     if (fl.pend) { if (live) fl_spill(); fl.pend = 0; }
 }
 
+#define JCB 0x100
 /* x86 condition code -> A64 condition for the host flags left by the last producer.
  * returns 0 normal (*cc set), 1 always true, 2 always false, -1 not expressible */
 static int jmapcc(int x86cc, int *cc) {
@@ -235,6 +236,8 @@ static int jmapcc(int x86cc, int *cc) {
     int v = fl.kind == LZ_CFX ? cfx_t[x86cc] : fl.kind == LZ_ZFX ? zfx_t[x86cc] : fl.kind == LZ_FCMP ? fc_t[x86cc] : fl.kind == LZ_SUB ? sub_t[x86cc] : fl.kind == LZ_ADD ? add_t[x86cc] : fl.kind >= LZ_INC ? id_t[x86cc] : fl.kind >= LZ_SHL ? sh_t[x86cc] : log_t[x86cc];
     if (v == -2) return 2;
     if (v == -3) return 1;
+    /* after inc/dec with the lazy flags still in x9-x11 (fl.pend): lb (x10) is the CF they passed through, so b / ae are cbnz / cbz on it (glibc's strlen: dec; jae on the CF of an add) */
+    if (v < 0 && (fl.kind == LZ_INC || fl.kind == LZ_DEC) && fl.pend && (x86cc == 2 || x86cc == 3)) { *cc = JCB | (x86cc == 2 ? 32 : 0) | 10; return 0; }
     if (v < 0) return -1;
     *cc = v; return 0;
 }
@@ -242,7 +245,6 @@ static int jmapcc(int x86cc, int *cc) {
 /* The effective address of j as base register + immediate. ui: the access (of sz bytes) can take JEA_UI, an unsigned scaled immediate (single thread: m_ld / m_st only); otherwise
  * *roff is in -256..255. Uses x12 and x16 (*rb is x12 or a pinned register). */
 /* A branch condition is either an A64 condition code (0..15) or, with JCB set, cbz / cbnz on a host register: JCB | 64 (64-bit) | 32 (cbnz) | register. */
-#define JCB 0x100
 static inline int jcond_inv(int cc) { return (cc & JCB) ? cc ^ 0x20 : cc ^ 1; }
 static u32 *a_jcond_fwd(int cc) {                               /* forward branch, patched with jpatch19 */
     if (!(cc & JCB)) return a_bcond_fwd(cc);
@@ -794,6 +796,23 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_SHD: {
         int memf = j->at == OT_MEM, nb = (int) j->imm;
         if (j->cnt != 2 && !nb) break;                   /* a zero count changes nothing */
+        if (!memf && sz == 4 && !j->lva) {               /* 32-bit register shld / shrd and nobody reads the flags: no helper (libgcc's 64-bit shifts, hashes) */
+            int d = j_preg(j, 0, 4), s2 = j_preg(j, 1, 4), cr = j->cnt == 2 ? pin(RCX) : 0;
+            if (d >= 0 && s2 >= 0 && cr >= 0) {
+                fl_flush(j->lvb); fl.nz = 0;
+                if (j->cnt != 2) E(0x13800000u | (u32) (j->t ? d : s2) << 16 | (u32) (j->t ? nb : 32 - nb) << 10 | (u32) (j->t ? s2 : d) << 5 | (u32) d);   /* extr wd, wn, wm, #lsb: shld d,s,n = (d:s) >> (32-n); shrd d,s,n = (s:d) >> n */
+                else {
+                    E(0x12001000u | (u32) cr << 5 | 0u);                                   /* and w0, wcl, #31 */
+                    E(0x4B000000u | 0u << 16 | 31u << 5 | 1u);                             /* neg w1, w0 */
+                    E((j->t ? 0x1AC02400u : 0x1AC02000u) | 0u << 16 | (u32) d << 5 | 2u); /* shld: lslv w2, wd, w0; shrd: lsrv w2, wd, w0 */
+                    E((j->t ? 0x1AC02000u : 0x1AC02400u) | 1u << 16 | (u32) s2 << 5 | 1u);/* shld: lsrv w1, ws, w1; shrd: lslv w1, ws, w1 */
+                    E(0x2A000000u | 1u << 16 | 2u << 5 | 2u);                              /* orr w2, w2, w1 */
+                    E(0x7100001Fu);                                                        /* cmp w0, #0 */
+                    E(0x1A800000u | (u32) d << 16 | 1u << 12 | 2u << 5 | (u32) d);         /* csel wd, w2, wd, ne: a count of 0 mod 32 leaves wd alone */
+                }
+                break;
+            }
+        }
         fl_flush(j->lva ? 1 : j->lvb); fl.nz = 0;
         if (memf) j_ea(j, &rb, &off);
         j_opld(1, j, 0, sz, rb, off); g_ld(2, j->br, sz, j->rex);
@@ -1570,6 +1589,12 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         q_log(3, 3, 1, 0);                               /* bic v3, v1, v0 */
         q_v3(15, 3, 4, 2, 2); q_log(1, 4, 4, 2); f_tox(8, 3, 4);                 /* x3 = v2.d[0] | v2.d[1]  (zip2 .2d brings the high half down) */
         q_v3(15, 3, 5, 3, 3); q_log(1, 5, 5, 3); f_tox(8, 5, 5);                 /* x5 = v3.d[0] | v3.d[1] */
+        if (j->fuse == 3) {                              /* the jcc behind it (b / ae: fn 2, 3; e / ne: 4, 5) is the only reader: the host flags are what a sub would leave */
+            if (j->fn <= 3) E(0xF1000400u | 5u << 5 | 31u);          /* subs xzr, x5, #1: borrow (host C = 0) iff x5 == 0 iff CF */
+            else a_addsub(1, 1, 1, 31, 3, 31);                       /* cmp x3, #0: host Z = ZF */
+            fl.kind = LZ_SUB; fl.sz = 8; fl.nz = 1; fl.pend = 0; fl.fz = 0;
+            break;
+        }
         a_addsub(1, 1, 1, 31, 3, 31); a_cset(1, 0);      /* cmp x3, #0; cset w1, eq: ZF */
         a_addsub(1, 1, 1, 31, 5, 31); a_cset(2, 0);      /* cmp x5, #0; cset w2, eq: CF */
         a_mov(0, RCPU); j_callabs((void*) jh_ptf);

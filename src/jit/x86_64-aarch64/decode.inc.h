@@ -24,6 +24,7 @@ static inline int jterm(const JI*j) {
     return j->op >= JO_JMP || j->op == JO_FBT;
 }
 
+static __thread s64 jd_adj;                                    /* guest address minus buffer address of the bytes being decoded (0 when they are read in place) */
 static void jmodrm(const u8 **pp, JI *j, JM *m, int immbytes) {      /* same semantics as modrm() but static */
     const u8 *p = *pp; u8 b = *p++; int rex = j->rex, ripr = 0, mod = b >> 6;
     m->reg = ((b >> 3) & 7) | ((rex & 4) << 1); m->rm = (b & 7) | ((rex & 1) << 3); m->ismem = mod != 3;
@@ -36,7 +37,7 @@ static void jmodrm(const u8 **pp, JI *j, JM *m, int immbytes) {      /* same sem
     } else if ((b & 7) == 5 && mod == 0) { j->disp = g_j32 ? (s64)(u32) rd32s(p) : rd32s(p); p += 4; ripr = !g_j32; }
     else j->base = (s8) m->rm;
     if (mod == 1) { j->disp += (s8) *p; p += 1; } else if (mod == 2) { j->disp += rd32s(p); p += 4; }
-    if (ripr) j->disp += (s64)(u64)(p + immbytes);                   /* rip-relative: absolute address */
+    if (ripr) j->disp += (s64)((u64)(p + immbytes) + (u64) jd_adj);            /* rip-relative: absolute address */
     *pp = p;
 }
 static const u8 *jmodrm_skip(const u8 *p) {
@@ -205,9 +206,10 @@ static int jsse38(JI *j, u8 o3, int ismem) {
 }
 
 /* Decode one instruction. Returns 0 if its length is unknown (the translator ends the block before it). */
-static int jdecode(JI *j, u64 ip) {
+static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
     memset(j, 0, sizeof *j);
-    const u8 *s = (const u8*) ip, *p = s;
+    jd_adj = (s64)(ip - (u64) bytes);
+    const u8 *s = bytes, *p = s;
     int p66 = 0, seg = 0, a32 = 0, lock = 0, pf3 = 0, pf2 = 0;
     for (int k = 0; k < 14; k++) {
         u8 b = *p;
@@ -751,3 +753,23 @@ static int jdecode(JI *j, u64 ip) {
     return 1;
 }
 
+
+/* Decode the instruction at ip. In the last 15 bytes of a page the instruction may need bytes of the next page, which may be unmapped (a fault there belongs to the guest,
+ * later, not to the translator). So there the bytes of this page are copied into a buffer, padded once with 0x00 and once with 0xff, and the instruction is accepted only if
+ * both decodes agree and it ends inside the page. An instruction that crosses the page (or whose decode depends on the padding) is reported as unknown (return 0). */
+static int jdecode(JI *j, u64 ip) {
+    u32 off = (u32) (ip & 0xfff);
+    if (off <= 4096 - 16) return jdecode_at(j, ip, (const u8*) ip);
+    u32 avail = 4096 - off; u8 b0[32], b1[32]; JI j1;
+    memcpy(b0, (const u8*) ip, avail); memcpy(b1, (const u8*) ip, avail);
+    memset(b0 + avail, 0x00, 32 - avail); memset(b1 + avail, 0xff, 32 - avail);
+    int r0 = jdecode_at(j, ip, b0), r1 = jdecode_at(&j1, ip, b1);
+    if (!r0 || !r1 || j->len > avail || j1.len != j->len || memcmp(j, &j1, sizeof j1)) { memset(j, 0, sizeof *j); return 0; }
+    return 1;
+}
+/* The bytes at ip for logging and statistics, 16 of them without reading past the end of the page. */
+static const u8 *jbytes(u64 ip, u8 *buf) {
+    u32 off = (u32) (ip & 0xfff);
+    if (off <= 4096 - 16) return (const u8*) ip;
+    memset(buf, 0, 16); memcpy(buf, (const u8*) ip, 4096 - off); return buf;
+}
