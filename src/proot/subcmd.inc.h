@@ -81,7 +81,9 @@ static void core_usage(FILE *f) {
           "Environment:\n"
           "  PEMU_ROOTFS_DIR       folder for root filesystems\n"
           "  PEMU_TMPDIR=DIR       temp dir (default ~/.pemu/tmp)\n"
-          "  PEMU_FETCH_EXTERNAL=1 downloads use curl / wget only\n"
+          "  PEMU_FETCH_EXTERNAL=1 no built-in downloader\n"
+          "  PEMU_FETCH_INSECURE=1 download WITHOUT certificate check\n"
+          "  PEMU_ALLOW_UNCHECKED=1 install without a SHA-256\n"
           "  PEMU_JIT=0            disable the JIT\n"
           "  PEMU_JIT_CACHE=DIR    keep translated code\n"
           "  PEMU_JIT_OPT=MASK     JIT translations to use (debugging)\n"
@@ -325,20 +327,32 @@ static int run_visible(char *const av[]) {
     int st = 0; if (host_waitpid(pid, &st, 0) < 0) return -1;
     return WIFEXITED(st) ? WEXITSTATUS(st) : 255;
 }
-/* HTTPS: pemu's own client first (fetch.inc.h: TLS 1.3, encrypted but the server certificate is NOT checked); when it fails, curl or wget if the system has one.
+/* HTTPS: curl or GNU wget, which verify the server certificate.  pemu's own client (fetch.inc.h: TLS 1.3, encrypted but the certificate is NOT checked)
+ * is used only when PEMU_FETCH_INSECURE is set.  Other wgets (BusyBox) are not used: they may accept any certificate.
  * out == NULL: the body is returned in *buf (malloc'd, NUL terminated, *len bytes); out != NULL: the body is saved to that file and the progress shows on stderr.  0 = ok */
+static int env_on(const char *n) { const char *v = getenv(n); return v && *v && strcmp(v, "0"); }
+static int wget_is_gnu(void) {
+    char *av[] = { "wget", "--version", NULL }; int rfd = -1, pid = core_spawn(av, &rfd), st = 0; char b[64]; size_t n = 0;
+    if (pid < 0) return 0;
+    for (;;) { ssize_t r = host_read(rfd, b + n, sizeof b - n); if (r <= 0) break; n += (size_t) r; if (n == sizeof b) break; }
+    host_close(rfd); host_waitpid(pid, &st, 0);
+    return n >= 9 && !memcmp(b, "GNU Wget ", 9);
+}
 static int core_fetch(const char *url, const char *out, char **buf, size_t *len) {
-    char *cg[] = { "curl", "-fsSL", "--retry", "2", "--connect-timeout", "20", (char*) url, NULL };
+    char *cg[] = { "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "20", (char*) url, NULL };
     char *wg[] = { "wget", "-q", "-O", "-", (char*) url, NULL };
-    char *cf[] = { "curl", "-fL", "--retry", "2", "--connect-timeout", "20", "-#", "-o", (char*) out, (char*) url, NULL };
+    char *cf[] = { "curl", "-fL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "20", "-#", "-o", (char*) out, (char*) url, NULL };
     char *wf[] = { "wget", "-O", (char*) out, (char*) url, NULL };
+    if (env_on("PEMU_FETCH_INSECURE") && !env_on("PEMU_FETCH_EXTERNAL")) {
+        core_err("pemu: warning: PEMU_FETCH_INSECURE is set, the server certificate is NOT verified\n");
+        if (fetch_url(url, out, buf, len) == 0) return 0;
+        if (out) host_unlink(out);
+    }
     int notfound = 0;
-    const char *nb = getenv("PEMU_FETCH_EXTERNAL");                  /* set (not empty, not 0): skip the built-in client and use curl / wget only (the tests serve files through a fake curl) */
-    if (!(nb && *nb && strcmp(nb, "0")) && fetch_url(url, out, buf, len) == 0) return 0;
-    if (out) host_unlink(out);
     for (int t = 0; t < 2; t++) {
         char **av = out ? (t ? wf : cf) : (t ? wg : cg);
         int rc;
+        if (t && !wget_is_gnu()) break;
         if (out) rc = run_visible(av);
         else {
             int rfd = -1, pid = core_spawn(av, &rfd), st = 0; size_t cap = 1 << 16, n = 0; char *b = NULL;
@@ -357,6 +371,8 @@ static int core_fetch(const char *url, const char *out, char **buf, size_t *len)
         if (rc != 127) return -1;                       /* the tool ran and failed (network, HTTP error): wget would not do better */
         notfound++;
     }
+    if (notfound)
+        core_err("pemu: no curl or GNU wget to verify the server: install one, or set PEMU_FETCH_INSECURE=1 to download WITHOUT verification\n");
     return -1;
 }
 /* ---- the image list of images.linuxcontainers.org: one entry per (distro, release), amd64, the plain "default" variant (or the first non-cloud one when a distro has none) */
@@ -642,6 +658,7 @@ static int core_install_remote(const char *name, const char *release, uint64_t s
     if (core_fetch(url, tmp, NULL, NULL) != 0) { host_unlink(tmp); core_err("pemu: download failed\n"); return 1; }
     int ck = verify_download(sums, "rootfs.tar.xz", tmp);
     if (ck == 0) { host_unlink(tmp); core_err("pemu: the SHA-256 of the download is not the one in %s: damaged or replaced file, nothing installed\n", sums); return 1; }
+    if (ck < 0 && !env_on("PEMU_ALLOW_UNCHECKED")) { host_unlink(tmp); core_err("pemu: no SHA-256 for rootfs.tar.xz in %s, nothing installed (PEMU_ALLOW_UNCHECKED=1 overrides)\n", sums); return 1; }
     if (ck < 0) core_err("pemu: warning: no SHA-256 for rootfs.tar.xz in %s, the download was not checked\n", sums);
     else fputs("pemu: SHA-256 ok\n", stderr);
     int rc = install_img(dest, name, tmp, 0, sizeb);                      /* the images have no top-level directory; a failed unpack leaves no image behind */

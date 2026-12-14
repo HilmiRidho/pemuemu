@@ -2,7 +2,7 @@
 # pemu install (list) / pemu install NAME [--release R] (download into NAME.img) / pemu remove, against a fake curl that serves a local image list and rootfs.tar.xz:
 # no network needed.  Checks: only amd64 + the default variant are listed, no cloud / desktop / BSD, a distro with several releases needs --release when
 # stdin is not a terminal, the URL is built from the index path, the rootfs unpacks into the image NAME.img (dev/ left out, no rootfs directory is made), a failed download leaves nothing behind, 'uninstall' is gone.
-# The download is checked against the SHA256SUMS of its build directory: a match installs, a wrong hash is refused (nothing left behind), a missing list only warns.
+# The download is checked against the SHA256SUMS of its build directory: a match installs, a wrong hash is refused (nothing left behind), a missing list is refused unless PEMU_ALLOW_UNCHECKED=1.
 # usage: tests/integration/install_remote.sh [BUILD_DIR]
 cd "$(dirname "$0")/../.."
 B=${1:-build}
@@ -26,7 +26,7 @@ IDX
 cat > "$T/bin/curl" <<EOS
 #!/bin/sh
 out=""; url=""
-while [ \$# -gt 0 ]; do case "\$1" in -o) out="\$2"; shift 2;; --retry|--connect-timeout) shift 2;; -*) shift;; *) url="\$1"; shift;; esac; done
+while [ \$# -gt 0 ]; do case "\$1" in -o) out="\$2"; shift 2;; --retry|--connect-timeout|--proto|--proto-redir) shift 2;; -*) shift;; *) url="\$1"; shift;; esac; done
 echo "\$url" >> "$T/urls"
 case "\$url" in
   https://images.linuxcontainers.org/meta/1.0/index-system) cat "$T/srv/index";;
@@ -66,7 +66,9 @@ out=$("$P" install debian --release trixie </dev/null 2>&1); [ $? = 1 ] || bad "
 echo "$out" | grep -q 'SHA-256' || bad "wrong SHA-256: no message: $out"
 [ -e "$HOME/.pemu/rootfs/debian.img" ] || [ -e "$HOME/.pemu/rootfs/.debian.download" ] && bad "wrong SHA-256 left files behind"
 rm -f "$D/SHA256SUMS"
-out=$("$P" install debian --release trixie </dev/null 2>&1) || bad "no SHA256SUMS on the server: the install must still work"
+"$P" install debian --release trixie </dev/null >/dev/null 2>&1; [ $? = 1 ] || bad "no SHA256SUMS: want exit 1"
+[ -e "$HOME/.pemu/rootfs/debian.img" ] || [ -e "$HOME/.pemu/rootfs/.debian.download" ] && bad "unchecked download left files behind"
+out=$(PEMU_ALLOW_UNCHECKED=1 "$P" install debian --release trixie </dev/null 2>&1) || bad "PEMU_ALLOW_UNCHECKED=1: the install must work"
 echo "$out" | grep -q 'warning.*not checked' || bad "no SHA256SUMS: a warning is expected: $out"
 "$P" remove debian -y >/dev/null 2>&1 || bad "remove after the unchecked install failed"
 cp "$T/sums.good" "$D/SHA256SUMS"

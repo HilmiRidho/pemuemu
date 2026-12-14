@@ -170,7 +170,22 @@ jobs:
       - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '9.9.3'
+      # private signing key from the repository secrets; without them (forks, pull requests) app/build.gradle uses the public key
+      - name: Signing key
+        env:
+          KS_B64: ${{ secrets.PEMU_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "PEMU_KEYSTORE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+          else
+            echo "::warning::APK is signed with the public key of the repository"
+          fi
       - run: gradle assembleRelease --no-daemon --stacktrace
+        env:
+          PEMU_KEYSTORE_PASSWORD: ${{ secrets.PEMU_KEYSTORE_PASSWORD }}
+          PEMU_KEY_ALIAS: ${{ secrets.PEMU_KEY_ALIAS }}
+          PEMU_KEY_PASSWORD: ${{ secrets.PEMU_KEY_PASSWORD }}
       - name: Name the APK
         run: |
           mkdir -p dist-apk

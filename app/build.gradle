@@ -50,10 +50,13 @@ android {
 
     signingConfigs {
         pemuemu {
-            storeFile = file("pemuemu.keystore")
-            storePassword = "pemuemu123"
-            keyAlias = "pemuemu"
-            keyPassword = "pemuemu123"
+            // Set PEMU_KEYSTORE (path), PEMU_KEYSTORE_PASSWORD, PEMU_KEY_ALIAS and PEMU_KEY_PASSWORD to sign with a private key.
+            // Without them the PUBLIC key of this repository is used: anyone can sign an "update" with it.
+            def ks = System.getenv('PEMU_KEYSTORE')
+            storeFile = file(ks ?: "pemuemu.keystore")
+            storePassword = ks ? System.getenv('PEMU_KEYSTORE_PASSWORD') : "pemuemu123"
+            keyAlias = ks ? System.getenv('PEMU_KEY_ALIAS') : "pemuemu"
+            keyPassword = ks ? System.getenv('PEMU_KEY_PASSWORD') : "pemuemu123"
         }
     }
     buildTypes {

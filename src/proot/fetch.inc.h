@@ -524,6 +524,7 @@ static int fetch_url(const char *url, const char *out, char **buf, size_t *len) 
         }
         if (r < 0) break;
         if (r == 0) { rc = 0; break; }
+        if (u.https && !strncasecmp(loc, "http://", 7)) { nf_err("refusing a redirect from https to http", NULL); break; }
         if (loc[0] == '/') { char o[2400]; snprintf(o, sizeof o, "%s://%s:%d%s", u.https ? "https" : "http", u.host, u.port, loc); snprintf(cur, sizeof cur, "%s", o); }
         else if (!strncasecmp(loc, "http://", 7) || !strncasecmp(loc, "https://", 8)) snprintf(cur, sizeof cur, "%s", loc);
         else { char o[2400]; char *sl = strrchr(u.path, '/'); int k = sl ? (int) (sl - u.path) + 1 : 1; snprintf(o, sizeof o, "%s://%s:%d%.*s%s", u.https ? "https" : "http", u.host, u.port, k, u.path, loc); snprintf(cur, sizeof cur, "%s", o); }

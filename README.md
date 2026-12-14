@@ -15,7 +15,7 @@ Static i386 programs also run, with signals, threads, sockets and most system ca
 
 ## Install
 
-**.deb** (*Releases*: tagged builds; *Actions → Artifacts*: development builds). No dependencies; `curl` or `wget` is not needed: `pemu install` has its own downloader (TLS 1.3, encrypted, the server certificate is not verified) and uses curl / wget only as a fallback.
+**.deb** (*Releases*: tagged builds; *Actions → Artifacts*: development builds). `pemu install` needs `curl` or GNU `wget`, which verify the server certificate. pemu's built-in downloader (TLS 1.3, certificate **not** verified) runs only with `PEMU_FETCH_INSECURE=1`.
 
     sudo apt install ./pemu_<version>_debian_arm64.deb    # or _debian_amd64.deb
     apt install ./pemu_<version>_termux_aarch64.deb       # Termux
@@ -145,7 +145,9 @@ The log is always on, rotates at 8 MiB (`pemu.log.1`) and records requests pemu 
 |---|---|
 | `PEMU_ROOTFS_DIR` | folder for root filesystems |
 | `PEMU_TMPDIR=/abs/dir` | temp directory (FUSE cache, `/dev/shm`, SysV IPC); default `~/.pemu/tmp`. The host's `TMPDIR` and `/tmp` are never used |
-| `PEMU_FETCH_EXTERNAL=1` | downloads (`pemu install`) use curl / wget only, not pemu's built-in client (used by the tests) |
+| `PEMU_FETCH_EXTERNAL=1` | never use the built-in client, even with `PEMU_FETCH_INSECURE` (used by the tests) |
+| `PEMU_FETCH_INSECURE=1` | download with the built-in client, **without** certificate verification |
+| `PEMU_ALLOW_UNCHECKED=1` | install a download for which the server lists no SHA-256 |
 | `PEMU_JIT=0` | disable the JIT |
 | `PEMU_JIT_CACHE=/abs/dir` | keep translated code between runs (off by default) |
 | `PEMU_JIT_OPT=MASK` | turn optional JIT translations on or off (bit mask, for debugging; what is off runs in the interpreter) |

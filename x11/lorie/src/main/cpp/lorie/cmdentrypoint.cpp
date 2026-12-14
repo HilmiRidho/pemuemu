@@ -621,7 +621,7 @@ static void reportFatalError(JNIEnv *env, __unused jobject cls, jstring message)
 // Called from OsVendorInit() once the display number and "-tag" argument (if any) are resolved,
 // so the port to knock on and the tag to report back to Java are already known.
 void lorieListenForKnocks(int port, const char *tag) {
-    struct sockaddr_in address = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr = { .s_addr = INADDR_ANY } };
+    struct sockaddr_in address = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr = { .s_addr = htonl(INADDR_LOOPBACK) } };
     int fd, reuse = 1;
 
     serverEnv->CallVoidMethod(thiz, setDocumentTag, tag ? serverEnv->NewStringUTF(tag) : nullptr);
