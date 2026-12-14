@@ -69,6 +69,31 @@ static long iov32x(CPU *c, int *noset, u64 nr, u64 fd, u32 giov, u32 cnt, u64 of
     return S(nr, fd, (uintptr_t) v, cnt, off, fl, 0);
 }
 static long iov32(CPU *c, int *noset, u64 nr, u64 fd, u32 giov, u32 cnt) { return iov32x(c, noset, nr, fd, giov, cnt, 0, 0); }
+/* A device may choose the mapping address itself and refuse MAP_FIXED or a hint: Mali kbase answers both with EINVAL, so the reserve-then-MAP_FIXED of mmap_32()
+ * cannot map it.  Ask with no address, after filling every hole above LOW32_HI that the request would fit into: the kernel's top-down search then has to pick one
+ * below.  Another thread's mmap() meanwhile merely lands low as well; if one releases its fillers under our feet the address comes out high and we try again. */
+#define LOW32_HOLD 512
+static long low32_dev_mmap(CPU *c, int *noset, u64 n, u32 prot, u32 flags, u32 fd, u64 off) {
+    u64 addr[LOW32_HOLD], size[LOW32_HOLD];
+    long r = -ENOMEM;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int k = 0;
+        for (u64 sz = 1ULL << 47; sz >= 4096 && sz > n / 2; sz >>= 1)
+            while (k < LOW32_HOLD) {
+                void *p = host_mmap(NULL, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+                if (p == MAP_FAILED) break;
+                if ((u64) (uintptr_t) p + sz <= LOW32_HI) { host_munmap(p, sz); break; }
+                addr[k] = (u64) (uintptr_t) p; size[k++] = sz;
+            }
+        r = S(9, 0, n, prot, flags, SX(fd), off);
+        while (k) { k--; host_munmap((void*) (uintptr_t) addr[k], size[k]); }
+        if (r < 0 && r >= -4095) return r;
+        if ((u64) r + n <= LOW32_HI) return r;
+        S(11, r, n, 0, 0, 0, 0);
+        r = -ENOMEM;
+    }
+    return r;
+}
 static long mmap_32(CPU *c, int *noset, u32 addr, u32 len, u32 prot, u32 flags, u32 fd, u64 off) {
     u64 n = ((u64) len + 4095) & ~4095ULL, res = 0;
     if (!len) return -EINVAL;
@@ -81,6 +106,10 @@ static long mmap_32(CPU *c, int *noset, u32 addr, u32 len, u32 prot, u32 flags, 
     long r = S(9, res, len, prot, flags | MAP_FIXED, SX(fd), off);
     if (r != (long) res) host_munmap((void*) res, (n + 0xffff) & ~0xffffULL);
     else if (((n + 0xffff) & ~0xffffULL) > n) host_munmap((void*) (res + n), ((n + 0xffff) & ~0xffffULL) - n);
+    if (r == -EINVAL && !(flags & MAP_ANONYMOUS) && (s32) fd >= 0) {
+        struct stat st;
+        if (host_fstat((int) fd, &st) == 0 && S_ISCHR(st.st_mode)) r = low32_dev_mmap(c, noset, n, prot, flags, fd, off);
+    }
     return r;
 }
 static long execve_32x(CPU *c, int *noset, int at, u32 dirfd, u32 path, u32 gargv, u32 genvp, u32 flags) {
@@ -161,7 +190,18 @@ static long c32_ioctl(CPU *c, int *noset, u32 fd, u32 req, u32 arg) {
         r = S(16, SX(fd), req, (uintptr_t) t, 0, 0, 0);
         if (r >= 0) memcpy(PTR(arg), t, 32);
         return r; }
+    /* GPU drivers that talk to /dev/mali0: every argument below has the same size and layout in both ABIs, and pointers travel in 64-bit fields, where the
+     * guest's zero-extended address is the host address.  dma-buf SYNC / EXPORT / IMPORT_SYNC_FILE, DMA_HEAP_IOCTL_ALLOC, SYNC_IOC_MERGE / FILE_INFO, ION */
+    case 0x40086200u: case 0xc0086202u: case 0x40086203u: case 0x40086201u: case 0xc0184800u:
+    case 0xc0303e03u: case 0xc0383e04u: case 0xc0184900u: case 0xc0184908u:
+        return S(16, SX(fd), req, arg, 0, 0, 0);
+    case 0x40046201u:                                                   /* DMA_BUF_SET_NAME: the size in the number is sizeof(char *) */
+        return S(16, SX(fd), 0x40086201u, arg, 0, 0, 0);
     default:
+        if (((req >> 8) & 0xff) == 0x80) {                              /* Mali kbase */
+            struct stat st;
+            if (host_fstat((int) fd, &st) == 0 && S_ISCHR(st.st_mode)) return S(16, SX(fd), req, arg, 0, 0, 0);
+        }
         if ((req >= 0x5401 && req <= 0x541d && req != 0x541e && req != 0x541f) || (req >= 0x5421 && req <= 0x5424) || req == 0x5429 || (req >= 0x5450 && req <= 0x5452) ||
             req == 0x80045430 || req == 0x40045431 || req == 0x80045432 || req == 0x8912)
             return S(16, SX(fd), req, arg, 0, 0, 0);
