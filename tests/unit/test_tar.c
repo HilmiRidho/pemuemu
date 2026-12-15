@@ -1,4 +1,4 @@
-/* host-side test of src/proot/tar.inc.h.  usage: test_tar [IMAGE SIZE TARFILE [strip]]  (no argument: a small generated tarball)  SPDX-License-Identifier: Apache-2.0 */
+/* host-side test of src/lib/tar.inc.h.  usage: test_tar [IMAGE SIZE TARFILE [strip]]  (no argument: a small generated tarball)  SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,8 +18,8 @@
 #define HOP_ftruncate SYS_ftruncate
 #define HOP_read SYS_read
 static long hs(long nr, long a, long b, long c, long d, long e, long f) { long r = syscall(nr, a, b, c, d, e, f); return r == -1 ? -errno : r; }
-#include "../../src/proot/extfs.inc.h"
-#include "../../src/proot/tar.inc.h"
+#include "../../src/lib/extfs.inc.h"
+#include "../../src/lib/tar.inc.h"
 int main(int argc, char **argv) {
     char tmpimg[64] = "", tmptar[64] = "", cmd[512], *av[5];
     if (argc < 4) {                                                       /* run.sh gives no arguments: a small tree packed with tar, a 32 MiB image, both gone when the test ends */

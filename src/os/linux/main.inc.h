@@ -1,64 +1,12 @@
 /* src/os/linux/main.inc.h - command line, process set-up, main; shared by every 64-bit guest. SPDX-License-Identifier: Apache-2.0
  * Needs from guest/<arch>/linux/guest.inc.h (included before): GUEST_DESCRIPTION, GUEST_PLATFORM, GUEST_HWCAP, guest_install_tramp(), guest_cpu_start(sp, entry),
+ * and from the guest layer: guest_core_env(), guest_jit_start() (jit_hooks.inc.h: CPU core / JIT start-up, so this file names neither) and start32() (start32.inc.h, only for a guest with a 32-bit mode),
  * and from the Linux layer the objects `cpu`, run(), g_tramp; hsegv / hsys come from os/linux/signal.inc.h. */
-/* brk area, stack, argv / envp / auxv of a 32-bit process: the same layout as in main() with 4-byte words, all below 4 GiB. Does not return on success. */
-static int start32(const ElfInfo*prg, const ElfInfo*itp, u64 entry, const char*prog, const char*argv0, char**pav, int pac, int nojit) {
-    u64 heap = low32_reserve(256UL << 20, 0), ssz = 8UL << 20, stk = low32_reserve(ssz, 0);
-    if (!heap || !stk || host_mprotect((void*) heap, 256UL << 20, PROT_READ | PROT_WRITE) || host_mprotect((void*) stk, ssz, PROT_READ | PROT_WRITE)) {
-        core_err("pemu: %s: no room below 4 GiB\n", prog); return 127; }
-    brk_base = brk_cur = heap; brk_end = heap + (256UL << 20);
-    u64 sp = stk + ssz;
-    u64 execfn = push_str(&sp, prog);
-    int ec = 0; while (environ[ec]) ec++;
-    u32 *as = calloc((size_t) pac + 1, 4), *es = calloc((size_t) ec + 1, 4);
-    if (!as || !es) return 1;
-    for (int k = ec - 1; k >= 0; k--) es[k] = (u32) push_str(&sp, environ[k]);
-    for (int k = pac - 1; k >= 0; k--) as[k] = (u32) push_str(&sp, k == 0 && argv0 ? argv0 : pav[k]);
-    if (pac > 0) { g_arg_lo = as[0]; g_arg_hi = as[pac - 1] + strlen((pac == 1 && argv0) ? argv0 : pav[pac - 1]) + 1; }
-    u64 plat = push_str(&sp, "i686");
-    sp &= ~15ULL; sp -= 16; u64 rnd = sp; if (host_syscall_e(HOP_getrandom, (void*) rnd, 16, 0) < 0) memset((void*) rnd, 0x5a, 16);
-    u64 aux[][2] = {
-        {AT_PHDR, prg->phdr}, {AT_PHENT, sizeof(Elf32_Phdr)}, {AT_PHNUM, prg->phnum}, {AT_PAGESZ, 4096},
-        {AT_BASE, itp->base}, {AT_FLAGS, 0}, {AT_ENTRY, prg->entry}, {AT_UID, at_uid()}, {AT_EUID, at_euid()},
-        {AT_GID, at_gid()}, {AT_EGID, at_egid()}, {AT_HWCAP, GUEST_HWCAP}, {AT_CLKTCK, 100}, {AT_SECURE, 0},
-        {AT_RANDOM, rnd}, {AT_PLATFORM, plat}, {AT_EXECFN, execfn}, {AT_HWCAP2, 0}, {AT_NULL, 0}};
-    int na = (int)(sizeof aux / sizeof aux[0]);
-    u64 words = 1 + (u64) pac + 1 + (u64) ec + 1 + 2 * (u64) na;
-    sp -= words * 4; sp &= ~15ULL;
-    u32*w = (u32*) sp; int k = 0;
-    w[k++] = (u32) pac;
-    for (int j = 0; j < pac; j++) w[k++] = as[j];
-    w[k++] = 0;
-    for (int j = 0; j < ec; j++) w[k++] = es[j];
-    w[k++] = 0;
-    for (int j = 0; j < na; j++) { w[k++] = (u32) aux[j][0]; w[k++] = (u32) aux[j][1]; }
-    free(as); free(es);
-    guest32_cpu_start(sp, entry);
-#ifdef HAVE_JIT
-    if (!nojit) {                                          /* the JIT translates i386 code too (g_j32: 32-bit decoding, address wrap and stack slots, docs/COMPAT32.md) */
-        if (!jcache_set) { const char *ce = getenv("PEMU_JIT_CACHE"); snprintf(core_jcache, sizeof core_jcache, "%s", ce && *ce ? ce : "-"); jcache_set = 1; }
-        jit_cache_dir(strcmp(core_jcache, "-") ? core_jcache : NULL);
-        g_j32 = 1;
-        if (jit_init() == 0) g_jit_on = 1; else g_j32 = 0;
-    }
-#else
-    (void) nojit;
-#endif
-    run(&cpu);
-    return 0;
-}
 int main(int argc, char**argv) {
     log_init();                                                          /* .pemu/pemu.log: where it goes is decided before anything touches the environment */
     const char*argv0 = NULL; int a = 1, pr, nojit = 0;
     { int rc = core_subcmd(&argc, &argv); if (rc >= 0) return rc; }       /* login / install / remove / list */
-#ifdef HAVE_JIT
-    { const char*ev = getenv("PEMU_JIT"); if (ev && !strcmp(ev, "0")) nojit = 1; }
-#else
-    (void) nojit;
-#endif
-#if X87_LEAN
-    { const char*ev = getenv("PEMU_X87_LEAN"); if (ev && (!strcmp(ev, "0") || !strcmp(ev, "1"))) g_x87_lean = ev[0] == '1'; }   /* the bit-level x87 paths (x87.inc.h): on for quad long double hosts, off for the others; 0 / 1 forces */
-#endif
+    guest_core_env(&nojit);
     for (; a < argc && argv[a][0] == '-' && argv[a][1]; a++) {
         const char*o = argv[a];
         if (!strcmp(o, "--")) { a++; break; }
@@ -157,13 +105,7 @@ int main(int argc, char**argv) {
     w[k++] = 0;
     for (int j = 0; j < na; j++) { w[k++] = aux[j][0]; w[k++] = aux[j][1]; }
     guest_cpu_start(sp, entry);
-#ifdef HAVE_JIT
-    if (!nojit) {
-        if (!jcache_set) { const char *ce = getenv("PEMU_JIT_CACHE"); snprintf(core_jcache, sizeof core_jcache, "%s", ce && *ce ? ce : "-"); jcache_set = 1; }   /* only the first pemu reads the environment */
-        jit_cache_dir(strcmp(core_jcache, "-") ? core_jcache : NULL);
-        if (jit_init() == 0) g_jit_on = 1;
-    }
-#endif
+    guest_jit_start(nojit, 0);
     run(&cpu);
     return 0;
 }

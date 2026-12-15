@@ -1,4 +1,4 @@
-/* src/proot/tar.inc.h - path walk inside the image and a tar unpacker that writes straight into it (no mount, no root, no libc).
+/* src/lib/tar.inc.h - path walk inside the image and a tar unpacker that writes straight into it (no mount, no root, no libc).
  * Fragment of proot.h (not self-contained; needs extfs.inc.h before it). SPDX-License-Identifier: Apache-2.0
  *
  * img_walk_parent()   resolve all but the last component of a path, inside the image as in a chroot: absolute symlinks restart at /,

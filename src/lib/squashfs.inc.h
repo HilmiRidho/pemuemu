@@ -1,4 +1,4 @@
-/* src/proot/squashfs.inc.h - a SquashFS 4.0 reader in plain C: what `mount -t squashfs` of a .snap needs.  Fragment of proot.h (not self-contained). SPDX-License-Identifier: Apache-2.0 */
+/* src/lib/squashfs.inc.h - a SquashFS 4.0 reader in plain C: what `mount -t squashfs` of a .snap needs.  Fragment of proot.h (not self-contained; OS-independent library: no Linux semantics). SPDX-License-Identifier: Apache-2.0 */
 /* ---- snapd keeps every snap as one SquashFS file and mounts it read-only on /snap/NAME/REV.  pemu has no kernel to mount it, so the mount is made the way the FUSE
  * mount is: the image is unpacked once into a private host directory (loopdev.inc.h makes it, binds it at the mount point and removes it at umount), and everything
  * that works for a bind works for it.

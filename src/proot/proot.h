@@ -48,8 +48,8 @@
 
 /* The implementation is split by topic; the parts depend on each other in this order. */
 #include "state.inc.h"
-#include "extfs.inc.h"        /* the image file system and its guest-facing operations (--img): independent of the rest */
-#include "tar.inc.h"
+#include "../lib/extfs.inc.h"        /* the image file system and its guest-facing operations (--img): independent of the rest */
+#include "../lib/tar.inc.h"
 #define PV_CRED(u, g) pv_cred(u, g)
 static long fcap_ximg(const char *name, int op, const void *val, size_t vl);
 #define PV_XCAP(name, op, val, vl) fcap_ximg(name, op, val, vl)        /* fake_cap.inc.h */
@@ -97,7 +97,7 @@ static void wm_stat(uint32_t ino);
 #include "shm.inc.h"            /* a private /dev/shm and System V shared memory (shmget / shmat / shmdt / shmctl) that do not depend on the host */
 #include "sysv_ipc.inc.h"       /* System V semaphores and message queues in the same session table */
 #include "exec.inc.h"
-#include "squashfs.inc.h"      /* SquashFS 4.0 reader: unpacks a snap into a host directory (needs decompress.inc.h and the image glue) */
+#include "../lib/squashfs.inc.h"      /* SquashFS 4.0 reader: unpacks a snap into a host directory (needs decompress.inc.h and the image glue) */
 #include "loopdev.inc.h"        /* snapd's kernel side: /dev/loop*, mount squashfs / tmpfs, /proc/filesystems (needs fuse.inc.h, squashfs.inc.h) */
 #include "mount.inc.h"
 #include "fake_cap.inc.h"          /* virtual capabilities of a fake identity */
@@ -106,6 +106,6 @@ static void wm_stat(uint32_t ino);
 #include "exit.inc.h"
 #include "setup.inc.h"
 #include "cmdline.inc.h"
-#include "fetch.inc.h"          /* pemu's own small curl: DNS, HTTP, HTTPS (TLS 1.3), used by `pemu install` when the system has no curl or wget */
+#include "../lib/fetch.inc.h"          /* pemu's own small curl: DNS, HTTP, HTTPS (TLS 1.3), used by `pemu install` when the system has no curl or wget */
 #include "subcmd.inc.h"
 #endif /* PEMU_ROOT_H */

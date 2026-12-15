@@ -12,8 +12,8 @@ Tests run with a temporary `HOME`, so `~/.pemu/pemu.log` is untouched. `CC` sele
 
 | directory | content | run |
 |---|---|---|
-| `unit/test_*.c` | host-native C programs that include `src/proot/`, built with the system libc | yes |
-| `unit/check_core.c`, `abi_layout.inc.h`, `rt_quad_*` | sources used by `build.sh` and integration tests | no |
+| `unit/test_*.c` | host-native C programs that include `src/proot/` and `src/lib/`, built with the system libc | yes |
+| `unit/check_core.c`, `unit/check_lib.c`, `abi_layout.inc.h`, `rt_quad_*` | sources used by `build.sh` and integration tests | no |
 | `unit/rt_libc_test.c` | source of `integration/rt_libc.sh` (same output against `host/rt/` and the system libc) | no |
 | `integration/*_gate.sh` | tests of the baseline gates themselves (a regression must fail) | yes |
 | `manual/host_stats_truth.sh` | PEMU_HOST_STATS against ptrace (`tools/syscall_count.c`); needs ptrace | no |

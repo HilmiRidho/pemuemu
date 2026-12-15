@@ -3,7 +3,8 @@
 #
 # Layout : src/pemu.c is the entry file (one translation unit); the parts are listed by manifests, see docs/ARCHITECTURE.md:
 #          src/guest/x86_64/{cpu,linux}/ (x86_64 guest: interpreter + Linux syscall/signal/ELF layer), src/jit/x86_64-aarch64/ (JIT for aarch64 hosts),
-#          src/proot/ (built-in proot: rootfs, bind mounts, fake root; arch neutral). host/ = libc-free runtime and ABI headers.
+#          src/lib/ (OS-independent libraries: ext2, tar, decompressors, SquashFS, downloader), src/os/linux/ + src/guest/x86_64/linux/ (the Linux layer),
+#          src/proot/ (built-in proot: rootfs, bind mounts, fake root; Linux, arch neutral). host/ = libc-free runtime and ABI headers.
 #          tests/ = unit/ (host-native C), integration/ (end-to-end and static checks), oracle/aarch64/ (AArch64 interpreter that runs the JIT's output), see tests/README.md.
 #
 # Output (in $OUT):
@@ -76,6 +77,9 @@ CHK="-fsyntax-only -Werror=implicit-function-declaration -nostdinc -I$(pwd)/host
 $CC $CHK tests/unit/check_core.c
 case "$ARCH" in x86_64|amd64) $CC $CHK -DPEMU_JIT_EMBED tests/unit/check_core.c ;; esac
 echo "core check: src/guest/x86_64/cpu/ + src/jit/x86_64-aarch64/ compile without src/guest/x86_64/linux/"
+# src/lib/ (ext2, tar, decompressors, SquashFS, downloader) is OS-independent too: compile it without src/proot/ and without the Linux layer
+$CC $CHK -Wno-unused-function tests/unit/check_lib.c
+echo "lib check: src/lib/ compiles without src/proot/ and the Linux layer"
 # every call that leaves the emulator for the host kernel goes through host/host.h (road map step 1); a direct mmap / fork / syscall fails here
 if command -v python3 >/dev/null 2>&1; then python3 tools/check_host_seam.py
 elif [ -n "$PEMU_REQUIRE_TESTS" ]; then echo "build.sh: python3 missing and PEMU_REQUIRE_TESTS is set: the host seam check cannot run" >&2; exit 1

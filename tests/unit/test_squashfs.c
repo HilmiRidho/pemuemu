@@ -1,4 +1,4 @@
-/* host-native test of src/proot/squashfs.inc.h: images written by tests/guests/mksquashfs_min.py (none / gzip / xz / xz+BCJ, several block sizes, padded or not) are
+/* host-native test of src/lib/squashfs.inc.h: images written by tests/guests/mksquashfs_min.py (none / gzip / xz / xz+BCJ, several block sizes, padded or not) are
  * unpacked and compared with the manifest the writer prints (type, mode, size, sha256 / target); damaged images must end in an error, never in a crash or in a write
  * outside the target.  Needs python3 and sha256sum.   run: quiet-stderr */
 #define _GNU_SOURCE
@@ -26,8 +26,8 @@ static int host_mkdir(const char *p, int m) { return mkdir(p, (mode_t) m); }
 static long host_open(const char *p, int fl, int m) { long r = open(p, fl, m); return r < 0 ? -1 : r; }
 static void host_close(int fd) { close(fd); }
 static long img_read(uint32_t ino, uint64_t off, void *b, size_t n) { (void) ino; (void) off; (void) b; (void) n; return -EIO; }
-#include "../../src/proot/decompress.inc.h"
-#include "../../src/proot/squashfs.inc.h"
+#include "../../src/lib/decompress.inc.h"
+#include "../../src/lib/squashfs.inc.h"
 
 static int fails, tests;
 #define CHECK(c, ...) do { tests++; if (!(c)) { fails++; printf("FAILED: " __VA_ARGS__); printf("\n"); } } while (0)

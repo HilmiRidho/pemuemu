@@ -1,4 +1,4 @@
-/* host-side test of src/proot/extfs.inc.h (uses libc, the code under test does not).  usage: test_extfs [IMAGE [mkfs-size-bytes]]  (no argument: a temporary 64 MiB image)  SPDX-License-Identifier: Apache-2.0 */
+/* host-side test of src/lib/extfs.inc.h (uses libc, the code under test does not).  usage: test_extfs [IMAGE [mkfs-size-bytes]]  (no argument: a temporary 64 MiB image)  SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,7 +17,7 @@
 #define HOP_fsync SYS_fsync
 #define HOP_ftruncate SYS_ftruncate
 static long hs(long nr, long a, long b, long c, long d, long e, long f) { long r = syscall(nr, a, b, c, d, e, f); return r == -1 ? -errno : r; }
-#include "../../src/proot/extfs.inc.h"
+#include "../../src/lib/extfs.inc.h"
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 static uint32_t mk(uint32_t dir, const char *n, uint32_t mode) { uint32_t i = 0; long r = img_create(dir, n, strlen(n), mode, 1000, 1000, 0, NULL, &i); CHECK(r == 0, "create %s: %ld", n, r); return i; }

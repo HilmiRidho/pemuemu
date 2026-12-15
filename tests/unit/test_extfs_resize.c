@@ -1,4 +1,4 @@
-/* host-side test of img_resize (src/proot/extfs.inc.h; the test uses libc, the code under test does not): grow and shrink images made by img_mkfs and by  SPDX-License-Identifier: Apache-2.0
+/* host-side test of img_resize (src/lib/extfs.inc.h; the test uses libc, the code under test does not): grow and shrink images made by img_mkfs and by  SPDX-License-Identifier: Apache-2.0
  * mke2fs, check the numbers, the data that was there (also what had to move: inodes, directories, hard links, indirect blocks), new data in the new groups, an
  * image whose data does not fit stays as it was, and (when e2fsprogs is installed) that e2fsck finds the result clean. */
 #define _GNU_SOURCE
@@ -19,7 +19,7 @@
 #define HOP_fsync SYS_fsync
 #define HOP_ftruncate SYS_ftruncate
 static long hs(long nr, long a, long b, long c, long d, long e, long f) { long r = syscall(nr, a, b, c, d, e, f); return r == -1 ? -errno : r; }
-#include "../../src/proot/extfs.inc.h"
+#include "../../src/lib/extfs.inc.h"
 static int fails, have_fsck;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 #define MIB (1024ull * 1024)

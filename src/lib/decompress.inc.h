@@ -1,4 +1,4 @@
-/* src/proot/decompress.inc.h - gzip, xz, LZMA-alone, bzip2 and zstd decompression in plain C. Fragment of proot.h (not self-contained). SPDX-License-Identifier: Apache-2.0 */
+/* src/lib/decompress.inc.h - gzip, xz, LZMA-alone, bzip2 and zstd decompression in plain C. Fragment of proot.h (not self-contained; OS-independent library: no Linux semantics). SPDX-License-Identifier: Apache-2.0 */
 /* ---- decomp: a pull decompressor, so that `pemu install` needs no gzip / xz / bzip2 / zstd on the host.
  *
  *   dec_open(fd, &d, &why) sniff the first bytes of fd: gzip (1f 8b), xz (fd 37 7a 58 5a 00), bzip2 (BZh), zstd (28 b5 2f fd, or a skippable frame),

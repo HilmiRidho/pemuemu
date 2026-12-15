@@ -273,39 +273,37 @@ static void jit_fault(void *u, CPU *c) {                          /* fault in tr
 }
 static void jit_region_abort(void) { __atomic_store_n(&t_jt.active, 0, __ATOMIC_SEQ_CST); }      /* after a fault longjmp'ed out of the cache */
 
-static void jit_post_syscall(CPU *c, u64 n, long r) {
-    u64 a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], a3 = c->r[10];
-    if (n != 9 && n != 10 && n != 11 && n != 25) return;
+/* Changes of the guest's address space, reported by the OS layer (which decodes its own system calls: guest/x86_64/linux/jit_hooks.inc.h).
+ * The JIT knows no system call numbers; it only needs to know which pages may hold translated code.  prot: JMEM_W / JMEM_X of the new protection;
+ * "fixed" = the new mapping may replace pages that are already mapped.  Only calls that succeeded are reported (except jit_mem_epoch, which is
+ * called for every mapping call, successful or not). */
+static void jit_mem_epoch(void) {
     if (g_jpers) __atomic_add_fetch(&g_jc_epoch, 1, __ATOMIC_RELEASE);       /* the persistent cache's page hashes are remembered only until the next mapping call */
-    /* Wine maps and re-protects memory all the time (reservations, heaps, stacks, image sections); almost none of it holds translated code.
-     * Decide without the lock whether the call can matter at all: jmu is also held by every thread that translates a block. */
-    {
-        int wx = (a2 & PROT_EXEC) && (a2 & PROT_WRITE);
-        switch (n) {
-        case 9:  if ((u64) r >= 0xfffffffffffff000ULL) return; if (!wx && !((a3 & MAP_FIXED) && jit_range_may_hold_code(a0, a1))) return; break;
-        case 10: if (r) return; if (!wx && !jit_range_may_hold_code(a0, a1)) return; break;
-        case 11: if (r || !jit_range_may_hold_code(a0, a1)) return; break;
-        case 25: if ((u64) r >= 0xfffffffffffff000ULL || !jit_range_may_hold_code(a0, a1)) return; break;
-        }
-    }
+}
+/* Wine maps and re-protects memory all the time (reservations, heaps, stacks, image sections); almost none of it holds translated code.
+ * Each function decides without the lock whether the call can matter at all: jmu is also held by every thread that translates a block. */
+static void jit_mem_mapped(u64 hint, u64 len, int prot, int fixed, u64 at) {          /* mmap that returned `at` */
+    int wx = (prot & JMEM_X) && (prot & JMEM_W);
+    if (!wx && !(fixed && jit_range_may_hold_code(hint, len))) return;
     pthread_mutex_lock(&jmu);                                     /* jpg / jrwx are shared with the translators */
-    switch (n) {
-    case 9:                                                       /* mmap */
-        if ((u64) r >= 0xfffffffffffff000ULL) break;
-        if ((a2 & PROT_EXEC) && (a2 & PROT_WRITE)) jit_note_rwx((u64) r, a1);
-        if ((a3 & MAP_FIXED) && jit_has_code(a0, a1)) __atomic_store_n(&g_jflush_req, 1, __ATOMIC_RELEASE);
-        break;
-    case 10:                                                      /* mprotect */
-        if (r) break;
-        if ((a2 & PROT_EXEC) && (a2 & PROT_WRITE)) jit_note_rwx(a0, a1);          /* writable and executable: never translated again, what was is flushed */
-        else if (!(a2 & PROT_EXEC) && jit_has_code(a0, a1)) __atomic_store_n(&g_jflush_req, 1, __ATOMIC_RELEASE);   /* code pages stop being executable: leave them */
-        /* r-x over pages that were translated as r-x changes nothing: the code cannot have been written in between (that needs a write
-         * permission, and giving that up again is the call above), so the translations stay valid. Wine and V8 do this all the time. */
-        break;
-    case 11: if (!r && jit_has_code(a0, a1)) __atomic_store_n(&g_jflush_req, 1, __ATOMIC_RELEASE); break;        /* munmap */
-    case 25: if ((u64) r < 0xfffffffffffff000ULL && jit_has_code(a0, a1)) __atomic_store_n(&g_jflush_req, 1, __ATOMIC_RELEASE); break;   /* mremap */
-    default: break;
-    }
+    if (wx) jit_note_rwx(at, len);
+    if (fixed && jit_has_code(hint, len)) __atomic_store_n(&g_jflush_req, 1, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&jmu);
+}
+static void jit_mem_protected(u64 addr, u64 len, int prot) {                            /* mprotect that succeeded */
+    int wx = (prot & JMEM_X) && (prot & JMEM_W);
+    if (!wx && !jit_range_may_hold_code(addr, len)) return;
+    pthread_mutex_lock(&jmu);
+    if (wx) jit_note_rwx(addr, len);                              /* writable and executable: never translated again, what was is flushed */
+    else if (!(prot & JMEM_X) && jit_has_code(addr, len)) __atomic_store_n(&g_jflush_req, 1, __ATOMIC_RELEASE);   /* code pages stop being executable: leave them */
+    /* r-x over pages that were translated as r-x changes nothing: the code cannot have been written in between (that needs a write
+     * permission, and giving that up again is the call above), so the translations stay valid. Wine and V8 do this all the time. */
+    pthread_mutex_unlock(&jmu);
+}
+static void jit_mem_unmapped(u64 addr, u64 len) {                                      /* munmap, or the old range of an mremap, that succeeded */
+    if (!jit_range_may_hold_code(addr, len)) return;
+    pthread_mutex_lock(&jmu);
+    if (jit_has_code(addr, len)) __atomic_store_n(&g_jflush_req, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&jmu);
 }
 #ifdef PEMU_JIT_PROF

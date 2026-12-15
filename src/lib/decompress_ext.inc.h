@@ -1,4 +1,4 @@
-/* src/proot/decompress_ext.inc.h - zstd, the xz BCJ / delta filters and the SHA-256 check, in plain C.  Included by decompress.inc.h (not self-contained).
+/* src/lib/decompress_ext.inc.h - zstd, the xz BCJ / delta filters and the SHA-256 check, in plain C.  Included by decompress.inc.h (not self-contained).
  * SPDX-License-Identifier: Apache-2.0
  *
  *   XXH64 / SHA-256       the content checksum of zstd / check type 10 of xz

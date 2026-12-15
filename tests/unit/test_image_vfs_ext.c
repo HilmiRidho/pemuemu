@@ -28,8 +28,8 @@ static long hs(long nr, long a, long b, long c, long d, long e, long f) { long r
 static int host_fstat(int fd, struct stat *st) { return fstat(fd, st); }   /* image_vfs.inc.h looks before it reads (vfs_rec): the one host_* call it makes */
 static int tst_user; static uint32_t tst_fu, tst_fg;                        /* a fake non-root user, as pemu login -i does */
 #define PV_CRED(u, g) (*(u) = tst_fu, *(g) = tst_fg, tst_user)
-#include "../../src/proot/extfs.inc.h"
-#include "../../src/proot/tar.inc.h"
+#include "../../src/lib/extfs.inc.h"
+#include "../../src/lib/tar.inc.h"
 #include "../../src/proot/image_vfs.inc.h"
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)

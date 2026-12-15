@@ -17,7 +17,7 @@ static long hs(int op, long a, long b, long c, long d, long e, long f) {
     else return -ENOSYS;
     return r < 0 ? -errno : r;
 }
-#include "decompress.inc.h"
+#include "../../src/lib/decompress.inc.h"
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)

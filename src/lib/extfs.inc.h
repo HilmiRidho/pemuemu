@@ -1,4 +1,4 @@
-/* src/proot/extfs.inc.h - an ext2 file system inside an image file, driven in userspace: no kernel mount, no root, no libc.
+/* src/lib/extfs.inc.h - an ext2 file system inside an image file, driven in userspace: no kernel mount, no root, no libc.
  * Fragment of proot.h (not self-contained). SPDX-License-Identifier: Apache-2.0
  *
  * The rootfs of `pemu install NAME` is one file, NAME.img, formatted as plain ext2 (revision 1, 128-byte inodes, 4 KiB blocks,

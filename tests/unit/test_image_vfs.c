@@ -25,8 +25,8 @@
 #define HOP_memfd_create SYS_memfd_create
 static long hs(long nr, long a, long b, long c, long d, long e, long f) { long r = syscall(nr, a, b, c, d, e, f); return r == -1 ? -errno : r; }
 static int host_fstat(int fd, struct stat *st) { return fstat(fd, st); }   /* image_vfs.inc.h looks before it reads (vfs_rec): the one host_* call it makes */
-#include "../../src/proot/extfs.inc.h"
-#include "../../src/proot/tar.inc.h"
+#include "../../src/lib/extfs.inc.h"
+#include "../../src/lib/tar.inc.h"
 #include "../../src/proot/image_vfs.inc.h"
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)

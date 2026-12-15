@@ -218,7 +218,7 @@ The APK contains Termux:X11's X server ("lorie"), so graphical programs of a roo
 
 ## snapd (squashfs, loop devices, tmpfs)
 
-With fake root and a pemu temp directory, the kernel side that snapd and `mount` need is emulated (`src/proot/loopdev.inc.h`, `src/proot/squashfs.inc.h`):
+With fake root and a pemu temp directory, the kernel side that snapd and `mount` need is emulated (`src/proot/loopdev.inc.h`, `src/lib/squashfs.inc.h`):
 
 - `/dev/loop-control` and `/dev/loop0` .. `/dev/loop31` with the usual ioctls (`LOOP_CTL_*`, `LOOP_SET_FD`, `LOOP_CONFIGURE`, `LOOP_SET/GET_STATUS64`, `LOOP_CLR_FD`, `BLKGETSIZE64` ...), `LO_FLAGS_AUTOCLEAR` included. The backing file may be in the image or in a host bind.
 - `mount -t squashfs` (source `/dev/loopN` or a plain file; gzip, xz, zstd, lzma and lz4 blocks, not lzo): the file system is unpacked once into a private host directory and bound at the target, so it shows in `/proc/mounts` and mountinfo; the directory goes at umount. It costs the unpacked size and the unpacking time per mount.

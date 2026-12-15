@@ -37,23 +37,13 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
-#include <sched.h>
-#include <ucontext.h>
 #include <setjmp.h>
 #include <math.h>
-#include <elf.h>
 #include <time.h>
-#include <poll.h>
 #include <sys/mman.h>
-#include <sys/syscall.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
-#include <sys/epoll.h>
-#include <sys/wait.h>
 #include <sys/time.h>
 #include <pthread.h>
-#include <sys/auxv.h>
-#include <linux/futex.h>
 #include <stddef.h>
 
 #if (defined(__aarch64__) || defined(PEMU_JIT_EMBED)) && !defined(PEMU_NO_JIT)
@@ -121,30 +111,16 @@ typedef struct {
 
 static CPU cpu;
 static __thread CPU *g_cur = &cpu;        /* CPU of the calling host thread (one host thread per guest thread) */
-static __thread int g_is_thread;           /* set in threads created by CLONE_THREAD */
-static __thread u64 g_clear_tid;           /* CLONE_CHILD_CLEARTID address of this thread */
-static int g_trace;
-/* trace output: "[pid] text". With PEMU_STRACE_FILE=<host path> it is appended to that file (opened per line, so a guest that dup2()s over
- * fd 2 or closes every fd >= 3 cannot hide it); otherwise it goes to stderr. */
-#include <stdarg.h>
 #include "../../../../host/host.h"   /* every call that leaves the emulator for the host kernel (see there) */
-static void core_tr(const char *fmt, ...) {
-    char b[1024]; int n = snprintf(b, sizeof b, "[%d] ", (int) host_getpid());
-    va_list ap; va_start(ap, fmt); int m = vsnprintf(b + n, sizeof b - (size_t) n, fmt, ap); va_end(ap);
-    if (m < 0) return;
-    n += m; if (n >= (int) sizeof b) n = (int) sizeof b - 1;
-    const char *f = getenv("PEMU_STRACE_FILE");
-    int fd = f && *f ? host_open(f, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : 2;
-    if (fd < 0) fd = 2;
-    if (host_write(fd, b, (size_t) n) < 0) { }
-    if (fd != 2) host_close(fd);
-}
-static char g_self[4096];
-static u64 g_tramp;
+static int g_trace;                        /* diagnostics: the interpreter keeps a ring of the last instruction addresses (g_ring); the OS layer sets it (-strace) and prints the system call trace */
 #ifdef HAVE_JIT
 static volatile int g_jit_on;                 /* JIT active */
 static void jit_fault(void*uctx, CPU*c);
-static void jit_post_syscall(CPU*c, u64 n, long r);
+enum { JMEM_W = 1, JMEM_X = 2 };                      /* protection bits the OS layer passes to jit_mem_*() (not the OS's own PROT_* values) */
+static void jit_mem_epoch(void);
+static void jit_mem_mapped(u64 hint, u64 len, int prot, int fixed, u64 at);
+static void jit_mem_protected(u64 addr, u64 len, int prot);
+static void jit_mem_unmapped(u64 addr, u64 len);
 static void jit_note_rwx(u64 start, u64 len);
 static void jit_report(void);
 static void jit_thread_init(void);

@@ -1,4 +1,4 @@
-/* host-side test of src/proot/decompress.inc.h (gzip / xz / bzip2 decompression): the data is packed by the real gzip, xz and bzip2 and must come back byte for byte;  SPDX-License-Identifier: Apache-2.0
+/* host-side test of src/lib/decompress.inc.h (gzip / xz / bzip2 decompression): the data is packed by the real gzip, xz and bzip2 and must come back byte for byte;  SPDX-License-Identifier: Apache-2.0
  * damaged and cut-off files must end in an error, never in a crash.  Needs gzip, xz and bzip2 on the machine that runs the test. */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -13,7 +13,7 @@
 #include <sys/syscall.h>
 #define HOP_read SYS_read
 static long hs(long nr, long a, long b, long c, long d, long e, long f) { long r = syscall(nr, a, b, c, d, e, f); return r == -1 ? -errno : r; }
-#include "../../src/proot/decompress.inc.h"
+#include "../../src/lib/decompress.inc.h"
 
 static int fails, tests;
 static char dir[64];

@@ -1,10 +1,13 @@
 /* pemu - x86_64 Linux guest user-mode emulator (entry file; one translation unit, see the manifests below). SPDX-License-Identifier: Apache-2.0
  *
- * src/guest/<arch>/cpu/    guest CPU core: the interpreter (x86_64)                   -- arch specific
- * src/guest/<arch>/linux/  Linux ABI layer of that guest: syscalls, signals, ELF, main -- arch specific
- * src/os/linux/            parts of the Linux layer any 64-bit guest shares (host syscall hook-up, signals, brk, ELF loader, execve, threads, main) -- arch neutral
- * src/jit/x86_64-aarch64/<guest>-<host>/  JIT back end for one guest/host pair (x86_64 -> aarch64)    -- only when HAVE_JIT
- * src/proot/               built-in proot: rootfs, bind mounts, fake root, seccomp...  -- arch neutral
+ * CORE (knows nothing about Linux):
+ *   src/guest/<arch>/cpu/    guest CPU core: the interpreter (x86_64)                   -- arch specific
+ *   src/jit/x86_64-aarch64/  JIT back end for one guest/host pair (x86_64 -> aarch64)   -- only when HAVE_JIT
+ *   src/lib/                 OS-independent libraries: ext2, tar, decompressors, SquashFS, downloader (included by src/proot/proot.h)
+ * LINUX:
+ *   src/guest/<arch>/linux/  Linux ABI layer of that guest: syscalls, signals, ELF, i386 mode -- arch specific
+ *   src/os/linux/            parts of the Linux layer any 64-bit guest shares (state, host syscall hook-up, signals, brk, ELF loader, execve, threads, main) -- arch neutral
+ *   src/proot/               built-in proot: rootfs, bind mounts, fake root, seccomp...  -- Linux, arch neutral
  * host/                    libc-free runtime (rt/), kernel ABI headers (abi/), host seam (host.h)
  * See docs/ARCHITECTURE.md for how to add a guest, a JIT pair or a host. */
 #ifndef PEMU_RELEASE

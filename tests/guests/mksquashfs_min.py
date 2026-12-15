@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tests/guests/mksquashfs_min.py - a small SquashFS 4.0 writer for the tests of src/proot/squashfs.inc.h and of the snapd support (loopdev.inc.h).
+"""tests/guests/mksquashfs_min.py - a small SquashFS 4.0 writer for the tests of src/lib/squashfs.inc.h and of the snapd support (loopdev.inc.h).
 mksquashfs is not assumed to be installed; this writes the same on-disk format (superblock, data blocks, fragments, inode / directory / fragment / id tables)
 with the features the reader has to handle: sparse blocks, fragments, hard links (extended inodes), symbolic links, FIFOs, directories with several headers,
 compressed metadata blocks, stored blocks, and the compressions Python has (zlib = "gzip", xz).

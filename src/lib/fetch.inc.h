@@ -1,4 +1,4 @@
-/* src/proot/fetch.inc.h - pemu's own downloader (a small curl / wget): DNS over UDP, HTTP/1.1, HTTPS with TLS 1.3.  Pure C, no libc, no external program.
+/* src/lib/fetch.inc.h - pemu's own downloader (a small curl / wget): DNS over UDP, HTTP/1.1, HTTPS with TLS 1.3.  Pure C, no libc, no external program.
  * Fragment of proot.h (not self-contained): uses sha_init / sha_update / sha_final (decompress_ext.inc.h), host_* and host_syscall_e(HOP_*) (host/host.h). SPDX-License-Identifier: Apache-2.0
  *
  *   fetch_url(url, out, &buf, &len)   out == NULL: the body goes to a malloc'd, NUL terminated *buf (*len bytes, at most 32 MiB);  out != NULL: the body is saved to that file, with a progress line on stderr.  0 = ok

@@ -66,7 +66,7 @@ static u64 jc_hash(const void *p, size_t n) {                     /* not cryptog
     if (n) { u64 w = 0; memcpy(&w, b, n); h = (h ^ w) * 0x9E3779B97F4A7C15ULL; h ^= h >> 32; }
     return h;
 }
-/* Hash of a guest code page, remembered per thread until the guest next maps, unmaps or re-protects anything (g_jc_epoch, bumped by jit_post_syscall): the
+/* Hash of a guest code page, remembered per thread until the guest next maps, unmaps or re-protects anything (g_jc_epoch, bumped by jit_mem_epoch): the
  * blocks of one page are looked up one after the other, and the JIT as a whole already assumes that a page that is not writable+executable does not change
  * without such a call. */
 static volatile u32 g_jc_epoch;
