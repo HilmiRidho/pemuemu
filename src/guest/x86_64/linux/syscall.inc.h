@@ -224,9 +224,85 @@ static long gsys(CPU*c, int*noset) {
     return gsys_body(c, noset);
 }
 /* the translation of one guest system call, after the guest's own seccomp filter: also what a ring operation of the emulated io_uring runs (uring.inc.h) */
+/* Linux 6.13+: setxattrat / getxattrat / listxattrat / removexattrat (463-466: dfd, path, at_flags, ...; at_flags = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH).
+ * An older host kernel lacks them, so they are rewritten into the call they stand for (set/get/list/removexattr, the l* form for NOFOLLOW, the f* form of dfd
+ * for an empty path) with an absolute path (xat_path), and then run like that call: image rootfs, FUSE, fake capability / owner records, no rootfs, all alike.
+ * 0 = *n and a0..a4 now hold the older call; < 0 = the error the kernel gives. */
+static long xattrat_map(u64 *n, u64 *a0, u64 *a1, u64 *a2, u64 *a3, u64 *a4, u64 a5) {
+    static __thread char xp[PATH_MAX];
+    u64 nr = *n, dfd = *a0, name = *a3, ls = *a4, v = 0, sz = 0; u32 fl = 0; long af = (long) *a2;
+    const char *p = (const char*) *a1; int follow = !(af & 0x100), fdform;
+    if (af & ~0x1100L) return -EINVAL;                                               /* AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH only */
+    if (nr == 463 || nr == 464) {                                                    /* struct xattr_args { u64 value; u32 size; u32 flags; }, 16 bytes in VER0 */
+        if (a5 < 16) return -EINVAL;
+        if (a5 > 4096) return -E2BIG;
+        if (!ls) return -EFAULT;
+        const u8 *ua = (const u8*) ls; u32 t[2];
+        for (u64 i = 16; i < a5; i++) if (ua[i]) return -E2BIG;                      /* a longer struct is fine while the new tail is zero */
+        memcpy(&v, ua, 8); memcpy(t, ua + 8, 8); sz = t[0]; fl = t[1];
+        if (nr == 464 && fl) return -EINVAL;
+    }
+    if (!p) return -EFAULT;
+    fdform = !*p;
+    if (fdform) { if (!(af & 0x1000)) return -ENOENT; }
+    else { long e = xat_path((long) dfd, p, follow, xp, sizeof xp); if (e) return e; }
+    u64 first = fdform ? dfd : (u64) (uintptr_t) xp;
+    switch (nr) {
+    case 463: *n = fdform ? 190 : follow ? 188 : 189; *a0 = first; *a1 = name; *a2 = v; *a3 = sz; *a4 = fl; break;
+    case 464: *n = fdform ? 193 : follow ? 191 : 192; *a0 = first; *a1 = name; *a2 = v; *a3 = sz; *a4 = 0; break;
+    case 465: *n = fdform ? 196 : follow ? 194 : 195; *a0 = first; *a1 = name; *a2 = ls; *a3 = 0; *a4 = 0; break;     /* (name, ls) here are the list buffer and its size */
+    default:  *n = fdform ? 199 : follow ? 197 : 198; *a0 = first; *a1 = name; *a2 = 0; *a3 = 0; *a4 = 0; break;
+    }
+    return 0;
+}
+/* Linux 6.17+: file_getattr / file_setattr (468 / 469: dfd, path, struct file_attr *attr, usize, at_flags).  The host may not have them and an image rootfs has no
+ * kernel behind it, so they run as the ioctl they stand for: the file is opened (AT_EMPTY_PATH: dfd itself), FS_IOC_FSGETXATTR / FS_IOC_FSSETXATTR is asked of that
+ * guest fd, the fd is closed.  The open and the ioctl are ordinary guest calls, so a rootfs, a bind or a FUSE mount answer them as they would.  Limits: the file
+ * must be openable for reading, and a symlink (AT_SYMLINK_NOFOLLOW) cannot be opened, so it answers EOPNOTSUPP; a file system without that ioctl answers EOPNOTSUPP. */
+static long gsys_body(CPU *c, int *noset);
+static long gsub(CPU *c, u64 n, u64 a0, u64 a1, u64 a2, u64 a3) {
+    u64 sv[7] = { c->r[RAX], c->r[RDI], c->r[RSI], c->r[RDX], c->r[10], c->r[8], c->r[9] }; int ns = 0;
+    c->r[RAX] = n; c->r[RDI] = a0; c->r[RSI] = a1; c->r[RDX] = a2; c->r[10] = a3; c->r[8] = 0; c->r[9] = 0;
+    long r = gsys_body(c, &ns);
+    c->r[RAX] = sv[0]; c->r[RDI] = sv[1]; c->r[RSI] = sv[2]; c->r[RDX] = sv[3]; c->r[10] = sv[4]; c->r[8] = sv[5]; c->r[9] = sv[6];
+    return r;
+}
+static long fileattr_sys(CPU *c, u64 n, u64 dfd, u64 path, u64 uattr, u64 usize, u64 af) {
+    struct { u64 xflags; u32 extsize, nextents, projid, cowextsize; } fa; u32 fx[7]; u8 tail[4096];   /* fx: struct fsxattr (28 bytes) */
+    const char *p = (const char*) path; int set = n == 469, opened = 0; long fd, r;
+    if (af & ~0x1100ULL) return -EINVAL;                                              /* AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH only */
+    if (usize < 24) return -EINVAL;                                                   /* FILE_ATTR_SIZE_VER0 */
+    if (usize > 4096) return -E2BIG;
+    if (!uattr || !p) return -EFAULT;
+    memset(&fa, 0, sizeof fa);
+    if (set) {
+        if (guest_copy(0, (void*) uattr, tail, (size_t) usize) < 0) return -EFAULT;
+        for (u64 i = 24; i < usize; i++) if (tail[i]) return -E2BIG;
+        memcpy(&fa, tail, 24);
+        if (fa.xflags >> 32) return -EINVAL;
+    }
+    if (!*p) { if (!(af & 0x1000)) return -ENOENT; fd = (long) dfd; }
+    else {
+        fd = gsub(c, 257, dfd, path, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | ((af & 0x100) ? O_NOFOLLOW : 0), 0);
+        if (fd == -ELOOP && (af & 0x100)) return -EOPNOTSUPP;
+        if (fd < 0) return fd;
+        opened = 1;
+    }
+    memset(fx, 0, sizeof fx);
+    if (set) { fx[0] = (u32) fa.xflags; fx[1] = fa.extsize; fx[3] = fa.projid; fx[4] = fa.cowextsize; }
+    r = gsub(c, 16, (u64) fd, set ? 0x401c5820u : 0x801c581fu, (u64) (uintptr_t) fx, 0);     /* FS_IOC_FSSETXATTR / FS_IOC_FSGETXATTR */
+    if (opened) gsub(c, 3, (u64) fd, 0, 0, 0);
+    if (r == -ENOTTY || r == -ENOSYS) return -EOPNOTSUPP;
+    if (r < 0 || set) return r < 0 ? r : 0;
+    fa.xflags = fx[0]; fa.extsize = fx[1]; fa.nextents = fx[2]; fa.projid = fx[3]; fa.cowextsize = fx[4];
+    memset(tail, 0, (size_t) usize); memcpy(tail, &fa, 24);                           /* a larger user struct is zero-filled behind the 24 bytes */
+    return guest_copy(1, (void*) uattr, tail, (size_t) usize) < 0 ? -EFAULT : 0;
+}
 static long gsys_raw(CPU*c, int*noset) {
     u64 n = c->r[RAX], a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], a3 = c->r[10], a4 = c->r[8], a5 = c->r[9];
     long r, nr;
+    if (n == 468 || n == 469) return fileattr_sys(c, n, a0, a1, a2, a3, a4);                              /* file_getattr / file_setattr: via FS_IOC_FSGETXATTR */
+    if (n >= 463 && n <= 466) { long xe = xattrat_map(&n, &a0, &a1, &a2, &a3, &a4, a5); if (xe) return xe; }      /* *xattrat: the call it stands for, from here on */
     if (core_policy(n, a0, a1, a2, a3, a4, &r)) return r;     /* the one refusal table (src/proot/deny.inc.h), with or without a rootfs */
     if (fence_call(n, a0, a1, a2, a3, &r)) return r;      /* only processes of the guest's own tree; mq names per rootfs (src/proot/pidfence.inc.h) */
     selfexe_patch(n, &a0, &a1);                                              /* /proc/self/exe -> the guest program (see is_selfexe) */
@@ -343,6 +419,11 @@ static long gsys_raw(CPU*c, int*noset) {
         }
     case 157:                                         /* prctl: PR_SET_SYSCALL_USER_DISPATCH (Wine) would arm the host, not the guest: refuse like an old kernel */
         if ((int) a0 == 59) return PLOG_REFUSE(EINVAL, "prctl(PR_SET_SYSCALL_USER_DISPATCH) would arm the host, refused (EINVAL)");
+        if ((int) a0 == 79) {                          /* PR_RSEQ_SLICE_EXTENSION (Linux 7.0+): rseq is declined (334), so no slice extension is ever enabled; the answers of Linux 7.3.6 kernel/rseq.c for a thread that registered no rseq area */
+            if ((u32) a1 == 1) return a2 ? -EINVAL : 0;                                    /* _GET: not enabled */
+            if ((u32) a1 == 2) return (a2 & ~1ULL) ? -EINVAL : -ENXIO;                    /* _SET: no rseq area registered */
+            return -EINVAL;
+        }
         /* PR_SET_SECCOMP / PR_GET_SECCOMP / NO_NEW_PRIVS never get here: sc_call() answers them at the top of gsys() */
         return hs(HOP_prctl, (long) a0, (long) a1, (long) a2, (long) a3, (long) a4, 0);
     case 13: {                                        /* rt_sigaction */
@@ -443,6 +524,7 @@ static long gsys_raw(CPU*c, int*noset) {
     /* rseq: an emulator cannot restart a critical section on preemption, so claiming it would corrupt per-CPU data.  ENOSYS makes glibc and others fall back.
      * Every thread of every glibc program asks, and nothing is wrong with that: not written to .pemu/pemu.log (seccomp is answered by sc_call). */
     case 334: log_noted = 1; return -ENOSYS;
+    case 471: return 0;                                                      /* rseq_slice_yield: 0 = no slice extension was granted (none ever is without rseq), as Linux 7.3.6 answers a task that never asked */
     /* io_uring.  By default it is EMULATED (uring.inc.h): the ring is a memfd pemu shares with the guest, and every operation of the submission ring is run as the
      * equivalent GUEST system call (gsys_body), so rootfs paths, binds, fake root, image rootfs and sockets apply as they do to the plain call.  The host kernel never
      * sees an io_uring, so it works inside a rootfs and on hosts that forbid it (Android).
@@ -484,7 +566,7 @@ static void do_syscall(CPU*c) {
     if (g_trace) {   /* show the path argument of path-taking syscalls */
         u64 pp = 0;
         switch (n) { case 2: case 4: case 6: case 21: case 59: case 80: case 83: case 84: case 87: case 89: case 90: case 92: pp = ta0; break;
-                     case 257: case 258: case 262: case 263: case 267: case 268: case 269: case 322: pp = ta1; break; default: break; }
+                     case 257: case 258: case 262: case 263: case 267: case 268: case 269: case 322: case 463: case 464: case 465: case 466: pp = ta1; break; default: break; }
         if (pp > 0x10000 && pp < 0x7fffffffffffULL) core_tr("pemu:   path=\"%.200s\"\n", (const char*) (uintptr_t) pp);
     }
     log_nr = n; log_noted = 0;

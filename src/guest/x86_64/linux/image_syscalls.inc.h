@@ -280,6 +280,17 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
              }
              if ((u32) a1 == 0x80086601) { uint32_t fl; if ((r = vfs_getflags(rc.ino, &fl)) < 0) RET(r); *(int*) a2 = (int) fl; RET(0); }          /* FS_IOC_GETFLAGS (lsattr) */
              if ((u32) a1 == 0x40086602) { if (rc.flags & O_PATH) RET(-EBADF); RET(vfs_setflags(rc.ino, (uint32_t) *(int*) a2)); }                  /* FS_IOC_SETFLAGS (chattr) */
+             if ((u32) a1 == 0x801c581f || (u32) a1 == 0x401c5820) {                                                                          /* FS_IOC_FSGETXATTR / FSSETXATTR (lsattr -p, file_getattr): the ext2 flags as FS_XFLAG_*; no extent size, no project id */
+                 static const uint32_t fsx[5][2] = { { 0x08, 0x20 }, { 0x10, 0x08 }, { 0x20, 0x10 }, { 0x40, 0x80 }, { 0x80, 0x40 } };       /* FS_*_FL -> FS_XFLAG_*: SYNC IMMUTABLE APPEND NODUMP NOATIME */
+                 uint32_t *x = (uint32_t*) a2, fl, xf = 0, m = 0; if ((r = vfs_getflags(rc.ino, &fl)) < 0) RET(r);
+                 for (int i = 0; i < 5; i++) { m |= fsx[i][0]; if (fl & fsx[i][0]) xf |= fsx[i][1]; }
+                 if ((u32) a1 == 0x801c581f) { memset(x, 0, 28); x[0] = xf; RET(0); }
+                 if (rc.flags & O_PATH) RET(-EBADF);
+                 uint32_t want = 0, known = 0;
+                 for (int i = 0; i < 5; i++) { known |= fsx[i][1]; if (x[0] & fsx[i][1]) want |= fsx[i][0]; }
+                 if ((x[0] & ~known) || x[1] || x[3] || x[4]) RET(-EOPNOTSUPP);                                                          /* an xflag, extent size or project id ext2 has none of */
+                 RET(vfs_setflags(rc.ino, (fl & ~m) | want));
+             }
              if ((u32) a1 == 0x80087601) { uint32_t g = 0; if ((r = img_getgen(rc.ino, &g)) < 0) RET(r); *(int*) a2 = (int) g; RET(0); }                /* FS_IOC_GETVERSION */
              if ((u32) a1 == 0x5451 || (u32) a1 == 0x5450) { RET(hs(HOP_fcntl, (long) a0, F_SETFD, (u32) a1 == 0x5451 ? 1 : 0, 0, 0, 0)); }     /* FIOCLEX / FIONCLEX */
              if ((u32) a1 == 0x5421) { uint32_t nf = (rc.flags & ~(uint32_t) O_NONBLOCK) | (*(int*) a2 ? (uint32_t) O_NONBLOCK : 0);               /* FIONBIO */

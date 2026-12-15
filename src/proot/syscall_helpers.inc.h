@@ -114,6 +114,16 @@ static long call1(long nr, const char *p, int follow, long a1, long a2, long a3,
     if (core_forced(nr)) x = (nr == HOP_fchownat) ? force_acc(x) : core_force_c(x, core_fmask(nr));
     return x;
 }
+/* (dfd, path) of the *xattrat calls -> a path the path-based calls take: the canonical guest path inside a rootfs (call1 translates it again, so
+ * symlinks, binds and the fake records behave as for the older calls), else the path itself, or /proc/self/fd/DFD/path for a host dirfd */
+static long xat_path(long dfd, const char *p, int follow, char *out, size_t sz) {
+    char host[PEMU_HP], gc[PATH_MAX]; gc[0] = 0;
+    long r = core_path(dfd, p, follow, host, sizeof host, gc);
+    if (r < 0) return r;
+    int n = (r == 0 && gc[0]) ? snprintf(out, sz, "%s", gc)
+          : (p[0] == '/' || (int) dfd == AT_FDCWD) ? snprintf(out, sz, "%s", p) : snprintf(out, sz, "/proc/self/fd/%d/%s", (int) dfd, p);
+    return n >= (int) sz ? -ENAMETOOLONG : 0;
+}
 /* nr(olddfd, old, newdfd, new, flags) : rename / renameat2 / link */
 static long call2at(long nr, long od, const char *o, int ofol, long nd, const char *n, int nfol, long flags) {
     char ho[PEMU_HP], hn[PEMU_HP]; int t1, t2;
