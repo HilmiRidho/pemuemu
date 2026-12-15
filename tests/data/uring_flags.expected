@@ -1,0 +1,16 @@
+setup=0
+timeout timespec=-62
+timeout immediate 1ms=-62
+timeout immediate negative=-22
+timeout flag bit 8=-22
+timeout immediate etime_success=0
+link_timeout immediate negative=-22
+bind=0
+listen=0
+accept dontwait, nobody connecting=-11
+accept unknown ioprio bit=-22
+accept len set=-22
+accept bad sock flag=-22
+accept slot + SOCK_CLOEXEC=-22
+accept multishot + fixed slot=-22
+accept bad fd=-9
