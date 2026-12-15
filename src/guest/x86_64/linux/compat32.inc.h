@@ -279,6 +279,7 @@ static long compat32_gsys(CPU *c, int *noset) {
         if (!r) { char *m = (char*) PTR(a) + 4 * 65; memset(m, 0, 65); memcpy(m, "i686", 5); }
         return r; }
     case 125: return S(10, a, b, d, 0, 0, 0);                              /* mprotect */
+    case 123: return ldt32_op((int) a, (u8*) PTR(b), d);                   /* modify_ldt(func, ptr, bytecount): the LDT is the core's (interp32.inc.h) */
     case 132: return S(121, SX(a), 0, 0, 0, 0, 0);
     case 133: return S(81, SX(a), 0, 0, 0, 0, 0);
     case 140: {                                                            /* _llseek(fd, hi, lo, result, whence) */
@@ -614,4 +615,5 @@ static long compat32_gsys(CPU *c, int *noset) {
 static void guest32_cpu_start(u64 sp, u64 entry) {
     cpu.r[RSP] = sp; cpu.rip = entry; cpu.rf = 0x202; cpu.mxcsr = 0x1f80; cpu.fcw = 0x37f; cpu.fsw = 0; cpu.top = 0;
     cpu.m32 = 1; cpu.sel[0] = cpu.sel[2] = cpu.sel[3] = 0x2b; cpu.sel[1] = 0x23;
+    memset(g_ldt32, 0, sizeof g_ldt32); g_ldt32_alloc = 0;                 /* a new program starts with no LDT */
 }

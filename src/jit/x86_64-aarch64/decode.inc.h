@@ -152,7 +152,7 @@ static int jfb_bydesign(const u8 *q) {
         if (q[1] == 0x00 || (q[1] == 0x01 && ((q[2] >> 3) & 7) <= 4 && ((q[2] >> 6) != 3 || ((q[2] >> 3) & 7) == 4))) return 1;   /* sldt / str / sgdt / sidt / smsw ...: rare, the interpreter does them */
         if (q[1] == 0xC7 && (q[2] >> 6) == 3 && ((q[2] >> 3) & 7) >= 6) return 1;                /* rdrand / rdseed: rare and cold, left to the interpreter on purpose (not logged as a jit-fallback) */
         if (q[1] == 0xC7 && (q[2] >> 6) != 3 && ((q[2] >> 3) & 7) >= 3 && ((q[2] >> 3) & 7) <= 5) return 1;   /* xrstors / xsavec / xsaves: no XSAVE in CPUID (cpu.inc.h), the code that has them is guarded by that check; the static scan still sees it */
-        if (q[1] == 0x06 || q[1] == 0x07 || q[1] == 0x08 || q[1] == 0x09 || (q[1] >= 0x20 && q[1] <= 0x23) || q[1] == 0x30 || q[1] == 0x32 || q[1] == 0x33) return 1;   /* privileged: #GP -> SIGSEGV */
+        if (q[1] == 0x06 || q[1] == 0x07 || q[1] == 0x08 || q[1] == 0x09 || (q[1] >= 0x20 && q[1] <= 0x23) || q[1] == 0x30 || q[1] == 0x32 || q[1] == 0x33 || q[1] == 0x35) return 1;   /* privileged: #GP -> SIGSEGV */
         return q[1] == 0x05 || (g_j32 && q[1] == 0x34) || q[1] == 0x0B || q[1] == 0xB9 || q[1] == 0xFF;       /* syscall, sysenter (i386), ud2, ud1, ud0 */
     }
     return *q == 0xF4 || *q == 0xCC || *q == 0xC4 || *q == 0xC5 || *q == 0x62 || *q == 0xCF || (*q >= 0xE4 && *q <= 0xE7) || (*q >= 0xEC && *q <= 0xEF) || *q == 0xFA || *q == 0xFB;

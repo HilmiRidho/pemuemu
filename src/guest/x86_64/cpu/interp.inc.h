@@ -400,15 +400,29 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
             if (((land & 0xfff) <= 0xffe) && in.ip[0] == 0xCD && in.ip[1] == 0x80) land += 2;
             c->rip = land; g_os->syscall(c); return; }
         case 0x0B: goto bad;
-        case 0x06: case 0x07: case 0x08: case 0x09: case 0x20: case 0x21: case 0x22: case 0x23: case 0x30: case 0x32: case 0x33:
-            gp_fault(c); return;                              /* clts, sysret, invd, wbinvd, mov to/from cr/dr, wrmsr, rdmsr, rdpmc: #GP at CPL 3 -> SIGSEGV, not SIGILL (Wine maps it to EXCEPTION_PRIV_INSTRUCTION) */
+        case 0x02: case 0x03: {                               /* lar / lsl r, r/m16 (i386): the access rights / the limit of a selector, ZF = 1 when it names a descriptor; r is left alone else */
+            if (!m32) goto bad;
+            modrm(c, &in, &m, 0); u64 res;
+            u16 sel = (u16) (m.ismem ? mrd(m.ea, 2) : getr(c, m.rm, 2, in.rex));
+            if (seg_check32(c, sel, o2, &res)) { setr(c, m.reg, opsz, 0, res); RF(c) |= ZF_; } else RF(c) &= ~(u64) ZF_;
+            break; }
+        case 0x07: if (m32) goto bad; gp_fault(c); return;    /* sysret: #UD outside 64-bit mode */
+        case 0x06: case 0x08: case 0x09: case 0x20: case 0x21: case 0x22: case 0x23: case 0x30: case 0x32: case 0x33: case 0x35:
+            gp_fault(c); return;                              /* clts, sysexit, invd, wbinvd, mov to/from cr/dr, wrmsr, rdmsr, rdpmc: #GP at CPL 3 -> SIGSEGV, not SIGILL (Wine maps it to EXCEPTION_PRIV_INSTRUCTION) */
         case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
             modrm(c, &in, &m, 0); break;
         case 0x31: { u64 t = tsc_now(); c->r[RAX] = (u32) t; c->r[RDX] = t >> 32; break; }
         case 0x00: {                                          /* sldt / str as a Linux process sees them under UMIP; lldt / ltr are privileged */
             u8 b = *in.ip; int g = (b >> 3) & 7;
             if (g == 2 || g == 3) { gp_fault(c); return; }
-            if (g > 1) goto bad;                              /* verr / verw are not emulated */
+            if (g == 4 || g == 5) {                           /* verr / verw r/m16 (i386): ZF = the selector can be read / written */
+                if (!m32) goto bad;
+                modrm(c, &in, &m, 0); u64 res;
+                u16 sel = (u16) (m.ismem ? mrd(m.ea, 2) : getr(c, m.rm, 2, in.rex));
+                if (seg_check32(c, sel, g - 4, &res)) RF(c) |= ZF_; else RF(c) &= ~(u64) ZF_;
+                break;
+            }
+            if (g > 1) goto bad;
             modrm(c, &in, &m, 0);
             u64 sv = g ? 0x40 : 0;
             if (m.ismem) mwr(m.ea, sv, 2); else setr(c, m.rm, opsz, in.rex, sv);
@@ -465,6 +479,9 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
             setr(c, m.reg, opsz, 0, v); break; }
         case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x87:
         case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x8C: case 0x8D: case 0x8E: case 0x8F: {
+            if (m32 && in.p66) {                          /* 0x66: rel16, and eip is cut to 16 bits when the branch is taken */
+                s32 r16 = (s16) *(u16u*) in.ip; in.ip += 2;
+                c->rip = cond(c, o2 & 15) ? ((u64) in.ip + (u64)(s64) r16) & 0xffff : (u64) in.ip; return; }
             s32 rel = imm32(&in); c->rip = (u64) in.ip + (u64)(s64)(cond(c, o2 & 15) ? rel : 0); return; }
         case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:
         case 0x98: case 0x99: case 0x9A: case 0x9B: case 0x9C: case 0x9D: case 0x9E: case 0x9F:

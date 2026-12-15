@@ -1,0 +1,136 @@
+bad func ffffffda
+bad count ffffffea
+bad index ffffffea
+conforming ffffffea
+conforming old ffffffea
+empty read 00000000
+write 0 00000000
+write 1 00000000
+write 2 00000000
+write 3 00000000
+write 4 00000000
+write 5 00000000
+write 6 00000000
+read 00001000
+ d.lo 5678bcde
+ d.hi 125af334
+ d.lo 0000ffff
+ d.hi 00cff900
+ d.lo 0000ffff
+ d.hi 00cff100
+ d.lo 0000ffff
+ d.hi 00cffb00
+ d.lo 00000fff
+ d.hi 00c07340
+read 20 00000014
+default ldt 00000080
+clear old 00000000
+tls 00000001
+tls zf 0000000f
+  lar 00dff300
+  lsl ffffffff
+cs zf 00000007
+  lar 00cffb00
+  lsl ffffffff
+ds zf 0000000f
+  lar 00cff300
+  lsl ffffffff
+ldt0 zf 0000000f
+  lar 00dff300
+  lsl ffffffff
+ldt1 zf 0000000f
+  lar 005af300
+  lsl 000abcde
+ldt2 zf 00000003
+  lar 00cff900
+  lsl ffffffff
+ldt3 zf 00000007
+  lar 00cff100
+  lsl ffffffff
+ldt4 zf 00000007
+  lar 00cffb00
+  lsl ffffffff
+ldt5 zf 0000000f
+  lar 00c07300
+  lsl 00ffffff
+ldt6 zf 0000000f
+  lar 00cff300
+  lsl ffffffff
+empty zf 00000000
+  lar deadbeef
+  lsl deadbeef
+null zf 00000000
+  lar deadbeef
+  lsl deadbeef
+null3 zf 00000000
+  lar deadbeef
+  lsl deadbeef
+gs.0x10 f8ebded1
+gs.0x1f00 00000000
+gs.sel 00000007
+gs.store 5a5a5a5a
+fs.0x20 c8bbaea1
+lgs.off 11223344
+lgs.mem 988b7e71
+int3 (CD 03)
+  signal 00000005
+int1
+  signal 00000005
+int3
+  signal 00000005
+sysexit
+  signal 0000000b
+ss null
+  signal 0000000b
+ss code
+  signal 0000000b
+ss data
+  survived
+gs execute-only
+  signal 0000000b
+gs empty
+  signal 0000000b
+gs out of range
+  signal 0000000b
+ds flat ldt
+  ds 0000001f
+  survived
+call rel16
+  signal 0000000b
+  eip 00001244
+  sp-delta 00000002
+jmp rel16
+  signal 0000000b
+  eip 00001334
+  sp-delta 00000000
+jmp rel16 back
+  signal 0000000b
+  eip 00001224
+  sp-delta 00000000
+jz rel16 taken
+  signal 0000000b
+  eip 00001257
+  sp-delta 00000000
+jz rel16 not taken
+  eax 00000007
+  survived
+ret16
+  signal 0000000b
+  eip 00001234
+  sp-delta fffffffe
+ret16 imm
+  signal 0000000b
+  eip 00001234
+  sp-delta fffffff6
+call ax
+  signal 0000000b
+  eip 00001234
+  sp-delta 00000002
+jmp ax
+  signal 0000000b
+  eip 00001234
+  sp-delta 00000000
+call m16
+  signal 0000000b
+  eip 00005678
+  sp-delta 00000002

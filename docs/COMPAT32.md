@@ -2,7 +2,7 @@
 
 **Static and freestanding** i386 programs run; a 32-bit distribution does not yet. The mode follows the ELF class (`ELFCLASS32` + `EM_386`), also across `execve`.
 
-Tests: `tests/integration/i386.sh` (matches native output) and `i386_libc.sh` (static glibc; needs `libc6-dev-i386`).
+Tests: `tests/integration/i386.sh` (matches native output), `i386_legacy.sh`, `i386_ldt.sh` (LDT, `lar` / `lsl` / `verr` / `verw`, breakpoints, 16-bit branches) and `i386_libc.sh` (static glibc; needs `libc6-dev-i386`).
 
 ## JIT (aarch64 hosts)
 
@@ -17,14 +17,18 @@ Checked by `tests/integration/jit_embed32.sh` and, during development, on aarch6
 
 ## Syscalls
 
-- `ENOSYS` (logged): AIO (`io_setup`, ...), io_uring, `fanotify_*`, `modify_ldt`, `vm86`, `set_robust_list`, `rseq`, 16-bit uid calls except `chown`.
+- `ENOSYS` (logged): AIO (`io_setup`, ...), io_uring, `fanotify_*`, `vm86`, `set_robust_list`, `rseq`, 16-bit uid calls except `chown`.
 - `EPERM`: everything refused for 64-bit guests (`src/proot/deny.inc.h`), `ptrace`, setting the clock.
 - `EINVAL`: `IPC_INFO`, `SEM_INFO`, `SHM_INFO`, `*_STAT`.
-- Translated (Linux 7.3.6): POSIX timers, message queues, `futex_*`, `*xattrat`, `mseal`, `fchmodat2`, `cachestat`, clock reading, `membarrier`, `mlock2`, pkeys, `sched_rr_get_interval`, `semtimedop_time64`, `name_to_handle_at`.
+- Translated (Linux 7.3.6): `modify_ldt` (see below), POSIX timers, message queues, `futex_*`, `*xattrat`, `mseal`, `fchmodat2`, `cachestat`, clock reading, `membarrier`, `mlock2`, pkeys, `sched_rr_get_interval`, `semtimedop_time64`, `name_to_handle_at`.
 - Unlisted ABI-dependent `ioctl`: `ENOTTY`. ALSA is converted for `--audio`; a real card only gets device-info requests.
 
 ## Differences from Linux
 
 - `recvmmsg` checks its timeout only between datagrams; `seekdir` is exact only with small cookies; `msghdr` control buffers over 1 MiB give `ENOBUFS`.
 - 16-bit addressing (`0x67`: modrm, `moffs`, `xlat`, string instructions, `jcxz`, `loop`), `bound`, `arpl`, `into`, `salc`, `les`/`lds`/`lss`/`lfs`/`lgs` and far call / jmp / `retf` exist in the interpreter. The segments stay flat: a far transfer, `iret` or `retf` is accepted only to selector `0x23`, to 64-bit (`0x33`) it is SIGSEGV; a selector load takes the flat selectors and the `set_thread_area` entries. `bound` out of range and `into` with OF set end in SIGSEGV, as on Linux. `sysenter` is the system call of `__kernel_vsyscall`: `ebp` is read from `[esp]` as the 6th argument and execution goes on behind the `int 0x80` that follows it in the vDSO's sequence (where Linux returns to its landing pad), else behind the `sysenter`; pemu has no vDSO and does not set `AT_SYSINFO`, so glibc keeps using `int 0x80`. `syscall` is undefined here (SIGILL). Missing: 16-bit stack and code segments.
+- **LDT.** `modify_ldt` (read, write, old-mode write, default LDT) keeps one table of 8192 entries per process: threads share it, `fork` copies it, a new program starts with none. `mov` / `pop` / `lds` / `les` / `lss` / `lfs` / `lgs` accept its selectors (and the `set_thread_area` ones). Only `fs` and `gs` have a base of their own: `es`, `ds` and `ss` stay flat, so an LDT segment for them has to be flat (base 0, 4 GiB) too, else the load is `#GP`. Limits are not enforced (the process still sees a flat 4 GiB). A segment that is not present is `#GP` (SIGSEGV), where Linux sends SIGBUS (`#NP`). `ss` needs a writable data segment: the null selector and the code selector are `#GP`, as on the processor.
+- **Descriptor queries.** `lar`, `lsl`, `verr` and `verw` answer for the flat selectors (`0x23`, `0x2b`), the `set_thread_area` entries and the LDT, with the values Linux gives (e.g. `lar` of `0x23` is `0x00cffb00`); a selector that names nothing clears ZF. `sldt` still reads as 0.
+- **Breakpoints and privileged ones.** `int 3` as `CD 03` and `int1` (`F1`) are SIGTRAP, like `CC`. `sysexit` is `#GP` (SIGSEGV), `sysret` is undefined (SIGILL) outside 64-bit mode.
+- **0x66 on near branches.** `ret`, `ret imm16`, `call` / `jmp` rel16 and r/m16, and `jcc` rel16 use a 16-bit offset and cut eip to 16 bits when the branch is taken. The JIT leaves them to the interpreter.
 - `/proc/cpuinfo`, `auxv`, `maps` describe the 64-bit guest. A bad pointer to a converted struct raises SIGSEGV, not `EFAULT`.
