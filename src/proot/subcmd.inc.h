@@ -366,6 +366,7 @@ static int core_fetch(const char *url, const char *out, char **buf, size_t *len)
             fclose(f); host_waitpid(pid, &st, 0); rc = WIFEXITED(st) ? WEXITSTATUS(st) : 255;
             if (rc == 0 && n) { b[n] = 0; *buf = b; *len = n; return 0; }
             free(b);
+            if (rc == 0) return -1;                     /* exit 0 but an empty body: *buf is not set, callers must not treat it as success */
         }
         if (rc == 0) return 0;
         if (rc != 127) return -1;                       /* the tool ran and failed (network, HTTP error): wget would not do better */

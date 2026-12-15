@@ -74,5 +74,9 @@ echo "$out" | grep -q 'warning.*not checked' || bad "no SHA256SUMS: a warning is
 cp "$T/sums.good" "$D/SHA256SUMS"
 "$P" install alpine --release 3.9 </dev/null >/dev/null 2>&1; [ $? = 1 ] || bad "missing file on the server: want exit 1"
 [ -e "$HOME/.pemu/rootfs/alpine.img" ] || [ -e "$HOME/.pemu/rootfs/.alpine.download" ] && bad "failed download left files behind"
+# a curl that exits 0 with an EMPTY body (captive portal, truncated reply) is a failed download, not an empty image list: it must be reported as such
+mkdir -p "$T/bin0"; printf '#!/bin/sh\nexit 0\n' > "$T/bin0/curl"; chmod +x "$T/bin0/curl"
+out=$(PATH="$T/bin0:$PATH" "$P" install </dev/null 2>&1); [ $? = 1 ] || bad "empty image list body: want exit 1"
+echo "$out" | grep -q 'cannot download' || bad "empty image list body: want 'cannot download', got: $out"
 [ $rc = 0 ] && echo "install_remote: ok"
 exit $rc

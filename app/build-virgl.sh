@@ -9,8 +9,9 @@
 # Needs: ANDROID_NDK_HOME (or ANDROID_NDK_LATEST_HOME), meson, ninja, python3, git (git only when a source is not given).
 # Environment (all optional):
 #   VIRGL_SRC    virglrenderer source tree (default: third_party/virglrenderer if present, else a shallow clone of VIRGL_REF)
-#   VIRGL_REF    branch or tag to clone (default: main; give a tag or commit to pin it)
-#   VIRGL_URL    where to clone it from (default: gitlab.freedesktop.org/virgl/virglrenderer)
+#   VIRGL_REF    branch or tag to clone (default: main = NOT reproducible; give a tag to pin it. A bare commit id cannot be used: it is cloned with --branch)
+#   VIRGL_URL    where to clone it from (default: github.com/Container-On-Android/virglrenderer, a third-party Android fork;
+#                upstream is gitlab.freedesktop.org/virgl/virglrenderer)
 #   EPOXY_SRC    libepoxy source tree (default: shallow clone of EPOXY_REF)
 #   EPOXY_REF    libepoxy tag (default: 1.5.10)
 #   ANDROID_API  API level to compile for (default: 24 = minSdk of the app)

@@ -6,7 +6,8 @@
  * What it does:  http:// and https://, redirects (301/302/303/307/308, at most 8), Content-Length / chunked / until-close bodies, IPv4 only, an https_proxy (http://host:port, CONNECT),
  *                names from /etc/hosts, resolvers from /etc/resolv.conf ($PREFIX/etc/resolv.conf) or 1.1.1.1 / 8.8.8.8 when there is none.
  * TLS 1.3 only, one cipher suite (TLS_CHACHA20_POLY1305_SHA256), one group (x25519).  Every record is authenticated and the server's Finished is checked, but the server's CERTIFICATE IS NOT
- * VERIFIED (that needs X.509, RSA / ECDSA and a CA store): the traffic is encrypted, a man in the middle is not detected.  core_fetch uses this first and falls back to curl / wget.
+ * VERIFIED (that needs X.509, RSA / ECDSA and a CA store): the traffic is encrypted, a man in the middle is not detected.  core_fetch (src/proot/subcmd.inc.h) uses curl / GNU wget, which verify
+ * the certificate, and calls this client only when PEMU_FETCH_INSECURE is set (and PEMU_FETCH_EXTERNAL is not).
  */
 
 /* ---------------------------------------------------------------- crypto: SHA-256 HMAC / HKDF (the hash is dec_sha), ChaCha20-Poly1305, X25519 */
