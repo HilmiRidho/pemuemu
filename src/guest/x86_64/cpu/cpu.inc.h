@@ -138,10 +138,11 @@ static void jcache_flush(void);
  * cpuid() and /proc/cpuinfo both take their feature lists from the macros below, so they cannot disagree. */
 #define PEMU_CPUID1_ECX     ((1u << 0) | (1u << 1) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 22) | (1u << 23) | (1u << 25) | (1u << 30))
                             /* SSE3 PCLMULQDQ SSSE3 CX16 SSE4.1 SSE4.2 MOVBE POPCNT AES RDRAND; no XSAVE / OSXSAVE / AVX / F16C / FMA */
-#define PEMU_CPUID7_EBX     ((1u << 3) | (1u << 8) | (1u << 18) | (1u << 19) | (1u << 29))   /* cpuid(7, 0).EBX: BMI1 BMI2 RDSEED ADX SHA; no AVX2 / ERMS / FSGSBASE */
+#define PEMU_CPUID7_EBX     ((1u << 0) | (1u << 3) | (1u << 8) | (1u << 18) | (1u << 19) | (1u << 29))   /* cpuid(7, 0).EBX: FSGSBASE BMI1 BMI2 RDSEED ADX SHA; no AVX2 / ERMS */
+#define PEMU_CPUID7_ECX     (1u << 22)                                            /* cpuid(7, 0).ECX: RDPID */
 #define PEMU_CPUID81_ECX    ((1u << 0) | (1u << 5))                                 /* cpuid(0x80000001).ECX: LAHF/SAHF in 64-bit mode, ABM (LZCNT) */
 #define PEMU_CPUINFO_FLAGS_B \
-    "syscall nx lm constant_tsc nopl pni pclmulqdq ssse3 cx16 sse4_1 sse4_2 movbe popcnt aes rdrand lahf_lm abm bmi1 bmi2 adx rdseed sha_ni"   /* the /proc/cpuinfo names of the bits above, in Linux's order */
+    "syscall nx lm constant_tsc nopl pni pclmulqdq ssse3 cx16 sse4_1 sse4_2 movbe popcnt aes rdrand lahf_lm abm fsgsbase bmi1 bmi2 adx rdseed sha_ni rdpid"   /* the /proc/cpuinfo names of the bits above, in Linux's order */
 #define PEMU_CPUID_MAXLEAF  7                                                       /* cpuid(0).EAX, "cpuid level" in /proc/cpuinfo */
 #define PEMU_BRAND     "Intel(R) Core(TM) i7 CPU         920  @ 2.67GHz"     /* 47 characters: leaves 0x80000002-4 hold 48 bytes */
 #define PEMU_MHZ_STR   "2666.667"

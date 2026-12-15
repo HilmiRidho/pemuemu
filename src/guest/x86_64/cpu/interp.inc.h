@@ -98,7 +98,7 @@ static void cpuid(CPU*c) {
            cc = PEMU_CPUID1_ECX;                                                          /* x86-64-v2 plus PCLMULQDQ, MOVBE, AES-NI, RDRAND; no XSAVE/AVX */
         d = PEMU_CPUID1_EDX_N(pemu_ncpu()); }
     else if (leaf == 2) { a = 1; }                                                      /* one round, no cache descriptors */
-    else if (leaf == 7) { if (sub == 0) b = PEMU_CPUID7_EBX; }                          /* structured extended features: subleaf 0 only (EAX = highest subleaf = 0); ECX / EDX clear */
+    else if (leaf == 7) { if (sub == 0) { b = PEMU_CPUID7_EBX; cc = PEMU_CPUID7_ECX; } }                          /* structured extended features: subleaf 0 only (EAX = highest subleaf = 0); ECX / EDX clear */
     else if (leaf == 4) {                                                               /* deterministic cache parameters */
         static const u32 e[4][4] = {
             {(1 << 5) | 1, (7u << 22) | 63, 63, 0},          /* L1d 32K 8-way */
@@ -458,6 +458,10 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
             mwr(m.ea, getr(c, m.reg, opsz, in.rex), opsz); break; }
         case 0xC7: {                                          /* cmpxchg8b / cmpxchg16b (REX.W) */
             modrm(c, &in, &m, 0);
+            if (!m.ismem && in.rep && (m.reg & 7) == 7 && !in.p66 && !in.repne) {   /* F3 0F C7 /7 r: rdpid r64 (r32 in 32-bit mode) = IA32_TSC_AUX, here always CPU 0 / node 0; no flags */
+                c->r[m.rm] = 0;
+                break;
+            }
             if (!m.ismem && ((m.reg & 7) == 6 || (m.reg & 7) == 7)) {   /* rdrand (/6) / rdseed (/7) r16|r32|r64: a random number, CF = 1 (success), the other flags cleared */
                 u64 rv = pemu_random64();
                 if (opsz == 8) c->r[m.rm] = rv; else setr(c, m.rm, opsz, in.rex, rv);
@@ -525,7 +529,20 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
         case 0xAE: {
             modrm(c, &in, &m, 0);
             int ext = m.reg & 7;
-            if (!m.ismem) { if (ext >= 5) { __atomic_thread_fence(__ATOMIC_SEQ_CST); break; } goto bad; }   /* lfence/mfence/sfence */
+            if (!m.ismem) {
+            if (ext >= 5 && !in.rep) { __atomic_thread_fence(__ATOMIC_SEQ_CST); break; }   /* lfence/mfence/sfence */
+            if (in.rep && ext < 4 && !m32 && !in.p66 && !in.repne) {                   /* F3 0F AE /0../3 r: rdfsbase / rdgsbase / wrfsbase / wrgsbase (FSGSBASE, 64-bit mode only) */
+                int sz = in.w ? 8 : 4; u64 *seg = (ext & 1) ? &c->gs : &c->fs;
+                if (ext < 2) { if (sz == 8) c->r[m.rm] = *seg; else c->r[m.rm] = (u32) *seg; }   /* a 32-bit read zero-extends into the register */
+                else {
+                    u64 v = sz == 8 ? c->r[m.rm] : (u32) c->r[m.rm];
+                    if (sz == 8 && (u64)(((s64) v << 16) >> 16) != v) { gp_fault(c); return; }   /* a non-canonical base is #GP */
+                    *seg = v;
+                }
+                break;
+            }
+            goto bad;
+        }
             if (ext == 0) fx_save(c, (u8*) m.ea);
             else if (ext == 1) fx_restore(c, (const u8*) m.ea);
             else if (ext == 2) c->mxcsr = *(u32u*) m.ea;
