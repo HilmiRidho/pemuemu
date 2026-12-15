@@ -261,3 +261,4 @@ write
 writev
 
 [new]
+mseal | a guest mseal(2) seals ranges of the address space that the host kernel owns; pemu cannot make a mapping immutable itself

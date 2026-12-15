@@ -535,6 +535,60 @@ static long compat32_gsys(CPU *c, int *noset) {
     case 401: return c32_msgrcv(c, noset, a, b, d, e, f);
     case 402: return c32_ipcctl(c, noset, 2, a, 0, b, d);
     case 384: return a == 0x1011 ? 1 : a == 0x1012 ? (b ? 0 : -ENODEV) : -EINVAL;   /* arch_prctl: cpuid on/off as for x86_64; glibc probes other codes at start-up and takes EINVAL */
+    case 420: return S(220, a, b, d, e, 0, 0);                             /* semtimedop_time64: struct sembuf and __kernel_timespec are the x86_64 layouts */
+    case 423: return S(148, a, b, 0, 0, 0, 0);                             /* sched_rr_get_interval_time64 */
+    case 449: return S(449, a, b, d, e, f, 0);                             /* futex_waitv: struct futex_waitv holds u64 val / uaddr on every ABI; the timeout is a __kernel_timespec */
+    case 454: return S(454, a, b, d, e, 0, 0);                             /* futex_wake (mask is an unsigned long: ~0UL = 0xffffffff, valid for a 32-bit futex) */
+    case 455: return S(455, a, b, d, e, f, g);                             /* futex_wait */
+    case 456: return S(456, a, b, d, e, 0, 0);                             /* futex_requeue */
+    case 463: case 464: return S(n, SX(a), b, d, e, f, g);                 /* setxattrat / getxattrat (dfd, path, at_flags, name, struct xattr_args *, usize): xattr_args is 16 bytes with a u64 value on every ABI */
+    case 465: return S(465, SX(a), b, d, e, f, 0);                         /* listxattrat (dfd, path, at_flags, list, size) */
+    case 466: return S(466, SX(a), b, d, e, 0, 0);                         /* removexattrat (dfd, path, at_flags, name) */
+    case 161: { s64 t[2] = {0, 0}; long r = S(148, SX(a), (uintptr_t) t, 0, 0, 0, 0); if (r == 0) ts_out(b, t); return r; }   /* sched_rr_get_interval (old_timespec32) */
+    case 375: return S(324, SX(a), b, SX(d), 0, 0, 0);                     /* membarrier */
+    case 376: return S(325, a, b, d, 0, 0, 0);                             /* mlock2 */
+    case 380: return S(329, a, b, d, SX(e), 0, 0);                         /* pkey_mprotect */
+    case 381: return S(330, a, b, 0, 0, 0, 0);                             /* pkey_alloc */
+    case 382: return S(331, SX(a), 0, 0, 0, 0, 0);                         /* pkey_free */
+    case 341: return S(303, SX(a), b, d, e, f, 0);                         /* name_to_handle_at: struct file_handle is the same (u32, int, bytes) */
+    /* calls that the policy of deny.inc.h refuses (EPERM) for a 64-bit guest: a 32-bit guest meets the same answer instead of ENOSYS.  The numbers only; none of them is run. */
+    case 310: return S(272, a, 0, 0, 0, 0, 0);                             /* unshare */
+    case 346: return S(308, SX(a), b, 0, 0, 0, 0);                         /* setns */
+    case 342: return S(304, SX(a), b, d, 0, 0, 0);                         /* open_by_handle_at */
+    case 336: return S(298, a, SX(b), SX(d), SX(e), f, 0);                 /* perf_event_open */
+    case 357: return S(321, SX(a), b, d, 0, 0, 0);                         /* bpf */
+    case 374: return S(323, a, 0, 0, 0, 0, 0);                             /* userfaultfd */
+    case 349: return S(312, SX(a), SX(b), d, e, f, 0);                     /* kcmp */
+    case 347: case 348: return S(n == 347 ? 310 : 311, SX(a), b, d, e, f, g);   /* process_vm_readv / writev */
+    case 286: return S(248, a, b, d, e, SX(f), 0);                         /* add_key */
+    case 287: return S(249, a, b, d, SX(e), 0, 0);                         /* request_key */
+    case 288: return S(250, SX(a), b, d, e, f, 0);                         /* keyctl */
+    case 294: return S(256, SX(a), b, d, e, 0, 0);                         /* migrate_pages */
+    case 103: return S(103, SX(a), b, SX(d), 0, 0, 0);                     /* syslog */
+    case 111: return S(153, 0, 0, 0, 0, 0, 0);                             /* vhangup */
+    case 79:  return S(164, a, b, 0, 0, 0, 0);                             /* settimeofday */
+    case 259: return c32_timer_create(c, noset, a, b, d);
+    case 260: return c32_timer_settime(c, noset, a, b, d, e);
+    case 261: return c32_timer_gettime(c, noset, a, b);
+    case 262: return S(225, SX(a), 0, 0, 0, 0, 0);                         /* timer_getoverrun */
+    case 263: return S(226, SX(a), 0, 0, 0, 0, 0);                         /* timer_delete */
+    case 408: return S(224, SX(a), b, 0, 0, 0, 0);                         /* timer_gettime64 / timer_settime64: itimerspec64 is the x86_64 itimerspec */
+    case 409: return S(223, SX(a), b, d, e, 0, 0);
+    case 277: return c32_mq_open(c, noset, a, b, d, e);
+    case 278: return S(241, a, 0, 0, 0, 0, 0);                             /* mq_unlink */
+    case 279: return c32_mq_timed(c, noset, 0, a, b, d, e, f, 0);
+    case 280: return c32_mq_timed(c, noset, 1, a, b, d, e, f, 0);
+    case 281: return c32_mq_notify(c, noset, a, b);
+    case 282: return c32_mq_getsetattr(c, noset, a, b, d);
+    case 418: return c32_mq_timed(c, noset, 0, a, b, d, e, f, 1);          /* mq_timedsend_time64 / mq_timedreceive_time64 */
+    case 419: return c32_mq_timed(c, noset, 1, a, b, d, e, f, 1);
+    case 124: return c32_timex(c, noset, 0, 0, a);                         /* adjtimex */
+    case 343: return c32_timex(c, noset, 1, a, b);                         /* clock_adjtime */
+    case 405: return S(305, SX(a), b, 0, 0, 0, 0);                         /* clock_adjtime64: struct __kernel_timex has 64-bit fields only, the x86_64 layout */
+    case 451: return S(451, a, b, d, e, 0, 0);                             /* cachestat: u64 fields only, the same layout; the two pointers are low addresses */
+    case 452: return S(452, SX(a), b, d, e, 0, 0);                         /* fchmodat2 */
+    case 462: return S(462, a, b, d, 0, 0, 0);                             /* mseal: passed to the host like the 64-bit call (gsys) */
+    case 453: log_noted = 1; return -ENOSYS;                               /* map_shadow_stack: no CET, as on Linux 7.3.6 x86 without X86_FEATURE_USER_SHSTK */
     case 311: case 386: return -ENOSYS;                                    /* set_robust_list, rseq: libc carries on without them */
     default:
         log_ev("unsupported-syscall32", n, "i386 syscall %u is not translated yet", n);

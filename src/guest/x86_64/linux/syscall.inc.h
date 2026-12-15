@@ -524,6 +524,7 @@ static long gsys_raw(CPU*c, int*noset) {
     /* rseq: an emulator cannot restart a critical section on preemption, so claiming it would corrupt per-CPU data.  ENOSYS makes glibc and others fall back.
      * Every thread of every glibc program asks, and nothing is wrong with that: not written to .pemu/pemu.log (seccomp is answered by sc_call). */
     case 334: log_noted = 1; return -ENOSYS;
+    case 453: log_noted = 1; return -ENOSYS;                                 /* map_shadow_stack: no CET shadow stacks (the CPU has none); Linux 7.3.6 x86 answers ENOSYS without X86_FEATURE_USER_SHSTK, and a program that asks is not an event worth logging */
     case 471: return 0;                                                      /* rseq_slice_yield: 0 = no slice extension was granted (none ever is without rseq), as Linux 7.3.6 answers a task that never asked */
     /* io_uring.  By default it is EMULATED (uring.inc.h): the ring is a memfd pemu shares with the guest, and every operation of the submission ring is run as the
      * equivalent GUEST system call (gsys_body), so rootfs paths, binds, fake root, image rootfs and sockets apply as they do to the plain call.  The host kernel never

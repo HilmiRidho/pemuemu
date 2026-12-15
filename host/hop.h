@@ -9,7 +9,7 @@
 
 #ifdef PEMU_HOP_SCRAMBLE
 #define PEMU_HOP_BASE 0x5000
-#define PEMU_HOP_N 255
+#define PEMU_HOP_N 256
 #else
 #define HOP_NR(op) ((long) (op))
 #endif
@@ -1038,9 +1038,17 @@
 #endif
 #endif
 
+#ifdef PEMU_HOP_SCRAMBLE
+#define HOP_mseal (PEMU_HOP_BASE + 128)
+#elif defined(SYS_mseal)
+#define HOP_mseal SYS_mseal
+#else
+#define HOP_mseal 462      /* the host's headers predate it */
+#endif
+
 #ifdef SYS_msgctl
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_msgctl (PEMU_HOP_BASE + 128)
+#define HOP_msgctl (PEMU_HOP_BASE + 129)
 #else
 #define HOP_msgctl SYS_msgctl
 #endif
@@ -1048,7 +1056,7 @@
 
 #ifdef SYS_msgget
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_msgget (PEMU_HOP_BASE + 129)
+#define HOP_msgget (PEMU_HOP_BASE + 130)
 #else
 #define HOP_msgget SYS_msgget
 #endif
@@ -1056,7 +1064,7 @@
 
 #ifdef SYS_msgrcv
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_msgrcv (PEMU_HOP_BASE + 130)
+#define HOP_msgrcv (PEMU_HOP_BASE + 131)
 #else
 #define HOP_msgrcv SYS_msgrcv
 #endif
@@ -1064,7 +1072,7 @@
 
 #ifdef SYS_msgsnd
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_msgsnd (PEMU_HOP_BASE + 131)
+#define HOP_msgsnd (PEMU_HOP_BASE + 132)
 #else
 #define HOP_msgsnd SYS_msgsnd
 #endif
@@ -1072,7 +1080,7 @@
 
 #ifdef SYS_msync
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_msync (PEMU_HOP_BASE + 132)
+#define HOP_msync (PEMU_HOP_BASE + 133)
 #else
 #define HOP_msync SYS_msync
 #endif
@@ -1080,7 +1088,7 @@
 
 #ifdef SYS_munlock
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_munlock (PEMU_HOP_BASE + 133)
+#define HOP_munlock (PEMU_HOP_BASE + 134)
 #else
 #define HOP_munlock SYS_munlock
 #endif
@@ -1088,7 +1096,7 @@
 
 #ifdef SYS_munlockall
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_munlockall (PEMU_HOP_BASE + 134)
+#define HOP_munlockall (PEMU_HOP_BASE + 135)
 #else
 #define HOP_munlockall SYS_munlockall
 #endif
@@ -1096,7 +1104,7 @@
 
 #ifdef SYS_munmap
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_munmap (PEMU_HOP_BASE + 135)
+#define HOP_munmap (PEMU_HOP_BASE + 136)
 #else
 #define HOP_munmap SYS_munmap
 #endif
@@ -1104,7 +1112,7 @@
 
 #ifdef SYS_name_to_handle_at
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_name_to_handle_at (PEMU_HOP_BASE + 136)
+#define HOP_name_to_handle_at (PEMU_HOP_BASE + 137)
 #else
 #define HOP_name_to_handle_at SYS_name_to_handle_at
 #endif
@@ -1112,7 +1120,7 @@
 
 #ifdef SYS_nanosleep
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_nanosleep (PEMU_HOP_BASE + 137)
+#define HOP_nanosleep (PEMU_HOP_BASE + 138)
 #else
 #define HOP_nanosleep SYS_nanosleep
 #endif
@@ -1120,7 +1128,7 @@
 
 #ifdef SYS_newfstatat
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_newfstatat (PEMU_HOP_BASE + 138)
+#define HOP_newfstatat (PEMU_HOP_BASE + 139)
 #else
 #define HOP_newfstatat SYS_newfstatat
 #endif
@@ -1128,7 +1136,7 @@
 
 #ifdef SYS_openat
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_openat (PEMU_HOP_BASE + 139)
+#define HOP_openat (PEMU_HOP_BASE + 140)
 #else
 #define HOP_openat SYS_openat
 #endif
@@ -1136,7 +1144,7 @@
 
 #ifdef SYS_openat2
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_openat2 (PEMU_HOP_BASE + 140)
+#define HOP_openat2 (PEMU_HOP_BASE + 141)
 #else
 #define HOP_openat2 SYS_openat2
 #endif
@@ -1144,7 +1152,7 @@
 
 #ifdef SYS_personality
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_personality (PEMU_HOP_BASE + 141)
+#define HOP_personality (PEMU_HOP_BASE + 142)
 #else
 #define HOP_personality SYS_personality
 #endif
@@ -1152,7 +1160,7 @@
 
 #ifdef SYS_pidfd_open
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_pidfd_open (PEMU_HOP_BASE + 142)
+#define HOP_pidfd_open (PEMU_HOP_BASE + 143)
 #else
 #define HOP_pidfd_open SYS_pidfd_open
 #endif
@@ -1160,7 +1168,7 @@
 
 #ifdef SYS_pidfd_send_signal
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_pidfd_send_signal (PEMU_HOP_BASE + 143)
+#define HOP_pidfd_send_signal (PEMU_HOP_BASE + 144)
 #else
 #define HOP_pidfd_send_signal SYS_pidfd_send_signal
 #endif
@@ -1168,7 +1176,7 @@
 
 #ifdef SYS_pipe2
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_pipe2 (PEMU_HOP_BASE + 144)
+#define HOP_pipe2 (PEMU_HOP_BASE + 145)
 #else
 #define HOP_pipe2 SYS_pipe2
 #endif
@@ -1176,7 +1184,7 @@
 
 #ifdef SYS_ppoll
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_ppoll (PEMU_HOP_BASE + 145)
+#define HOP_ppoll (PEMU_HOP_BASE + 146)
 #else
 #define HOP_ppoll SYS_ppoll
 #endif
@@ -1184,7 +1192,7 @@
 
 #ifdef SYS_prctl
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_prctl (PEMU_HOP_BASE + 146)
+#define HOP_prctl (PEMU_HOP_BASE + 147)
 #else
 #define HOP_prctl SYS_prctl
 #endif
@@ -1192,7 +1200,7 @@
 
 #ifdef SYS_pread64
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_pread64 (PEMU_HOP_BASE + 147)
+#define HOP_pread64 (PEMU_HOP_BASE + 148)
 #else
 #define HOP_pread64 SYS_pread64
 #endif
@@ -1200,7 +1208,7 @@
 
 #ifdef SYS_preadv
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_preadv (PEMU_HOP_BASE + 148)
+#define HOP_preadv (PEMU_HOP_BASE + 149)
 #else
 #define HOP_preadv SYS_preadv
 #endif
@@ -1208,7 +1216,7 @@
 
 #ifdef SYS_preadv2
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_preadv2 (PEMU_HOP_BASE + 149)
+#define HOP_preadv2 (PEMU_HOP_BASE + 150)
 #else
 #define HOP_preadv2 SYS_preadv2
 #endif
@@ -1216,7 +1224,7 @@
 
 #ifdef SYS_prlimit64
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_prlimit64 (PEMU_HOP_BASE + 150)
+#define HOP_prlimit64 (PEMU_HOP_BASE + 151)
 #else
 #define HOP_prlimit64 SYS_prlimit64
 #endif
@@ -1224,7 +1232,7 @@
 
 #ifdef SYS_process_mrelease
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_process_mrelease (PEMU_HOP_BASE + 151)
+#define HOP_process_mrelease (PEMU_HOP_BASE + 152)
 #else
 #define HOP_process_mrelease SYS_process_mrelease
 #endif
@@ -1232,7 +1240,7 @@
 
 #ifdef SYS_process_vm_readv
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_process_vm_readv (PEMU_HOP_BASE + 152)
+#define HOP_process_vm_readv (PEMU_HOP_BASE + 153)
 #else
 #define HOP_process_vm_readv SYS_process_vm_readv
 #endif
@@ -1240,7 +1248,7 @@
 
 #ifdef SYS_pselect6
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_pselect6 (PEMU_HOP_BASE + 153)
+#define HOP_pselect6 (PEMU_HOP_BASE + 154)
 #else
 #define HOP_pselect6 SYS_pselect6
 #endif
@@ -1248,7 +1256,7 @@
 
 #ifdef SYS_pwrite64
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_pwrite64 (PEMU_HOP_BASE + 154)
+#define HOP_pwrite64 (PEMU_HOP_BASE + 155)
 #else
 #define HOP_pwrite64 SYS_pwrite64
 #endif
@@ -1256,7 +1264,7 @@
 
 #ifdef SYS_pwritev
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_pwritev (PEMU_HOP_BASE + 155)
+#define HOP_pwritev (PEMU_HOP_BASE + 156)
 #else
 #define HOP_pwritev SYS_pwritev
 #endif
@@ -1264,7 +1272,7 @@
 
 #ifdef SYS_pwritev2
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_pwritev2 (PEMU_HOP_BASE + 156)
+#define HOP_pwritev2 (PEMU_HOP_BASE + 157)
 #else
 #define HOP_pwritev2 SYS_pwritev2
 #endif
@@ -1272,7 +1280,7 @@
 
 #ifdef SYS_read
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_read (PEMU_HOP_BASE + 157)
+#define HOP_read (PEMU_HOP_BASE + 158)
 #else
 #define HOP_read SYS_read
 #endif
@@ -1280,7 +1288,7 @@
 
 #ifdef SYS_readahead
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_readahead (PEMU_HOP_BASE + 158)
+#define HOP_readahead (PEMU_HOP_BASE + 159)
 #else
 #define HOP_readahead SYS_readahead
 #endif
@@ -1288,7 +1296,7 @@
 
 #ifdef SYS_readlinkat
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_readlinkat (PEMU_HOP_BASE + 159)
+#define HOP_readlinkat (PEMU_HOP_BASE + 160)
 #else
 #define HOP_readlinkat SYS_readlinkat
 #endif
@@ -1296,7 +1304,7 @@
 
 #ifdef SYS_readv
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_readv (PEMU_HOP_BASE + 160)
+#define HOP_readv (PEMU_HOP_BASE + 161)
 #else
 #define HOP_readv SYS_readv
 #endif
@@ -1304,7 +1312,7 @@
 
 #ifdef SYS_recvfrom
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_recvfrom (PEMU_HOP_BASE + 161)
+#define HOP_recvfrom (PEMU_HOP_BASE + 162)
 #else
 #define HOP_recvfrom SYS_recvfrom
 #endif
@@ -1312,7 +1320,7 @@
 
 #ifdef SYS_recvmmsg
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_recvmmsg (PEMU_HOP_BASE + 162)
+#define HOP_recvmmsg (PEMU_HOP_BASE + 163)
 #else
 #define HOP_recvmmsg SYS_recvmmsg
 #endif
@@ -1320,7 +1328,7 @@
 
 #ifdef SYS_recvmsg
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_recvmsg (PEMU_HOP_BASE + 163)
+#define HOP_recvmsg (PEMU_HOP_BASE + 164)
 #else
 #define HOP_recvmsg SYS_recvmsg
 #endif
@@ -1328,7 +1336,7 @@
 
 #ifdef SYS_removexattr
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_removexattr (PEMU_HOP_BASE + 164)
+#define HOP_removexattr (PEMU_HOP_BASE + 165)
 #else
 #define HOP_removexattr SYS_removexattr
 #endif
@@ -1336,7 +1344,7 @@
 
 #ifdef SYS_renameat
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_renameat (PEMU_HOP_BASE + 165)
+#define HOP_renameat (PEMU_HOP_BASE + 166)
 #else
 #define HOP_renameat SYS_renameat
 #endif
@@ -1344,7 +1352,7 @@
 
 #ifdef SYS_renameat2
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_renameat2 (PEMU_HOP_BASE + 166)
+#define HOP_renameat2 (PEMU_HOP_BASE + 167)
 #else
 #define HOP_renameat2 SYS_renameat2
 #endif
@@ -1352,7 +1360,7 @@
 
 #ifdef SYS_rt_sigpending
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_rt_sigpending (PEMU_HOP_BASE + 167)
+#define HOP_rt_sigpending (PEMU_HOP_BASE + 168)
 #else
 #define HOP_rt_sigpending SYS_rt_sigpending
 #endif
@@ -1360,7 +1368,7 @@
 
 #ifdef SYS_rt_sigprocmask
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_rt_sigprocmask (PEMU_HOP_BASE + 168)
+#define HOP_rt_sigprocmask (PEMU_HOP_BASE + 169)
 #else
 #define HOP_rt_sigprocmask SYS_rt_sigprocmask
 #endif
@@ -1368,7 +1376,7 @@
 
 #ifdef SYS_rt_sigqueueinfo
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_rt_sigqueueinfo (PEMU_HOP_BASE + 169)
+#define HOP_rt_sigqueueinfo (PEMU_HOP_BASE + 170)
 #else
 #define HOP_rt_sigqueueinfo SYS_rt_sigqueueinfo
 #endif
@@ -1376,7 +1384,7 @@
 
 #ifdef SYS_rt_sigsuspend
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_rt_sigsuspend (PEMU_HOP_BASE + 170)
+#define HOP_rt_sigsuspend (PEMU_HOP_BASE + 171)
 #else
 #define HOP_rt_sigsuspend SYS_rt_sigsuspend
 #endif
@@ -1384,7 +1392,7 @@
 
 #ifdef SYS_rt_sigtimedwait
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_rt_sigtimedwait (PEMU_HOP_BASE + 171)
+#define HOP_rt_sigtimedwait (PEMU_HOP_BASE + 172)
 #else
 #define HOP_rt_sigtimedwait SYS_rt_sigtimedwait
 #endif
@@ -1392,7 +1400,7 @@
 
 #ifdef SYS_rt_tgsigqueueinfo
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_rt_tgsigqueueinfo (PEMU_HOP_BASE + 172)
+#define HOP_rt_tgsigqueueinfo (PEMU_HOP_BASE + 173)
 #else
 #define HOP_rt_tgsigqueueinfo SYS_rt_tgsigqueueinfo
 #endif
@@ -1400,7 +1408,7 @@
 
 #ifdef SYS_sched_get_priority_max
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sched_get_priority_max (PEMU_HOP_BASE + 173)
+#define HOP_sched_get_priority_max (PEMU_HOP_BASE + 174)
 #else
 #define HOP_sched_get_priority_max SYS_sched_get_priority_max
 #endif
@@ -1408,7 +1416,7 @@
 
 #ifdef SYS_sched_get_priority_min
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sched_get_priority_min (PEMU_HOP_BASE + 174)
+#define HOP_sched_get_priority_min (PEMU_HOP_BASE + 175)
 #else
 #define HOP_sched_get_priority_min SYS_sched_get_priority_min
 #endif
@@ -1416,7 +1424,7 @@
 
 #ifdef SYS_sched_getaffinity
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sched_getaffinity (PEMU_HOP_BASE + 175)
+#define HOP_sched_getaffinity (PEMU_HOP_BASE + 176)
 #else
 #define HOP_sched_getaffinity SYS_sched_getaffinity
 #endif
@@ -1424,7 +1432,7 @@
 
 #ifdef SYS_sched_getattr
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sched_getattr (PEMU_HOP_BASE + 176)
+#define HOP_sched_getattr (PEMU_HOP_BASE + 177)
 #else
 #define HOP_sched_getattr SYS_sched_getattr
 #endif
@@ -1432,7 +1440,7 @@
 
 #ifdef SYS_sched_getparam
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sched_getparam (PEMU_HOP_BASE + 177)
+#define HOP_sched_getparam (PEMU_HOP_BASE + 178)
 #else
 #define HOP_sched_getparam SYS_sched_getparam
 #endif
@@ -1440,7 +1448,7 @@
 
 #ifdef SYS_sched_getscheduler
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sched_getscheduler (PEMU_HOP_BASE + 178)
+#define HOP_sched_getscheduler (PEMU_HOP_BASE + 179)
 #else
 #define HOP_sched_getscheduler SYS_sched_getscheduler
 #endif
@@ -1448,7 +1456,7 @@
 
 #ifdef SYS_sched_rr_get_interval
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sched_rr_get_interval (PEMU_HOP_BASE + 179)
+#define HOP_sched_rr_get_interval (PEMU_HOP_BASE + 180)
 #else
 #define HOP_sched_rr_get_interval SYS_sched_rr_get_interval
 #endif
@@ -1456,7 +1464,7 @@
 
 #ifdef SYS_sched_setaffinity
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sched_setaffinity (PEMU_HOP_BASE + 180)
+#define HOP_sched_setaffinity (PEMU_HOP_BASE + 181)
 #else
 #define HOP_sched_setaffinity SYS_sched_setaffinity
 #endif
@@ -1464,7 +1472,7 @@
 
 #ifdef SYS_sched_setattr
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sched_setattr (PEMU_HOP_BASE + 181)
+#define HOP_sched_setattr (PEMU_HOP_BASE + 182)
 #else
 #define HOP_sched_setattr SYS_sched_setattr
 #endif
@@ -1472,7 +1480,7 @@
 
 #ifdef SYS_sched_setparam
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sched_setparam (PEMU_HOP_BASE + 182)
+#define HOP_sched_setparam (PEMU_HOP_BASE + 183)
 #else
 #define HOP_sched_setparam SYS_sched_setparam
 #endif
@@ -1480,7 +1488,7 @@
 
 #ifdef SYS_sched_setscheduler
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sched_setscheduler (PEMU_HOP_BASE + 183)
+#define HOP_sched_setscheduler (PEMU_HOP_BASE + 184)
 #else
 #define HOP_sched_setscheduler SYS_sched_setscheduler
 #endif
@@ -1488,7 +1496,7 @@
 
 #ifdef SYS_sched_yield
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sched_yield (PEMU_HOP_BASE + 184)
+#define HOP_sched_yield (PEMU_HOP_BASE + 185)
 #else
 #define HOP_sched_yield SYS_sched_yield
 #endif
@@ -1496,7 +1504,7 @@
 
 #ifdef SYS_semctl
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_semctl (PEMU_HOP_BASE + 185)
+#define HOP_semctl (PEMU_HOP_BASE + 186)
 #else
 #define HOP_semctl SYS_semctl
 #endif
@@ -1504,7 +1512,7 @@
 
 #ifdef SYS_semget
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_semget (PEMU_HOP_BASE + 186)
+#define HOP_semget (PEMU_HOP_BASE + 187)
 #else
 #define HOP_semget SYS_semget
 #endif
@@ -1512,7 +1520,7 @@
 
 #ifdef SYS_semop
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_semop (PEMU_HOP_BASE + 187)
+#define HOP_semop (PEMU_HOP_BASE + 188)
 #else
 #define HOP_semop SYS_semop
 #endif
@@ -1520,7 +1528,7 @@
 
 #ifdef SYS_semtimedop
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_semtimedop (PEMU_HOP_BASE + 188)
+#define HOP_semtimedop (PEMU_HOP_BASE + 189)
 #else
 #define HOP_semtimedop SYS_semtimedop
 #endif
@@ -1528,7 +1536,7 @@
 
 #ifdef SYS_sendfile
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sendfile (PEMU_HOP_BASE + 189)
+#define HOP_sendfile (PEMU_HOP_BASE + 190)
 #else
 #define HOP_sendfile SYS_sendfile
 #endif
@@ -1536,7 +1544,7 @@
 
 #ifdef SYS_sendmmsg
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sendmmsg (PEMU_HOP_BASE + 190)
+#define HOP_sendmmsg (PEMU_HOP_BASE + 191)
 #else
 #define HOP_sendmmsg SYS_sendmmsg
 #endif
@@ -1544,7 +1552,7 @@
 
 #ifdef SYS_sendmsg
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sendmsg (PEMU_HOP_BASE + 191)
+#define HOP_sendmsg (PEMU_HOP_BASE + 192)
 #else
 #define HOP_sendmsg SYS_sendmsg
 #endif
@@ -1552,7 +1560,7 @@
 
 #ifdef SYS_sendto
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sendto (PEMU_HOP_BASE + 192)
+#define HOP_sendto (PEMU_HOP_BASE + 193)
 #else
 #define HOP_sendto SYS_sendto
 #endif
@@ -1560,7 +1568,7 @@
 
 #ifdef SYS_set_mempolicy
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_set_mempolicy (PEMU_HOP_BASE + 193)
+#define HOP_set_mempolicy (PEMU_HOP_BASE + 194)
 #else
 #define HOP_set_mempolicy SYS_set_mempolicy
 #endif
@@ -1568,7 +1576,7 @@
 
 #ifdef SYS_set_mempolicy_home_node
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_set_mempolicy_home_node (PEMU_HOP_BASE + 194)
+#define HOP_set_mempolicy_home_node (PEMU_HOP_BASE + 195)
 #else
 #define HOP_set_mempolicy_home_node SYS_set_mempolicy_home_node
 #endif
@@ -1576,7 +1584,7 @@
 
 #ifdef SYS_set_robust_list
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_set_robust_list (PEMU_HOP_BASE + 195)
+#define HOP_set_robust_list (PEMU_HOP_BASE + 196)
 #else
 #define HOP_set_robust_list SYS_set_robust_list
 #endif
@@ -1584,7 +1592,7 @@
 
 #ifdef SYS_set_tid_address
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_set_tid_address (PEMU_HOP_BASE + 196)
+#define HOP_set_tid_address (PEMU_HOP_BASE + 197)
 #else
 #define HOP_set_tid_address SYS_set_tid_address
 #endif
@@ -1592,7 +1600,7 @@
 
 #ifdef SYS_setdomainname
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setdomainname (PEMU_HOP_BASE + 197)
+#define HOP_setdomainname (PEMU_HOP_BASE + 198)
 #else
 #define HOP_setdomainname SYS_setdomainname
 #endif
@@ -1600,7 +1608,7 @@
 
 #ifdef SYS_setfsgid
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setfsgid (PEMU_HOP_BASE + 198)
+#define HOP_setfsgid (PEMU_HOP_BASE + 199)
 #else
 #define HOP_setfsgid SYS_setfsgid
 #endif
@@ -1608,7 +1616,7 @@
 
 #ifdef SYS_setfsuid
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setfsuid (PEMU_HOP_BASE + 199)
+#define HOP_setfsuid (PEMU_HOP_BASE + 200)
 #else
 #define HOP_setfsuid SYS_setfsuid
 #endif
@@ -1616,7 +1624,7 @@
 
 #ifdef SYS_setgid
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setgid (PEMU_HOP_BASE + 200)
+#define HOP_setgid (PEMU_HOP_BASE + 201)
 #else
 #define HOP_setgid SYS_setgid
 #endif
@@ -1624,7 +1632,7 @@
 
 #ifdef SYS_setgroups
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setgroups (PEMU_HOP_BASE + 201)
+#define HOP_setgroups (PEMU_HOP_BASE + 202)
 #else
 #define HOP_setgroups SYS_setgroups
 #endif
@@ -1632,7 +1640,7 @@
 
 #ifdef SYS_sethostname
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sethostname (PEMU_HOP_BASE + 202)
+#define HOP_sethostname (PEMU_HOP_BASE + 203)
 #else
 #define HOP_sethostname SYS_sethostname
 #endif
@@ -1640,7 +1648,7 @@
 
 #ifdef SYS_setitimer
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setitimer (PEMU_HOP_BASE + 203)
+#define HOP_setitimer (PEMU_HOP_BASE + 204)
 #else
 #define HOP_setitimer SYS_setitimer
 #endif
@@ -1648,7 +1656,7 @@
 
 #ifdef SYS_setpgid
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setpgid (PEMU_HOP_BASE + 204)
+#define HOP_setpgid (PEMU_HOP_BASE + 205)
 #else
 #define HOP_setpgid SYS_setpgid
 #endif
@@ -1656,7 +1664,7 @@
 
 #ifdef SYS_setpriority
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setpriority (PEMU_HOP_BASE + 205)
+#define HOP_setpriority (PEMU_HOP_BASE + 206)
 #else
 #define HOP_setpriority SYS_setpriority
 #endif
@@ -1664,7 +1672,7 @@
 
 #ifdef SYS_setregid
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setregid (PEMU_HOP_BASE + 206)
+#define HOP_setregid (PEMU_HOP_BASE + 207)
 #else
 #define HOP_setregid SYS_setregid
 #endif
@@ -1672,7 +1680,7 @@
 
 #ifdef SYS_setresgid
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setresgid (PEMU_HOP_BASE + 207)
+#define HOP_setresgid (PEMU_HOP_BASE + 208)
 #else
 #define HOP_setresgid SYS_setresgid
 #endif
@@ -1680,7 +1688,7 @@
 
 #ifdef SYS_setresuid
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setresuid (PEMU_HOP_BASE + 208)
+#define HOP_setresuid (PEMU_HOP_BASE + 209)
 #else
 #define HOP_setresuid SYS_setresuid
 #endif
@@ -1688,7 +1696,7 @@
 
 #ifdef SYS_setreuid
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setreuid (PEMU_HOP_BASE + 209)
+#define HOP_setreuid (PEMU_HOP_BASE + 210)
 #else
 #define HOP_setreuid SYS_setreuid
 #endif
@@ -1696,7 +1704,7 @@
 
 #ifdef SYS_setrlimit
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setrlimit (PEMU_HOP_BASE + 210)
+#define HOP_setrlimit (PEMU_HOP_BASE + 211)
 #else
 #define HOP_setrlimit SYS_setrlimit
 #endif
@@ -1704,7 +1712,7 @@
 
 #ifdef SYS_setsid
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setsid (PEMU_HOP_BASE + 211)
+#define HOP_setsid (PEMU_HOP_BASE + 212)
 #else
 #define HOP_setsid SYS_setsid
 #endif
@@ -1712,7 +1720,7 @@
 
 #ifdef SYS_setsockopt
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setsockopt (PEMU_HOP_BASE + 212)
+#define HOP_setsockopt (PEMU_HOP_BASE + 213)
 #else
 #define HOP_setsockopt SYS_setsockopt
 #endif
@@ -1720,7 +1728,7 @@
 
 #ifdef SYS_setuid
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setuid (PEMU_HOP_BASE + 213)
+#define HOP_setuid (PEMU_HOP_BASE + 214)
 #else
 #define HOP_setuid SYS_setuid
 #endif
@@ -1728,7 +1736,7 @@
 
 #ifdef SYS_setxattr
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_setxattr (PEMU_HOP_BASE + 214)
+#define HOP_setxattr (PEMU_HOP_BASE + 215)
 #else
 #define HOP_setxattr SYS_setxattr
 #endif
@@ -1736,7 +1744,7 @@
 
 #ifdef SYS_shmat
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_shmat (PEMU_HOP_BASE + 215)
+#define HOP_shmat (PEMU_HOP_BASE + 216)
 #else
 #define HOP_shmat SYS_shmat
 #endif
@@ -1744,7 +1752,7 @@
 
 #ifdef SYS_shmctl
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_shmctl (PEMU_HOP_BASE + 216)
+#define HOP_shmctl (PEMU_HOP_BASE + 217)
 #else
 #define HOP_shmctl SYS_shmctl
 #endif
@@ -1752,7 +1760,7 @@
 
 #ifdef SYS_shmdt
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_shmdt (PEMU_HOP_BASE + 217)
+#define HOP_shmdt (PEMU_HOP_BASE + 218)
 #else
 #define HOP_shmdt SYS_shmdt
 #endif
@@ -1760,7 +1768,7 @@
 
 #ifdef SYS_shmget
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_shmget (PEMU_HOP_BASE + 218)
+#define HOP_shmget (PEMU_HOP_BASE + 219)
 #else
 #define HOP_shmget SYS_shmget
 #endif
@@ -1768,7 +1776,7 @@
 
 #ifdef SYS_shutdown
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_shutdown (PEMU_HOP_BASE + 219)
+#define HOP_shutdown (PEMU_HOP_BASE + 220)
 #else
 #define HOP_shutdown SYS_shutdown
 #endif
@@ -1776,7 +1784,7 @@
 
 #ifdef SYS_signalfd4
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_signalfd4 (PEMU_HOP_BASE + 220)
+#define HOP_signalfd4 (PEMU_HOP_BASE + 221)
 #else
 #define HOP_signalfd4 SYS_signalfd4
 #endif
@@ -1784,7 +1792,7 @@
 
 #ifdef SYS_socket
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_socket (PEMU_HOP_BASE + 221)
+#define HOP_socket (PEMU_HOP_BASE + 222)
 #else
 #define HOP_socket SYS_socket
 #endif
@@ -1792,7 +1800,7 @@
 
 #ifdef SYS_socketpair
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_socketpair (PEMU_HOP_BASE + 222)
+#define HOP_socketpair (PEMU_HOP_BASE + 223)
 #else
 #define HOP_socketpair SYS_socketpair
 #endif
@@ -1800,7 +1808,7 @@
 
 #ifdef SYS_splice
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_splice (PEMU_HOP_BASE + 223)
+#define HOP_splice (PEMU_HOP_BASE + 224)
 #else
 #define HOP_splice SYS_splice
 #endif
@@ -1808,7 +1816,7 @@
 
 #ifdef SYS_statfs
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_statfs (PEMU_HOP_BASE + 224)
+#define HOP_statfs (PEMU_HOP_BASE + 225)
 #else
 #define HOP_statfs SYS_statfs
 #endif
@@ -1816,7 +1824,7 @@
 
 #ifdef SYS_statx
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_statx (PEMU_HOP_BASE + 225)
+#define HOP_statx (PEMU_HOP_BASE + 226)
 #else
 #define HOP_statx SYS_statx
 #endif
@@ -1824,7 +1832,7 @@
 
 #ifdef SYS_symlinkat
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_symlinkat (PEMU_HOP_BASE + 226)
+#define HOP_symlinkat (PEMU_HOP_BASE + 227)
 #else
 #define HOP_symlinkat SYS_symlinkat
 #endif
@@ -1832,7 +1840,7 @@
 
 #ifdef SYS_sync
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sync (PEMU_HOP_BASE + 227)
+#define HOP_sync (PEMU_HOP_BASE + 228)
 #else
 #define HOP_sync SYS_sync
 #endif
@@ -1840,7 +1848,7 @@
 
 #ifdef SYS_sync_file_range
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sync_file_range (PEMU_HOP_BASE + 228)
+#define HOP_sync_file_range (PEMU_HOP_BASE + 229)
 #else
 #define HOP_sync_file_range SYS_sync_file_range
 #endif
@@ -1848,7 +1856,7 @@
 
 #ifdef SYS_syncfs
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_syncfs (PEMU_HOP_BASE + 229)
+#define HOP_syncfs (PEMU_HOP_BASE + 230)
 #else
 #define HOP_syncfs SYS_syncfs
 #endif
@@ -1856,7 +1864,7 @@
 
 #ifdef SYS_sysinfo
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_sysinfo (PEMU_HOP_BASE + 230)
+#define HOP_sysinfo (PEMU_HOP_BASE + 231)
 #else
 #define HOP_sysinfo SYS_sysinfo
 #endif
@@ -1864,7 +1872,7 @@
 
 #ifdef SYS_tee
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_tee (PEMU_HOP_BASE + 231)
+#define HOP_tee (PEMU_HOP_BASE + 232)
 #else
 #define HOP_tee SYS_tee
 #endif
@@ -1872,7 +1880,7 @@
 
 #ifdef SYS_tgkill
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_tgkill (PEMU_HOP_BASE + 232)
+#define HOP_tgkill (PEMU_HOP_BASE + 233)
 #else
 #define HOP_tgkill SYS_tgkill
 #endif
@@ -1880,7 +1888,7 @@
 
 #ifdef SYS_timer_create
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_timer_create (PEMU_HOP_BASE + 233)
+#define HOP_timer_create (PEMU_HOP_BASE + 234)
 #else
 #define HOP_timer_create SYS_timer_create
 #endif
@@ -1888,7 +1896,7 @@
 
 #ifdef SYS_timer_delete
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_timer_delete (PEMU_HOP_BASE + 234)
+#define HOP_timer_delete (PEMU_HOP_BASE + 235)
 #else
 #define HOP_timer_delete SYS_timer_delete
 #endif
@@ -1896,7 +1904,7 @@
 
 #ifdef SYS_timer_getoverrun
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_timer_getoverrun (PEMU_HOP_BASE + 235)
+#define HOP_timer_getoverrun (PEMU_HOP_BASE + 236)
 #else
 #define HOP_timer_getoverrun SYS_timer_getoverrun
 #endif
@@ -1904,7 +1912,7 @@
 
 #ifdef SYS_timer_gettime
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_timer_gettime (PEMU_HOP_BASE + 236)
+#define HOP_timer_gettime (PEMU_HOP_BASE + 237)
 #else
 #define HOP_timer_gettime SYS_timer_gettime
 #endif
@@ -1912,7 +1920,7 @@
 
 #ifdef SYS_timer_settime
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_timer_settime (PEMU_HOP_BASE + 237)
+#define HOP_timer_settime (PEMU_HOP_BASE + 238)
 #else
 #define HOP_timer_settime SYS_timer_settime
 #endif
@@ -1920,7 +1928,7 @@
 
 #ifdef SYS_timerfd_create
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_timerfd_create (PEMU_HOP_BASE + 238)
+#define HOP_timerfd_create (PEMU_HOP_BASE + 239)
 #else
 #define HOP_timerfd_create SYS_timerfd_create
 #endif
@@ -1928,7 +1936,7 @@
 
 #ifdef SYS_timerfd_gettime
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_timerfd_gettime (PEMU_HOP_BASE + 239)
+#define HOP_timerfd_gettime (PEMU_HOP_BASE + 240)
 #else
 #define HOP_timerfd_gettime SYS_timerfd_gettime
 #endif
@@ -1936,7 +1944,7 @@
 
 #ifdef SYS_timerfd_settime
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_timerfd_settime (PEMU_HOP_BASE + 240)
+#define HOP_timerfd_settime (PEMU_HOP_BASE + 241)
 #else
 #define HOP_timerfd_settime SYS_timerfd_settime
 #endif
@@ -1944,7 +1952,7 @@
 
 #ifdef SYS_times
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_times (PEMU_HOP_BASE + 241)
+#define HOP_times (PEMU_HOP_BASE + 242)
 #else
 #define HOP_times SYS_times
 #endif
@@ -1952,7 +1960,7 @@
 
 #ifdef SYS_tkill
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_tkill (PEMU_HOP_BASE + 242)
+#define HOP_tkill (PEMU_HOP_BASE + 243)
 #else
 #define HOP_tkill SYS_tkill
 #endif
@@ -1960,7 +1968,7 @@
 
 #ifdef SYS_truncate
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_truncate (PEMU_HOP_BASE + 243)
+#define HOP_truncate (PEMU_HOP_BASE + 244)
 #else
 #define HOP_truncate SYS_truncate
 #endif
@@ -1968,7 +1976,7 @@
 
 #ifdef SYS_umask
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_umask (PEMU_HOP_BASE + 244)
+#define HOP_umask (PEMU_HOP_BASE + 245)
 #else
 #define HOP_umask SYS_umask
 #endif
@@ -1976,7 +1984,7 @@
 
 #ifdef SYS_umount2
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_umount2 (PEMU_HOP_BASE + 245)
+#define HOP_umount2 (PEMU_HOP_BASE + 246)
 #else
 #define HOP_umount2 SYS_umount2
 #endif
@@ -1984,7 +1992,7 @@
 
 #ifdef SYS_uname
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_uname (PEMU_HOP_BASE + 246)
+#define HOP_uname (PEMU_HOP_BASE + 247)
 #else
 #define HOP_uname SYS_uname
 #endif
@@ -1992,7 +2000,7 @@
 
 #ifdef SYS_unlinkat
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_unlinkat (PEMU_HOP_BASE + 247)
+#define HOP_unlinkat (PEMU_HOP_BASE + 248)
 #else
 #define HOP_unlinkat SYS_unlinkat
 #endif
@@ -2000,7 +2008,7 @@
 
 #ifdef SYS_unshare
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_unshare (PEMU_HOP_BASE + 248)
+#define HOP_unshare (PEMU_HOP_BASE + 249)
 #else
 #define HOP_unshare SYS_unshare
 #endif
@@ -2008,7 +2016,7 @@
 
 #ifdef SYS_utimensat
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_utimensat (PEMU_HOP_BASE + 249)
+#define HOP_utimensat (PEMU_HOP_BASE + 250)
 #else
 #define HOP_utimensat SYS_utimensat
 #endif
@@ -2016,7 +2024,7 @@
 
 #ifdef SYS_vmsplice
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_vmsplice (PEMU_HOP_BASE + 250)
+#define HOP_vmsplice (PEMU_HOP_BASE + 251)
 #else
 #define HOP_vmsplice SYS_vmsplice
 #endif
@@ -2024,7 +2032,7 @@
 
 #ifdef SYS_wait4
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_wait4 (PEMU_HOP_BASE + 251)
+#define HOP_wait4 (PEMU_HOP_BASE + 252)
 #else
 #define HOP_wait4 SYS_wait4
 #endif
@@ -2032,7 +2040,7 @@
 
 #ifdef SYS_waitid
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_waitid (PEMU_HOP_BASE + 252)
+#define HOP_waitid (PEMU_HOP_BASE + 253)
 #else
 #define HOP_waitid SYS_waitid
 #endif
@@ -2040,7 +2048,7 @@
 
 #ifdef SYS_write
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_write (PEMU_HOP_BASE + 253)
+#define HOP_write (PEMU_HOP_BASE + 254)
 #else
 #define HOP_write SYS_write
 #endif
@@ -2048,7 +2056,7 @@
 
 #ifdef SYS_writev
 #ifdef PEMU_HOP_SCRAMBLE
-#define HOP_writev (PEMU_HOP_BASE + 254)
+#define HOP_writev (PEMU_HOP_BASE + 255)
 #else
 #define HOP_writev SYS_writev
 #endif
@@ -2453,386 +2461,391 @@ static const int hop_tab[PEMU_HOP_N] = {
 #ifdef SYS_mremap
     [127] = SYS_mremap,
 #endif
+#ifdef SYS_mseal
+    [128] = SYS_mseal,
+#else
+    [128] = 462,
+#endif
 #ifdef SYS_msgctl
-    [128] = SYS_msgctl,
+    [129] = SYS_msgctl,
 #endif
 #ifdef SYS_msgget
-    [129] = SYS_msgget,
+    [130] = SYS_msgget,
 #endif
 #ifdef SYS_msgrcv
-    [130] = SYS_msgrcv,
+    [131] = SYS_msgrcv,
 #endif
 #ifdef SYS_msgsnd
-    [131] = SYS_msgsnd,
+    [132] = SYS_msgsnd,
 #endif
 #ifdef SYS_msync
-    [132] = SYS_msync,
+    [133] = SYS_msync,
 #endif
 #ifdef SYS_munlock
-    [133] = SYS_munlock,
+    [134] = SYS_munlock,
 #endif
 #ifdef SYS_munlockall
-    [134] = SYS_munlockall,
+    [135] = SYS_munlockall,
 #endif
 #ifdef SYS_munmap
-    [135] = SYS_munmap,
+    [136] = SYS_munmap,
 #endif
 #ifdef SYS_name_to_handle_at
-    [136] = SYS_name_to_handle_at,
+    [137] = SYS_name_to_handle_at,
 #endif
 #ifdef SYS_nanosleep
-    [137] = SYS_nanosleep,
+    [138] = SYS_nanosleep,
 #endif
 #ifdef SYS_newfstatat
-    [138] = SYS_newfstatat,
+    [139] = SYS_newfstatat,
 #endif
 #ifdef SYS_openat
-    [139] = SYS_openat,
+    [140] = SYS_openat,
 #endif
 #ifdef SYS_openat2
-    [140] = SYS_openat2,
+    [141] = SYS_openat2,
 #endif
 #ifdef SYS_personality
-    [141] = SYS_personality,
+    [142] = SYS_personality,
 #endif
 #ifdef SYS_pidfd_open
-    [142] = SYS_pidfd_open,
+    [143] = SYS_pidfd_open,
 #endif
 #ifdef SYS_pidfd_send_signal
-    [143] = SYS_pidfd_send_signal,
+    [144] = SYS_pidfd_send_signal,
 #endif
 #ifdef SYS_pipe2
-    [144] = SYS_pipe2,
+    [145] = SYS_pipe2,
 #endif
 #ifdef SYS_ppoll
-    [145] = SYS_ppoll,
+    [146] = SYS_ppoll,
 #endif
 #ifdef SYS_prctl
-    [146] = SYS_prctl,
+    [147] = SYS_prctl,
 #endif
 #ifdef SYS_pread64
-    [147] = SYS_pread64,
+    [148] = SYS_pread64,
 #endif
 #ifdef SYS_preadv
-    [148] = SYS_preadv,
+    [149] = SYS_preadv,
 #endif
 #ifdef SYS_preadv2
-    [149] = SYS_preadv2,
+    [150] = SYS_preadv2,
 #endif
 #ifdef SYS_prlimit64
-    [150] = SYS_prlimit64,
+    [151] = SYS_prlimit64,
 #endif
 #ifdef SYS_process_mrelease
-    [151] = SYS_process_mrelease,
+    [152] = SYS_process_mrelease,
 #endif
 #ifdef SYS_process_vm_readv
-    [152] = SYS_process_vm_readv,
+    [153] = SYS_process_vm_readv,
 #endif
 #ifdef SYS_pselect6
-    [153] = SYS_pselect6,
+    [154] = SYS_pselect6,
 #endif
 #ifdef SYS_pwrite64
-    [154] = SYS_pwrite64,
+    [155] = SYS_pwrite64,
 #endif
 #ifdef SYS_pwritev
-    [155] = SYS_pwritev,
+    [156] = SYS_pwritev,
 #endif
 #ifdef SYS_pwritev2
-    [156] = SYS_pwritev2,
+    [157] = SYS_pwritev2,
 #endif
 #ifdef SYS_read
-    [157] = SYS_read,
+    [158] = SYS_read,
 #endif
 #ifdef SYS_readahead
-    [158] = SYS_readahead,
+    [159] = SYS_readahead,
 #endif
 #ifdef SYS_readlinkat
-    [159] = SYS_readlinkat,
+    [160] = SYS_readlinkat,
 #endif
 #ifdef SYS_readv
-    [160] = SYS_readv,
+    [161] = SYS_readv,
 #endif
 #ifdef SYS_recvfrom
-    [161] = SYS_recvfrom,
+    [162] = SYS_recvfrom,
 #endif
 #ifdef SYS_recvmmsg
-    [162] = SYS_recvmmsg,
+    [163] = SYS_recvmmsg,
 #endif
 #ifdef SYS_recvmsg
-    [163] = SYS_recvmsg,
+    [164] = SYS_recvmsg,
 #endif
 #ifdef SYS_removexattr
-    [164] = SYS_removexattr,
+    [165] = SYS_removexattr,
 #endif
 #ifdef SYS_renameat
-    [165] = SYS_renameat,
+    [166] = SYS_renameat,
 #endif
 #ifdef SYS_renameat2
-    [166] = SYS_renameat2,
+    [167] = SYS_renameat2,
 #endif
 #ifdef SYS_rt_sigpending
-    [167] = SYS_rt_sigpending,
+    [168] = SYS_rt_sigpending,
 #endif
 #ifdef SYS_rt_sigprocmask
-    [168] = SYS_rt_sigprocmask,
+    [169] = SYS_rt_sigprocmask,
 #endif
 #ifdef SYS_rt_sigqueueinfo
-    [169] = SYS_rt_sigqueueinfo,
+    [170] = SYS_rt_sigqueueinfo,
 #endif
 #ifdef SYS_rt_sigsuspend
-    [170] = SYS_rt_sigsuspend,
+    [171] = SYS_rt_sigsuspend,
 #endif
 #ifdef SYS_rt_sigtimedwait
-    [171] = SYS_rt_sigtimedwait,
+    [172] = SYS_rt_sigtimedwait,
 #endif
 #ifdef SYS_rt_tgsigqueueinfo
-    [172] = SYS_rt_tgsigqueueinfo,
+    [173] = SYS_rt_tgsigqueueinfo,
 #endif
 #ifdef SYS_sched_get_priority_max
-    [173] = SYS_sched_get_priority_max,
+    [174] = SYS_sched_get_priority_max,
 #endif
 #ifdef SYS_sched_get_priority_min
-    [174] = SYS_sched_get_priority_min,
+    [175] = SYS_sched_get_priority_min,
 #endif
 #ifdef SYS_sched_getaffinity
-    [175] = SYS_sched_getaffinity,
+    [176] = SYS_sched_getaffinity,
 #endif
 #ifdef SYS_sched_getattr
-    [176] = SYS_sched_getattr,
+    [177] = SYS_sched_getattr,
 #endif
 #ifdef SYS_sched_getparam
-    [177] = SYS_sched_getparam,
+    [178] = SYS_sched_getparam,
 #endif
 #ifdef SYS_sched_getscheduler
-    [178] = SYS_sched_getscheduler,
+    [179] = SYS_sched_getscheduler,
 #endif
 #ifdef SYS_sched_rr_get_interval
-    [179] = SYS_sched_rr_get_interval,
+    [180] = SYS_sched_rr_get_interval,
 #endif
 #ifdef SYS_sched_setaffinity
-    [180] = SYS_sched_setaffinity,
+    [181] = SYS_sched_setaffinity,
 #endif
 #ifdef SYS_sched_setattr
-    [181] = SYS_sched_setattr,
+    [182] = SYS_sched_setattr,
 #endif
 #ifdef SYS_sched_setparam
-    [182] = SYS_sched_setparam,
+    [183] = SYS_sched_setparam,
 #endif
 #ifdef SYS_sched_setscheduler
-    [183] = SYS_sched_setscheduler,
+    [184] = SYS_sched_setscheduler,
 #endif
 #ifdef SYS_sched_yield
-    [184] = SYS_sched_yield,
+    [185] = SYS_sched_yield,
 #endif
 #ifdef SYS_semctl
-    [185] = SYS_semctl,
+    [186] = SYS_semctl,
 #endif
 #ifdef SYS_semget
-    [186] = SYS_semget,
+    [187] = SYS_semget,
 #endif
 #ifdef SYS_semop
-    [187] = SYS_semop,
+    [188] = SYS_semop,
 #endif
 #ifdef SYS_semtimedop
-    [188] = SYS_semtimedop,
+    [189] = SYS_semtimedop,
 #endif
 #ifdef SYS_sendfile
-    [189] = SYS_sendfile,
+    [190] = SYS_sendfile,
 #endif
 #ifdef SYS_sendmmsg
-    [190] = SYS_sendmmsg,
+    [191] = SYS_sendmmsg,
 #endif
 #ifdef SYS_sendmsg
-    [191] = SYS_sendmsg,
+    [192] = SYS_sendmsg,
 #endif
 #ifdef SYS_sendto
-    [192] = SYS_sendto,
+    [193] = SYS_sendto,
 #endif
 #ifdef SYS_set_mempolicy
-    [193] = SYS_set_mempolicy,
+    [194] = SYS_set_mempolicy,
 #endif
 #ifdef SYS_set_mempolicy_home_node
-    [194] = SYS_set_mempolicy_home_node,
+    [195] = SYS_set_mempolicy_home_node,
 #endif
 #ifdef SYS_set_robust_list
-    [195] = SYS_set_robust_list,
+    [196] = SYS_set_robust_list,
 #endif
 #ifdef SYS_set_tid_address
-    [196] = SYS_set_tid_address,
+    [197] = SYS_set_tid_address,
 #endif
 #ifdef SYS_setdomainname
-    [197] = SYS_setdomainname,
+    [198] = SYS_setdomainname,
 #endif
 #ifdef SYS_setfsgid
-    [198] = SYS_setfsgid,
+    [199] = SYS_setfsgid,
 #endif
 #ifdef SYS_setfsuid
-    [199] = SYS_setfsuid,
+    [200] = SYS_setfsuid,
 #endif
 #ifdef SYS_setgid
-    [200] = SYS_setgid,
+    [201] = SYS_setgid,
 #endif
 #ifdef SYS_setgroups
-    [201] = SYS_setgroups,
+    [202] = SYS_setgroups,
 #endif
 #ifdef SYS_sethostname
-    [202] = SYS_sethostname,
+    [203] = SYS_sethostname,
 #endif
 #ifdef SYS_setitimer
-    [203] = SYS_setitimer,
+    [204] = SYS_setitimer,
 #endif
 #ifdef SYS_setpgid
-    [204] = SYS_setpgid,
+    [205] = SYS_setpgid,
 #endif
 #ifdef SYS_setpriority
-    [205] = SYS_setpriority,
+    [206] = SYS_setpriority,
 #endif
 #ifdef SYS_setregid
-    [206] = SYS_setregid,
+    [207] = SYS_setregid,
 #endif
 #ifdef SYS_setresgid
-    [207] = SYS_setresgid,
+    [208] = SYS_setresgid,
 #endif
 #ifdef SYS_setresuid
-    [208] = SYS_setresuid,
+    [209] = SYS_setresuid,
 #endif
 #ifdef SYS_setreuid
-    [209] = SYS_setreuid,
+    [210] = SYS_setreuid,
 #endif
 #ifdef SYS_setrlimit
-    [210] = SYS_setrlimit,
+    [211] = SYS_setrlimit,
 #endif
 #ifdef SYS_setsid
-    [211] = SYS_setsid,
+    [212] = SYS_setsid,
 #endif
 #ifdef SYS_setsockopt
-    [212] = SYS_setsockopt,
+    [213] = SYS_setsockopt,
 #endif
 #ifdef SYS_setuid
-    [213] = SYS_setuid,
+    [214] = SYS_setuid,
 #endif
 #ifdef SYS_setxattr
-    [214] = SYS_setxattr,
+    [215] = SYS_setxattr,
 #endif
 #ifdef SYS_shmat
-    [215] = SYS_shmat,
+    [216] = SYS_shmat,
 #endif
 #ifdef SYS_shmctl
-    [216] = SYS_shmctl,
+    [217] = SYS_shmctl,
 #endif
 #ifdef SYS_shmdt
-    [217] = SYS_shmdt,
+    [218] = SYS_shmdt,
 #endif
 #ifdef SYS_shmget
-    [218] = SYS_shmget,
+    [219] = SYS_shmget,
 #endif
 #ifdef SYS_shutdown
-    [219] = SYS_shutdown,
+    [220] = SYS_shutdown,
 #endif
 #ifdef SYS_signalfd4
-    [220] = SYS_signalfd4,
+    [221] = SYS_signalfd4,
 #endif
 #ifdef SYS_socket
-    [221] = SYS_socket,
+    [222] = SYS_socket,
 #endif
 #ifdef SYS_socketpair
-    [222] = SYS_socketpair,
+    [223] = SYS_socketpair,
 #endif
 #ifdef SYS_splice
-    [223] = SYS_splice,
+    [224] = SYS_splice,
 #endif
 #ifdef SYS_statfs
-    [224] = SYS_statfs,
+    [225] = SYS_statfs,
 #endif
 #ifdef SYS_statx
-    [225] = SYS_statx,
+    [226] = SYS_statx,
 #endif
 #ifdef SYS_symlinkat
-    [226] = SYS_symlinkat,
+    [227] = SYS_symlinkat,
 #endif
 #ifdef SYS_sync
-    [227] = SYS_sync,
+    [228] = SYS_sync,
 #endif
 #ifdef SYS_sync_file_range
-    [228] = SYS_sync_file_range,
+    [229] = SYS_sync_file_range,
 #endif
 #ifdef SYS_syncfs
-    [229] = SYS_syncfs,
+    [230] = SYS_syncfs,
 #endif
 #ifdef SYS_sysinfo
-    [230] = SYS_sysinfo,
+    [231] = SYS_sysinfo,
 #endif
 #ifdef SYS_tee
-    [231] = SYS_tee,
+    [232] = SYS_tee,
 #endif
 #ifdef SYS_tgkill
-    [232] = SYS_tgkill,
+    [233] = SYS_tgkill,
 #endif
 #ifdef SYS_timer_create
-    [233] = SYS_timer_create,
+    [234] = SYS_timer_create,
 #endif
 #ifdef SYS_timer_delete
-    [234] = SYS_timer_delete,
+    [235] = SYS_timer_delete,
 #endif
 #ifdef SYS_timer_getoverrun
-    [235] = SYS_timer_getoverrun,
+    [236] = SYS_timer_getoverrun,
 #endif
 #ifdef SYS_timer_gettime
-    [236] = SYS_timer_gettime,
+    [237] = SYS_timer_gettime,
 #endif
 #ifdef SYS_timer_settime
-    [237] = SYS_timer_settime,
+    [238] = SYS_timer_settime,
 #endif
 #ifdef SYS_timerfd_create
-    [238] = SYS_timerfd_create,
+    [239] = SYS_timerfd_create,
 #endif
 #ifdef SYS_timerfd_gettime
-    [239] = SYS_timerfd_gettime,
+    [240] = SYS_timerfd_gettime,
 #endif
 #ifdef SYS_timerfd_settime
-    [240] = SYS_timerfd_settime,
+    [241] = SYS_timerfd_settime,
 #endif
 #ifdef SYS_times
-    [241] = SYS_times,
+    [242] = SYS_times,
 #endif
 #ifdef SYS_tkill
-    [242] = SYS_tkill,
+    [243] = SYS_tkill,
 #endif
 #ifdef SYS_truncate
-    [243] = SYS_truncate,
+    [244] = SYS_truncate,
 #endif
 #ifdef SYS_umask
-    [244] = SYS_umask,
+    [245] = SYS_umask,
 #endif
 #ifdef SYS_umount2
-    [245] = SYS_umount2,
+    [246] = SYS_umount2,
 #endif
 #ifdef SYS_uname
-    [246] = SYS_uname,
+    [247] = SYS_uname,
 #endif
 #ifdef SYS_unlinkat
-    [247] = SYS_unlinkat,
+    [248] = SYS_unlinkat,
 #endif
 #ifdef SYS_unshare
-    [248] = SYS_unshare,
+    [249] = SYS_unshare,
 #endif
 #ifdef SYS_utimensat
-    [249] = SYS_utimensat,
+    [250] = SYS_utimensat,
 #endif
 #ifdef SYS_vmsplice
-    [250] = SYS_vmsplice,
+    [251] = SYS_vmsplice,
 #endif
 #ifdef SYS_wait4
-    [251] = SYS_wait4,
+    [252] = SYS_wait4,
 #endif
 #ifdef SYS_waitid
-    [252] = SYS_waitid,
+    [253] = SYS_waitid,
 #endif
 #ifdef SYS_write
-    [253] = SYS_write,
+    [254] = SYS_write,
 #endif
 #ifdef SYS_writev
-    [254] = SYS_writev,
+    [255] = SYS_writev,
 #endif
 };
 static inline long HOP_NR(long op) { return (unsigned long) (op - PEMU_HOP_BASE) < (unsigned long) PEMU_HOP_N ? (long) hop_tab[op - PEMU_HOP_BASE] : -1L; }

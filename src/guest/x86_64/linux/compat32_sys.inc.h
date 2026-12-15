@@ -179,6 +179,82 @@ static long c32_itimerspec(CPU *c, int *noset, int set, u32 fd, u32 fl, u32 nw, 
     if (!r) { u32 out = set ? old : nw; if (out) for (int k = 0; k < 4; k++) put32(out + 4 * k, (u32) o[k]); }
     return r;
 }
+/* POSIX timers (timer_create / timer_settime / timer_gettime).  struct sigevent of i386 is 60 bytes { u32 sigev_value; int signo; int notify; int pad[12] (SIGEV_THREAD_ID:
+ * the tid at +12) }; the x86_64 one is 64 bytes with a u64 value, so everything behind it moves up by 4.  The timer id is an int on both. */
+static void c32_sigev(u8 *ev, u32 sev) {                                   /* ev: 64 bytes, sev: guest address of a struct sigevent of i386 (not 0) */
+    const u32u *p = PTR(sev); memset(ev, 0, 64);
+    u64 val = p[0]; memcpy(ev, &val, 8);
+    memcpy(ev + 8, (const u8*) p + 4, 8);                                  /* sigev_signo, sigev_notify */
+    memcpy(ev + 16, (const u8*) p + 12, 48);                               /* the union: sigev_notify_thread_id, or the thread function / attributes */
+}
+static long c32_timer_create(CPU *c, int *noset, u32 clk, u32 sev, u32 idp) {
+    u8 ev[64];
+    if (!sev) return S(222, SX(clk), 0, idp, 0, 0, 0);                     /* no sigevent: SIGEV_SIGNAL with the timer id, made by the kernel */
+    c32_sigev(ev, sev);
+    return S(222, SX(clk), (uintptr_t) ev, idp, 0, 0, 0);
+}
+static long c32_timer_settime(CPU *c, int *noset, u32 id, u32 fl, u32 nw, u32 old) {
+    s64 n[4], o[4]; long r;
+    if (!nw) return -EFAULT;
+    { const s32 *p = PTR(nw); for (int k = 0; k < 4; k++) n[k] = p[k]; }
+    r = S(223, SX(id), fl, (uintptr_t) n, old ? (uintptr_t) o : 0, 0, 0);
+    if (!r && old) for (int k = 0; k < 4; k++) put32(old + 4 * k, (u32) o[k]);
+    return r;
+}
+static long c32_timer_gettime(CPU *c, int *noset, u32 id, u32 out) {
+    s64 o[4]; long r;
+    if (!out) return -EFAULT;
+    r = S(224, SX(id), (uintptr_t) o, 0, 0, 0, 0);
+    if (!r) for (int k = 0; k < 4; k++) put32(out + 4 * k, (u32) o[k]);
+    return r;
+}
+/* POSIX message queues.  struct mq_attr is 4 longs + 4 reserved longs: 32 bytes on i386, 64 on x86_64 (only the four fields are used). */
+static void c32_mqattr_in(s64 *a, u32 g) { const s32 *p = PTR(g); memset(a, 0, 64); for (int k = 0; k < 4; k++) a[k] = p[k]; }
+static void c32_mqattr_out(u32 g, const s64 *a) { for (int k = 0; k < 8; k++) put32(g + 4 * k, k < 4 ? (u32) a[k] : 0); }   /* the kernel zeroes the reserved words too */
+static long c32_mq_open(CPU *c, int *noset, u32 name, u32 fl, u32 mode, u32 attr) {
+    s64 a[8];
+    if ((fl & 0100) && attr) { c32_mqattr_in(a, attr); return S(240, name, fl, mode, (uintptr_t) a, 0, 0); }   /* attr is read only with O_CREAT */
+    return S(240, name, fl, mode, 0, 0, 0);
+}
+static long c32_mq_getsetattr(CPU *c, int *noset, u32 mq, u32 nw, u32 old) {
+    s64 n[8], o[8]; long r;
+    if (nw) c32_mqattr_in(n, nw);
+    r = S(245, SX(mq), nw ? (uintptr_t) n : 0, old ? (uintptr_t) o : 0, 0, 0, 0);
+    if (!r && old) c32_mqattr_out(old, o);
+    return r;
+}
+static long c32_mq_timed(CPU *c, int *noset, int recv, u32 mq, u32 msg, u32 len, u32 prio, u32 ts, int t64) {
+    s64 t[2];
+    if (ts && !t64) { ts_in(t, ts); return S(recv ? 243 : 242, SX(mq), msg, len, prio, (uintptr_t) t, 0); }
+    return S(recv ? 243 : 242, SX(mq), msg, len, prio, ts, 0);             /* no timeout, or __kernel_timespec */
+}
+static long c32_mq_notify(CPU *c, int *noset, u32 mq, u32 sev) {
+    u8 ev[64];
+    if (!sev) return S(244, SX(mq), 0, 0, 0, 0, 0);                        /* NULL removes the registration */
+    c32_sigev(ev, sev);
+    return S(244, SX(mq), (uintptr_t) ev, 0, 0, 0, 0);
+}
+/* adjtimex / clock_adjtime (old_timex32, 128 bytes: 21 s32 fields, a struct timeval in the middle, 11 words of padding) <-> struct timex of x86_64 (208 bytes).
+ * Only the reading forms get past deny.inc.h (modes == 0); the fields are converted both ways the way the kernel's compat code does (truncated to 32 bits). */
+static const unsigned char c32_tx_off[21] = { 0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160 };   /* x86_64 byte offsets of the 21 fields */
+static long c32_timex(CPU *c, int *noset, int clk, u32 clkid, u32 g) {
+    u8 x[208]; long r; const u32u *p = PTR(g);
+    if (!g) return -EFAULT;
+    memset(x, 0, sizeof x);
+    for (int k = 0; k < 21; k++) {
+        if (k == 0 || k == 5 || k == 14 || k == 20) { u32 v = p[k]; memcpy(x + c32_tx_off[k], &v, 4); }       /* modes, status, shift, tai: 32-bit on both sides */
+        else { s64 v = (s32) p[k]; memcpy(x + c32_tx_off[k], &v, 8); }
+    }
+    r = clk ? S(305, SX(clkid), (uintptr_t) x, 0, 0, 0, 0) : S(159, (uintptr_t) x, 0, 0, 0, 0, 0);
+    if (r >= 0) for (int k = 0; k < 21; k++) {
+        u32 v;
+        if (k == 0 || k == 5 || k == 14 || k == 20) memcpy(&v, x + c32_tx_off[k], 4);
+        else { s64 w; memcpy(&w, x + c32_tx_off[k], 8); v = (u32) w; }
+        put32(g + 4 * k, v);
+    }
+    if (r >= 0) for (int k = 21; k < 32; k++) put32(g + 4 * k, 0);      /* the kernel zeroes the padding words too */
+    return r;
+}
 static long c32_clock_nanosleep(CPU *c, int *noset, u32 clk, u32 fl, u32 req, u32 rem) {
     s64 t[2], rm[2] = { 0, 0 }; long r;
     if (!req) return -EFAULT;
