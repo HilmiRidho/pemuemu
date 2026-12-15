@@ -544,6 +544,17 @@ static long compat32_gsys(CPU *c, int *noset) {
     case 463: case 464: return S(n, SX(a), b, d, e, f, g);                 /* setxattrat / getxattrat (dfd, path, at_flags, name, struct xattr_args *, usize): xattr_args is 16 bytes with a u64 value on every ABI */
     case 465: return S(465, SX(a), b, d, e, f, 0);                         /* listxattrat (dfd, path, at_flags, list, size) */
     case 466: return S(466, SX(a), b, d, e, 0, 0);                         /* removexattrat (dfd, path, at_flags, name) */
+    /* Linux 6.17 - 7.3 calls with the same ABI on i386 (ints, 32-bit-clean unsigned longs, pointers to structs whose fields are u64 / u32 and so lie alike): run as the 64-bit call */
+    case 468: case 469: return S(n, SX(a), b, d, e, f, 0);                 /* file_getattr / file_setattr (dfd, path, struct file_attr *, usize, at_flags): file_attr is 24 bytes on both ABIs */
+    case 471: return S(471, 0, 0, 0, 0, 0, 0);                             /* rseq_slice_yield: 0, as the 64-bit call answers (rseq is declined) */
+    case 447: return S(447, a, 0, 0, 0, 0, 0);                             /* memfd_secret(flags) */
+    case 448: return S(448, SX(a), b, 0, 0, 0, 0);                         /* process_mrelease(pidfd, flags) */
+    case 450: return S(450, a, b, d, e, 0, 0);                             /* set_mempolicy_home_node(start, len, home_node, flags) */
+    case 424: if (d) { log_noted = 1; return -ENOSYS; }                    /* pidfd_send_signal: a siginfo needs the i386 -> x86_64 conversion, not done; the usual NULL one is the plain call */
+              return S(424, SX(a), SX(b), 0, e, 0, 0);
+    /* the ones deny.inc.h refuses for a 64-bit guest (EPERM), numbers only: a 32-bit guest meets the same answer instead of ENOSYS */
+    case 428: case 429: case 430: case 431: case 432: case 433: case 438: case 440: case 442: case 443: case 444: case 445: case 446:
+    case 457: case 458: case 460: case 467: case 470: case 472: return S(n, 0, 0, 0, 0, 0, 0);
     case 161: { s64 t[2] = {0, 0}; long r = S(148, SX(a), (uintptr_t) t, 0, 0, 0, 0); if (r == 0) ts_out(b, t); return r; }   /* sched_rr_get_interval (old_timespec32) */
     case 375: return S(324, SX(a), b, SX(d), 0, 0, 0);                     /* membarrier */
     case 376: return S(325, a, b, d, 0, 0, 0);                             /* mlock2 */
