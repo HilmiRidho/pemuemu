@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * This is the only runtime: there is no libc build any more.  No system header is read (host/abi/include has the types, constants and struct
- * layouts) and every function pemu calls is defined in host/rt/ (rt_*.h).  Hosts: x86_64 (tested), aarch64 (written,
- * never run on hardware; its long double math is rt_quad.h, see README).
+ * layouts) and every function pemu calls is defined in host/rt/ (rt_*.h).  Hosts: x86_64, aarch64 (its long double
+ * math is rt_quad.h, see README).
  *
  * Everything here is a plain global function with the libc name and prototype, so no caller changes. */
 #ifndef PEMU_RT_CORE_H

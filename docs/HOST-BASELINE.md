@@ -42,13 +42,6 @@ kind grows by more than 10 % (at least 3). Fewer calls pass with a note. **Lower
 
 Both checks only ever ratchet down. The aim is a shorter `hop_allow.txt` and a smaller `host_baseline.<arch>.txt`.
 
-## The gates are tested too
-
-`tests/integration/hop_baseline_gate.sh` (unlisted `HOP_`, missing or short reason, name in both sections, `--freeze` keeps the `[new]` reasons) and
-`tests/integration/host_baseline_gate.sh` (a regression fails, a new kind fails, an improvement only gives a note; it runs `host_baseline.sh` against
-doctored copies through `PEMU_HOST_BASELINE=<file>`; it skips where the arch has no baseline file). `tests/run.sh` picks both up. With `PEMU_REQUIRE_TESTS=1` (CI) a missing python3 fails the build
-instead of silently dropping the `HOP_` check.
-
 ## Limits
 
 - **aarch64 has no baseline file yet.** The script is arch-aware, but the numbers of a JIT host can only be measured on one. Until

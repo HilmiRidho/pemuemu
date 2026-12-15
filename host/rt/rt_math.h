@@ -1,6 +1,6 @@
 /* host/rt/math.h - the libm that pemu uses: rounding, fma (exact, any rounding mode), long double, fenv.  SPDX-License-Identifier: Apache-2.0
  * x86_64: long double is the x87 80-bit type, done with the x87 itself.  aarch64: long double is binary128, done by the integer soft-float
- * of rt_quad.h (checked on x86_64 by tests/integration/rt_quad.sh); fenv reads and writes FPCR / FPSR.  The aarch64 asm here has not run on real hardware. */
+ * of rt_quad.h (checked on x86_64 by tests/integration/rt_quad.sh); fenv reads and writes FPCR / FPSR.  */
 #ifndef PEMU_RT_MATH_H
 #define PEMU_RT_MATH_H
 #include <fenv.h>

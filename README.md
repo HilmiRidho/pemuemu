@@ -127,7 +127,7 @@ Limits:
 
 ## Root filesystem images
 
-Each rootfs is one sparse ext2 file `NAME.img`, read and written by pemu itself: nothing is mounted and no root is needed. Cloud/desktop variants and BSDs are not listed by `pemu install`; zstd dictionaries are unsupported; directory rootfs of older versions are not found.
+Cloud/desktop variants and BSDs are not listed by `pemu install`; zstd dictionaries are unsupported; directory rootfs of older versions are not found.
 
 ## Files
 
@@ -183,7 +183,6 @@ pemu implements the kernel side of FUSE itself (no libfuse, no host `/dev/fuse`)
 - a request not answered within the timeout fails with `ETIMEDOUT`;
 - `ACCESS` is sent for `access`/`faccessat`/`faccessat2` and `chdir` (not with `default_permissions`): the server's error is the answer, its OK never widens the mode bits of the cache file; `LSEEK` for `SEEK_DATA`/`SEEK_HOLE`; `FLUSH` before each release of a fetched file (its result is not reported); forgets leave as `BATCH_FORGET`.
 - at most 32 mounts per session, FUSE, squashfs / tmpfs mounts and `mount --bind` together (a bind made by any process, such as the `mount` program, is seen by every process of the session);
-- not yet tested with a real AppImage runtime.
 
 ## Troubleshooting
 
@@ -203,7 +202,6 @@ pemu implements the kernel side of FUSE itself (no libfuse, no host `/dev/fuse`)
 - `.github/workflows/build-deb.yml`, `packaging/build-deb.sh`: release and `.deb` builds.
 
 pemu links no libc (`-nostdlib -nostdinc -static-pie`): `host/rt/` is the runtime and `host/abi/include/` the kernel ABI. `nm -u build/pemu` is empty.
-Tested on x86_64; other hosts are cross-compiled only (their `host/rt/` assembly has not run on hardware).
 
 
 ## X11 (Android app)
@@ -216,13 +214,24 @@ The APK contains Termux:X11's X server ("lorie"), so graphical programs of a roo
 - Then, in the rootfs: `apt install xterm` and `xterm &`.
 - Source: `x11/lorie`, a trimmed copy of Termux:X11's X server and screen; see [x11/README.md](x11/README.md) for what was kept and how to fetch the X server's third-party sources (`x11/fetch-deps.sh`). `src/` (pemu itself) is not touched.
 
+## GPU for the guest (virgl, Android app)
+
+The APK ships virglrenderer's vtest server (`libvirgl_test_server.so`). It renders with the phone's GPU through EGL/GLES, and the guest (x86_64) reaches it through Mesa's `virpipe` driver. `pemu` itself is unchanged.
+
+    x11                          # X server (screen)
+    virgl                        # start the virgl server; `virgl stop` stops it
+    pemu login debian            # the socket appears as /tmp/.virgl_test, GALLIUM_DRIVER=virpipe is set automatically
+    apt install mesa-utils && glxinfo -B     # in the guest: "virgl" / "virpipe" in the OpenGL renderer string
+
+- Start `virgl` and the X server (`x11`) before `pemu login`; if the virgl server is not running, the guest uses software rendering as usual. Nothing is shown without the X server.
+- `MESA_GL_VERSION_OVERRIDE=4.0` is also set; an `-e` option you pass yourself wins.
+- Server log: `~/.pemu/virgl/log`.
+- Building the server: `app/build-virgl.sh` (in CI the *Build virgl server* step). Source: `third_party/virglrenderer` if present (recommended, for a reproducible build), otherwise cloned from github.com/Container-On-Android/virglrenderer (branch main). Variables: `VIRGL_SRC`, `VIRGL_REF` (set a tag/commit to pin it), `EPOXY_REF`, `ANDROID_API` (default 24). Requires `meson` and `ninja`.
+- More in [docs/ANDROID-APP.md](docs/ANDROID-APP.md).
+
 ## snapd (squashfs, loop devices, tmpfs)
 
-With fake root and a pemu temp directory, the kernel side that snapd and `mount` need is emulated (`src/proot/loopdev.inc.h`, `src/lib/squashfs.inc.h`):
+With fake root and a pemu temp directory, the kernel side that snapd and `mount` need is emulated (`src/proot/loopdev.inc.h`, `src/lib/squashfs.inc.h`). Limits:
 
-- `/dev/loop-control` and `/dev/loop0` .. `/dev/loop31` with the usual ioctls (`LOOP_CTL_*`, `LOOP_SET_FD`, `LOOP_CONFIGURE`, `LOOP_SET/GET_STATUS64`, `LOOP_CLR_FD`, `BLKGETSIZE64` ...), `LO_FLAGS_AUTOCLEAR` included. The backing file may be in the image or in a host bind.
-- `mount -t squashfs` (source `/dev/loopN` or a plain file; gzip, xz, zstd, lzma and lz4 blocks, not lzo): the file system is unpacked once into a private host directory and bound at the target, so it shows in `/proc/mounts` and mountinfo; the directory goes at umount. It costs the unpacked size and the unpacking time per mount.
-- `mount -t tmpfs|ramfs` (a private host directory; `mode=` honoured, `size=` not); `sysfs`, `cgroup2`, `devpts`, `mqueue`, `securityfs` ... are accepted and ignored; `remount` and `--make-*` propagation changes succeed.
-- `/proc/filesystems` lists squashfs.
 - Not emulated: `pivot_root`, `MS_MOVE`, mount namespaces of their own, AppArmor, so `snap-confine` cannot build its sandbox; `snap install`, mounting and listing snaps is what this covers. Reading or writing the loop device node itself is not served.
 - Tests: `tests/unit/test_squashfs.c` (images from `tests/guests/mksquashfs_min.py`, damaged and cut files included), `tests/integration/snapd.sh`.

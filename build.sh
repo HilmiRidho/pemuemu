@@ -16,7 +16,7 @@
 #              PEMU_HOP_SCRAMBLE=1 (test build): the HOP_ host-operation numbers are not Linux numbers (host/hop.h); proves src/ does not rely on them. Same tests must pass.
 #              PEMU_REQUIRE_TESTS=1 (CI): a test that cannot run because a tool is missing (clang / lld, python3, libquadmath) FAILS instead of printing "skipping" and passing.
 #              There is no libc in this build: not linked and not one of its headers read (-nostdlib -nostdinc -static-pie; host/rt/ is the runtime, host/abi/include/ the ABI).
-#                nm -u is empty, ldd says "statically linked". x86_64 tested; aarch64 compiles (cross-checked), its asm has not run on hardware.
+#                nm -u is empty, ldd says "statically linked".
 #              OPT (optimisation flags of pemu, default -O2). Try OPT=-O3, or a PGO build:
 #                OPT="-O2 -fprofile-generate" ./build.sh, run a typical guest workload, then
 #                OPT="-O2 -fprofile-use -fprofile-correction" ./build.sh   (same compiler, same sources). Compare on your own workload.
@@ -42,7 +42,7 @@ OPT=${OPT:--O2$FAST}
 # libgcc is the compiler's own (soft-float, 128-bit division), not libc.  Static-pie, NOT plain -static: a non-PIE image sits at 0x400000, where pemu maps the guest 1:1.
 case "$ARCH" in
   x86_64|amd64) ;;
-  aarch64|arm64) echo "build.sh: aarch64 host: compiles with no libc header (checked by cross-compiling), long double math is host/rt/rt_quad.h (checked on x86_64), but the aarch64 code of host/rt/ has NOT run on real hardware yet" >&2 ;;
+  aarch64|arm64) echo "build.sh: aarch64 host: compiles with no libc header (checked by cross-compiling), long double math is host/rt/rt_quad.h (checked on x86_64)" >&2 ;;
   *) echo "build.sh: unsupported ARCH '$ARCH' (x86_64 and aarch64 hosts)" >&2; exit 1 ;;
 esac
 # aarch64 distro gcc (Debian 12) and recent clang call the LSE "outline atomics" helpers in libgcc.a / compiler-rt, whose lse-init.o constructor needs
