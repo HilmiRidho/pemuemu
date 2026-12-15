@@ -15,12 +15,12 @@ int main(void) {
     char *p = mmap(0, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(p != MAP_FAILED, "mmap");
     if (p == MAP_FAILED) return 1;
-    errno = 0;
+    /* ask first, with an empty range: without mseal (old kernel, or a container's seccomp filter) every call is ENOSYS, the argument checks too */
+    if (syscall(462, p, 0, 0) < 0 && errno == ENOSYS) { puts("mseal: skip (the host has no mseal)"); return bad; }
     CHECK(syscall(462, p, pg, 1) < 0 && errno == EINVAL, "mseal with flags != 0 is EINVAL");
     CHECK(syscall(462, p + 1, pg, 0) < 0 && errno == EINVAL, "mseal with an unaligned address is EINVAL");
     errno = 0;
-    if (syscall(462, p, pg, 0) < 0 && errno == ENOSYS) { puts("mseal: skip (the host has no mseal)"); return 0; }
-    CHECK(errno == 0, "mseal of one page");
+    CHECK(syscall(462, p, pg, 0) == 0, "mseal of one page");
     CHECK(munmap(p, pg) < 0 && errno == EPERM, "munmap of a sealed page is EPERM");
     CHECK(mprotect(p, pg, PROT_READ) < 0 && errno == EPERM, "mprotect of a sealed page is EPERM");
     p[0] = 1; CHECK(p[0] == 1, "a sealed page is still usable");

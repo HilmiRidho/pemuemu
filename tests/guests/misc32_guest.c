@@ -10,9 +10,12 @@ static void out(const char *s) { long n = 0; while (s[n]) n++; sc6(4, 1, (long) 
 static int bad;
 #define CHECK(c, m) do { if (!(c)) { out("FAIL: " m "\n"); bad = 1; } } while (0)
 #define EPERM1 (-1)
+#ifndef HOST_UNSHARE_FS
+#define HOST_UNSHARE_FS 0       /* what the host itself answers to unshare(CLONE_FS): misc32.sh probes it */
+#endif
 void _start(void) {
     CHECK(sc6(310, 0x40000000, 0, 0, 0, 0, 0) == EPERM1, "unshare(CLONE_NEWNET) is EPERM");
-    CHECK(sc6(310, 0x00000200, 0, 0, 0, 0, 0) == 0, "unshare(CLONE_FS) passes");
+    CHECK(sc6(310, 0x00000200, 0, 0, 0, 0, 0) == HOST_UNSHARE_FS, "unshare(CLONE_FS) passes to the host");
     CHECK(sc6(346, 3, 0, 0, 0, 0, 0) == EPERM1, "setns is EPERM");
     CHECK(sc6(357, 0, 0, 0, 0, 0, 0) == EPERM1, "bpf is EPERM");
     CHECK(sc6(336, 0, 0, -1, -1, 0, 0) == EPERM1, "perf_event_open is EPERM");

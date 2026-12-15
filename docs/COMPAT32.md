@@ -1,19 +1,30 @@
 # 32-bit (i386) guests
 
-pemu runs **static and freestanding i386 programs through the interpreter**. It does not yet run a 32-bit distribution: see "Not done".
-The mode is chosen by the ELF class of the program (`ELFCLASS32` + `EM_386`), also across `execve` in both directions.
+**Static and freestanding** i386 programs run; a 32-bit distribution does not yet. The mode follows the ELF class (`ELFCLASS32` + `EM_386`), also across `execve`.
 
-Tests: `tests/integration/i386.sh` (freestanding, output must equal that of a native i386 run) and `tests/integration/i386_libc.sh` (static glibc programs: signals, threads, sockets, select / epoll / wait4 / mremap / timers / locks, System V IPC; needs `libc6-dev-i386`, skips without it).
+Tests: `tests/integration/i386.sh` (matches native output) and `i386_libc.sh` (static glibc; needs `libc6-dev-i386`).
 
-## Not done
+## JIT (aarch64 hosts)
 
-- **JIT** (aarch64 hosts, `src/jit/x86_64-aarch64/`): the same translator, switched to 32-bit rules by `g_j32` (set before `jit_init()` in `start32()`, so it is per process; `-nojit` and `PEMU_JIT=0` turn it off). What differs from the 64-bit code, all in `decode.inc.h` and `codegen.inc.h`:
-  - Decoding: `0x40..0x4F` are `inc` / `dec` (no REX); `mod=0 rm=5` and a SIB without base are an absolute disp32, kept unsigned; `mov al|eax, [moffs32]` and back are translated; `jecxz` tests ecx. Everything with 16-bit addressing (`0x67`), `arpl`, `pushf` / `popf`, `mov Sreg`, `pusha` / `popa`, `daa`..`aas`, `les` / `lds`, far branches, BMI (a VEX prefix may be `les`), `rep` with an address-size override, `iret` and `int n` stay with the interpreter (`step32()`); `jfb_end()` knows their 32-bit lengths. `int 0x80` ends the block like `syscall` does in 64-bit code.
-  - Addresses: `j_ea32()` adds base, index << scale, displacement and the segment base with 32-bit (`w`) arithmetic, so a negative index held as `0xFFFFFFFF`, a displacement above 2 GiB, and `%gs:(%eax)` with a negative TLS offset wrap at 2^32 as on a CPU. Registers always hold zero-extended 32-bit values, so a base plus a small signed displacement is the same 64-bit sum. The `[base + index]` register-offset form is not used.
-  - Stack: push / pop / call / ret / leave / `ret imm16` use 4-byte slots (`str w` / `ldr w`); the return-address predictor indexes by `rsp >> 2`; consecutive pushes / pops of pinned registers pair into one 32-bit `stp` / `ldp` while the guest has one thread.
-  - Helpers: the interpreter functions that the JIT calls (`step`, the x87 / SSE `modrm` decoder, `str_op`, `cpuid`) take the 32-bit variant for an i386 process. The persistent translation cache has the mode in its key.
-  - Checked with `tests/integration/jit_embed32.sh` (native, interpreter and the AArch64 oracle must print the same for `tests/guests/i386.c` and `tests/guests/i386_jit.c`) and, while writing it, with a real aarch64 build run under `qemu-aarch64`: the i386 guests of `i386.sh` / `i386_libc.sh` (not the threaded ones, qemu-user crashes on threads with the JIT for 64-bit guests too) and static and dynamic glibc programs gave the native output.
-- **Syscalls** still answered `-ENOSYS` (and listed in `.pemu/pemu.log`): `io_setup` and the other AIO calls (the kernel maps the ring wherever it likes, possibly above 4 GiB, and libaio reads it through the 32-bit context value), the io_uring calls (425-427), `fanotify_*`, `modify_ldt`, `vm86`, `set_robust_list` / `rseq` (libc carries on without them), the 16-bit uid calls other than `chown`. Calls that the 64-bit policy refuses (`setns`, `bpf`, `perf_event_open`, `keyctl`, `add_key`, `kcmp`, `process_vm_*`, `syslog`, `settimeofday`, ... `src/proot/deny.inc.h`) answer `EPERM` as they do for an x86_64 guest. Translated since Linux 7.3.6 was taken as the reference: POSIX timers (`timer_*`, 259-263, 408, 409), message queues (`mq_*`, 277-282, 418, 419), `futex_wake` / `futex_wait` / `futex_requeue` / `futex_waitv`, `*xattrat`, `mseal`, `fchmodat2`, `cachestat`, `adjtimex` / `clock_adjtime` / `clock_adjtime64` (reading forms; setting the clock is refused), `membarrier`, `mlock2`, the pkey calls, `sched_rr_get_interval` (+ `_time64`), `semtimedop_time64`, `name_to_handle_at`. `IPC_INFO`, `SEM_INFO`, `SHM_INFO` and `*_STAT` of System V IPC are `EINVAL`. An `ioctl` whose argument differs between the ABIs and is not listed gives `ENOTTY` (ALSA: the PCM, mixer, timer and sequencer requests of the `--audio` dummy card are converted, `compat32_snd.inc.h`; on a real host card only the device-info requests of the control node are passed on). `ptrace` is refused with `EPERM`, as for x86_64 guests.
-- **Details**: `select` and the `epoll` / `poll` family work, but `recvmmsg` ignores the timeout while waiting for a datagram (it is checked between datagrams); `seekdir` with a directory cookie that does not fit 31 bits is only exact on file systems whose cookies are small (the cookie is shortened like the kernel's compat mode does, so that `readdir` works); a `msghdr` control buffer larger than 1 MiB gives `ENOBUFS`.
-- **CPU**: 16-bit addressing (`0x67`), far calls / jumps, `les` / `lds` / `bound` / `arpl` / `into`, `sysenter`. `iret` only returns to the flat user code selector (`0x23`): it pops EIP, CS and EFLAGS (Wine's i386 syscall dispatcher uses it); a return into 64-bit code (CS `0x33`, a mode switch) is a #GP, SIGSEGV.
-- **Fidelity**: `/proc/cpuinfo`, `/proc/self/auxv` and `maps` still describe the 64-bit guest; a bad pointer given to a call whose struct is converted faults the guest (SIGSEGV) where Linux returns `-EFAULT`.
+The 64-bit translator with 32-bit rules (`g_j32`, set in `start32()`; `-nojit` or `PEMU_JIT=0` disable it). Differences are in `decode.inc.h` and `codegen.inc.h`:
+
+- **Decoding:** `0x40..0x4F` are `inc`/`dec`; absolute disp32; `moffs32` and `jecxz` translated. Interpreter only: `0x67`, `arpl`, `pushf`/`popf`, `mov Sreg`, `pusha`/`popa`, `daa`..`aas`, `les`/`lds`, far branches, BMI, `rep` with address override, `iret`, `int n`. `int 0x80` ends a block.
+- **Addresses:** `j_ea32()` wraps at 2^32, including segment bases; no register-offset form.
+- **Stack:** 4-byte slots; return predictor indexes `rsp >> 2`; pinned push/pop pairs merge while single-threaded.
+- **Helpers** use 32-bit variants; the mode is part of the translation cache key.
+
+Checked by `tests/integration/jit_embed32.sh` and, during development, on aarch64 under `qemu-aarch64` (threaded guests excluded: qemu-user crashes).
+
+## Syscalls
+
+- `ENOSYS` (logged): AIO (`io_setup`, ...), io_uring, `fanotify_*`, `modify_ldt`, `vm86`, `set_robust_list`, `rseq`, 16-bit uid calls except `chown`.
+- `EPERM`: everything refused for 64-bit guests (`src/proot/deny.inc.h`), `ptrace`, setting the clock.
+- `EINVAL`: `IPC_INFO`, `SEM_INFO`, `SHM_INFO`, `*_STAT`.
+- Translated (Linux 7.3.6): POSIX timers, message queues, `futex_*`, `*xattrat`, `mseal`, `fchmodat2`, `cachestat`, clock reading, `membarrier`, `mlock2`, pkeys, `sched_rr_get_interval`, `semtimedop_time64`, `name_to_handle_at`.
+- Unlisted ABI-dependent `ioctl`: `ENOTTY`. ALSA is converted for `--audio`; a real card only gets device-info requests.
+
+## Differences from Linux
+
+- `recvmmsg` checks its timeout only between datagrams; `seekdir` is exact only with small cookies; `msghdr` control buffers over 1 MiB give `ENOBUFS`.
+- No 16-bit addressing, far call/jump, `les`/`lds`/`bound`/`arpl`/`into`, `sysenter`. `iret` only to selector `0x23`; to 64-bit (`0x33`) is SIGSEGV.
+- `/proc/cpuinfo`, `auxv`, `maps` describe the 64-bit guest. A bad pointer to a converted struct raises SIGSEGV, not `EFAULT`.

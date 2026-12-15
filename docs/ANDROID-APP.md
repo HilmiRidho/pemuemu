@@ -1,34 +1,26 @@
 # pemuemu Android app
 
-An Android terminal that only runs `pemu` (black background, white text, helper keys at the bottom).
-The app code is in `app/` (Java, terminal-view from Termux, Apache-2.0).
+A terminal that only runs `pemu` (helper keys at the bottom). Code: `app/` (Java, Termux terminal-view, Apache-2.0).
 
-## Build the APK
+## Build
 
-**GitHub Actions (no PC needed):** push to the repo, then *Actions* tab -> *build-deb* -> artifact `apk-android-arm64`
-(`pemu_<version>_android_arm64.apk`). On `v*` tags the APK is also attached to the Release.
-The `apk` job uses the pemu binary produced by the `android` job (NDK, arm64-v8a, API 24) as `libpemu.so`.
+- **CI:** push, then Actions → *build-deb* → artifact `apk-android-arm64`; `v*` tags attach it to the Release. The `apk` job packs the `android` job's binary (NDK, arm64-v8a, API 24) as `libpemu.so`.
+- **Local** (Gradle 8.9+, JDK 17, SDK 34):
 
-**Local:**
+      export ANDROID_NDK_HOME=/path/to/ndk
+      app/build-native.sh
+      gradle assembleRelease     # app/build/outputs/apk/release/app-release.apk
 
-    export ANDROID_NDK_HOME=/path/to/ndk
-    app/build-native.sh        # build pemu -> app/src/main/jniLibs/arm64-v8a/libpemu.so
-    gradle assembleRelease     # Gradle 8.9+, JDK 17, Android SDK 34 (output: app/build/outputs/apk/release/app-release.apk)
+The APK is signed with the public debug key `app/pemuemu.keystore`; replace it for a real release.
 
-## GPU for the guest (virgl)
+## X11 and GPU
 
-The APK ships the vtest server from virglrenderer (`libvirgl_test_server.so`, built by `app/build-virgl.sh`; in CI the *Build virgl server* step).
-That server renders with the phone's GPU through EGL/GLES; the guest (x86_64) uses Mesa's `virpipe` driver. `pemu` itself is unchanged.
+    x11                  # X server
+    virgl                # optional GPU server; `virgl stop` stops it
+    pemu login debian
+    apt install xterm mesa-utils && glxinfo -B    # in the guest
 
-    x11                          # X server (screen)
-    virgl                        # virgl server; `virgl stop` to stop it
-    pemu login debian            # the socket appears as /tmp/.virgl_test, GALLIUM_DRIVER=virpipe is set automatically
-    apt install mesa-utils && glxinfo -B     # in the guest: "virgl" / "virpipe" in OpenGL renderer
-
-- Run `virgl` before `pemu login`; if the server is not running, the guest uses software rendering as usual.
-- `MESA_GL_VERSION_OVERRIDE=4.0` is also set; an `-e` option you pass yourself wins.
+- Start both **before** `pemu login`. `DISPLAY=:0` and the sockets are set up automatically.
+- With virgl the guest uses Mesa `virpipe` (`GALLIUM_DRIVER=virpipe`, `MESA_GL_VERSION_OVERRIDE=4.0`; your own `-e` wins), otherwise software rendering. Nothing shows without X11.
 - Server log: `~/.pemu/virgl/log`.
-- virglrenderer source: the `third_party/virglrenderer` folder if present (recommended, so the build is exactly reproducible); otherwise it is cloned from the fork github.com/Container-On-Android/virglrenderer (branch main). Build variables: `VIRGL_SRC` (your own source tree), `VIRGL_REF` (tag/branch; set it to a tag/commit to pin it), `EPOXY_REF`, `ANDROID_API` (default 24). Requires `meson` and `ninja`.
-
-## Notes
-- The APK is signed with `app/pemuemu.keystore` (a public debug key in the repo; replace it for a real release).
+- Build: `app/build-virgl.sh` (needs `meson`, `ninja`). Source is `third_party/virglrenderer` if present (reproducible), else the `main` branch of github.com/Container-On-Android/virglrenderer. Variables: `VIRGL_SRC`, `VIRGL_REF` (pin), `EPOXY_REF`, `ANDROID_API` (24).
