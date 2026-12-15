@@ -1,0 +1,5 @@
+sysenter.pid 00000001
+sysenter.badf fffffff7
+sysenter.splice 00000003
+sysenter.data 00636261
+done

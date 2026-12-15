@@ -23,7 +23,7 @@ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_EMBED -c tests/oracle/aarch64/oracle.c -
 $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
 $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
 rc=0
-for g in i386:-O0:-static:a i386:-O2:-static:a i386:-O2:-static-pie\ -fPIE:a i386_jit:-O0:-static:; do
+for g in i386:-O0:-static:a i386:-O2:-static:a i386:-O2:-static-pie\ -fPIE:a i386_jit:-O0:-static: i386_legacy:-O2:-static:a; do
     IFS=: read -r n o l arg <<EOF
 $g
 EOF
@@ -39,5 +39,13 @@ EOF
         grep 'interpreter fallbacks executed' "$T/stats-$id"; echo "jit_embed32 $id: inc / dec / push / pop / call / ret / leave / moffs / jecxz still fall back: FAILED"; rc=1
     fi
 done
+# sysenter (a copy of __kernel_vsyscall, and a bare one) and syscall (undefined, SIGILL) under the JIT: sysenter ends a block and the interpreter does it, like int 0x80
+$CC $F -O2 -static -o "$T/g_legacy" tests/guests/i386_legacy.c 2>/dev/null || skip "cannot build i386_legacy"
+for m in s:i386_sysenter n:i386_sysenter_raw; do
+    "$T/core_embed" "$T/g_legacy" "${m%%:*}" > "$T/sysenter-out" 2>/dev/null || { echo "jit_embed32 sysenter ${m%%:*}: the JIT run failed"; rc=1; }
+    cmp -s "tests/data/${m#*:}.expected" "$T/sysenter-out" && echo "jit_embed32 sysenter ${m%%:*} (jit = native): ok" || { echo "jit_embed32 sysenter ${m%%:*}: the JIT differs"; diff "tests/data/${m#*:}.expected" "$T/sysenter-out" | head; rc=1; }
+done
+st=0; { "$T/core_embed" "$T/g_legacy" y > "$T/sysenter-out" 2>/dev/null; } 2>/dev/null || st=$?
+[ $st = 132 ] && echo "jit_embed32 syscall (SIGILL, jit): ok" || { echo "jit_embed32 syscall: exit status $st, expected 132: FAILED"; rc=1; }
 [ $rc = 0 ] && echo "jit_embed32: ok"
 exit $rc

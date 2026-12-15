@@ -23,11 +23,25 @@ static inline __attribute__((always_inline)) void setr(CPU*c, int n, int sz, int
         else c->r[n] = (c->r[n] & ~0xffULL) | (v & 0xff);
     }
 }
+/* i386 with the 0x67 prefix: 16-bit addressing (bx+si, bx+di, bp+si, bp+di, si, di, bp, bx, plus disp8 / disp16; mod 0 rm 6 is an absolute disp16).
+ * The sum wraps at 64 KiB; the segments are flat, so only an fs / gs override adds a base. */
+static __attribute__((noinline)) void modrm16(CPU*c, I*in, M*m, u8 b) {
+    static const s8 r1[8] = { RBX, RBX, RBP, RBP, RSI, RDI, RBP, RBX }, r2[8] = { RSI, RDI, RSI, RDI, -1, -1, -1, -1 };
+    int rm = b & 7; u32 ea;
+    if (m->mod == 0 && rm == 6) { ea = *(u16u*) in->ip; in->ip += 2; }
+    else {
+        ea = (u32) c->r[r1[rm]]; if (r2[rm] >= 0) ea += (u32) c->r[r2[rm]];
+        if (m->mod == 1) { ea += (u32)(s32)(s8) *in->ip; in->ip += 1; }
+        else if (m->mod == 2) { ea += *(u16u*) in->ip; in->ip += 2; }
+    }
+    m->ea = ((u64)(ea & 0xffff) + in->seg) & 0xffffffffULL;
+}
 static inline __attribute__((always_inline)) void modrm(CPU*c, I*in, M*m, int immbytes) {
     u8 b = *in->ip++;
     m->mod = b >> 6; m->reg = ((b >> 3) & 7) | ((in->rex & 4) << 1); m->rm = (b & 7) | ((in->rex & 1) << 3);
     if (m->mod == 3) { m->ismem = 0; m->ea = 0; return; }
     m->ismem = 1;
+    if (in->m32 && __builtin_expect(in->addr32, 0)) { modrm16(c, in, m, b); return; }
     u64 ea = 0;
     if ((b & 7) == 4) {
         u8 sib = *in->ip++;

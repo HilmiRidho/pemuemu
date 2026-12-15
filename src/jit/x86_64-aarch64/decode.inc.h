@@ -8,6 +8,7 @@ enum { VX_ANDN, VX_BLSR, VX_BLSMSK, VX_BLSI, VX_BZHI, VX_SHLX, VX_SARX, VX_SHRX,
 typedef struct {
     u64 ip, imm, target; s64 disp;
     u8 len, op, sz, sz2, t, fr, fw, at, bt, ar, br, rex, lva, lvb, scale, seg, sx, cnt, nost, incdec, mmx, lk, a32, hoff, hq;
+    u8 fx, fxi;                           /* JO_HCI, x87 register form with an inline fast path (jfx_kind): the kind, and i of st(i) */
     u8 fn;                                /* fuse with an 8/16-bit cmp / test whose jcc reads only Z and C (e/ne/b/ae/be/a): zero-extended operands, no shift into the top bits (j_alu_fused) */
     u8 cb, cbr, pr;                       /* cb: test r, r / cmp r, 0 folded into the jcc behind it as cbz / cbnz (cb on both; cbr = the host register on the jcc, bit 7 = 64-bit); pr: push / pop pair done by one stp / ldp (1 = does the work, 2 = emits nothing) */
     u8 dt, dn, fuse;                      /* dt / dn: the flags are dead at the taken / fall-through exit (see jflags_dead); fuse: flag producer whose only reader is the next jcc (j_alu_fused) */
@@ -70,6 +71,7 @@ static const u8 *jfb_end(const u8 *p, int p66, int rexw, int *neutral, int *term
         case 0xCD: *term = 1; return p + 1;                                                  /* int n: int 0x80 is the system call */
         case 0xC4: if ((p[0] & 0xC0) != 0xC0) return NULL; break;                            /* les, not a VEX prefix */
         case 0x0F: if (p[0] == 0xA0 || p[0] == 0xA1 || p[0] == 0xA8 || p[0] == 0xA9) { *neutral = 1; return p + 1; }      /* push / pop fs, gs */
+                   if (p[0] == 0x34) { *term = 1; return p + 1; }                             /* sysenter: a system call, the interpreter sets rip */
                    if (p[0] >= 0x80 && p[0] <= 0x8F) { *term = 1; return p + 1 + zi; }       /* jcc rel16 / rel32 */
                    break;
         default: break;
@@ -93,7 +95,7 @@ static const u8 *jfb_end(const u8 *p, int p66, int rexw, int *neutral, int *term
     case 0x63: case 0x84: case 0x85: case 0x86: case 0x87: case 0x88: case 0x89: case 0x8A: case 0x8B: case 0x8D: case 0x8F:
     case 0xD0: case 0xD1: case 0xD2: case 0xD3: case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
     case 0xFE: return jmodrm_skip(p);
-    case 0xFF: { int ext = (*p >> 3) & 7; if (ext == 2 || ext == 4) *term = 1; return jmodrm_skip(p); }
+    case 0xFF: { int ext = (*p >> 3) & 7; if (ext >= 2 && ext <= 5) *term = 1; return jmodrm_skip(p); }       /* call / jmp, near (/2, /4) and far (/3, /5: i386 only, the interpreter sets rip) */
     case 0x68: return p + 4;
     case 0x6A: return p + 1;
     case 0x69: return jmodrm_skip(p) + zi;
@@ -151,7 +153,7 @@ static int jfb_bydesign(const u8 *q) {
         if (q[1] == 0xC7 && (q[2] >> 6) == 3 && ((q[2] >> 3) & 7) >= 6) return 1;                /* rdrand / rdseed: rare and cold, left to the interpreter on purpose (not logged as a jit-fallback) */
         if (q[1] == 0xC7 && (q[2] >> 6) != 3 && ((q[2] >> 3) & 7) >= 3 && ((q[2] >> 3) & 7) <= 5) return 1;   /* xrstors / xsavec / xsaves: no XSAVE in CPUID (cpu.inc.h), the code that has them is guarded by that check; the static scan still sees it */
         if (q[1] == 0x06 || q[1] == 0x07 || q[1] == 0x08 || q[1] == 0x09 || (q[1] >= 0x20 && q[1] <= 0x23) || q[1] == 0x30 || q[1] == 0x32 || q[1] == 0x33) return 1;   /* privileged: #GP -> SIGSEGV */
-        return q[1] == 0x05 || q[1] == 0x0B || q[1] == 0xB9 || q[1] == 0xFF;       /* syscall, ud2, ud1, ud0 */
+        return q[1] == 0x05 || (g_j32 && q[1] == 0x34) || q[1] == 0x0B || q[1] == 0xB9 || q[1] == 0xFF;       /* syscall, sysenter (i386), ud2, ud1, ud0 */
     }
     return *q == 0xF4 || *q == 0xCC || *q == 0xC4 || *q == 0xC5 || *q == 0x62 || *q == 0xCF || (*q >= 0xE4 && *q <= 0xE7) || (*q >= 0xEC && *q <= 0xEF) || *q == 0xFA || *q == 0xFB;
 }
@@ -169,6 +171,13 @@ static int jhc_class(const u8 *p) {
     if (o == 0xAE) return 4;
     if (o == 0xC3) return -1;                                    /* movnti: an explicit case of the interpreter, not part of sse() */
     return jsse_ok(o) ? 0 : -1;
+}
+/* x87 register forms that only move values between the stack registers and so need no arithmetic: JO_HCI emits them inline (with the helper behind it for every case that is not plain:
+ * a pending exception, an empty source, a full destination). 1 fld st(i), 2 fxch st(i), 3 fld1, 4 fldz, 5 fst st(i), 6 fstp st(i); 0 = none. op = the opcode byte, mb = the modrm byte. */
+static int jfx_kind(u8 op, u8 mb) {
+    if (op == 0xD9) { if (mb >= 0xC0 && mb <= 0xC7) return 1; if (mb >= 0xC8 && mb <= 0xCF) return 2; if (mb == 0xE8) return 3; if (mb == 0xEE) return 4; }
+    if (op == 0xDD) { if (mb >= 0xD0 && mb <= 0xD7) return 5; if (mb >= 0xD8 && mb <= 0xDF) return 6; }
+    return 0;
 }
 /* does the instruction read or write a general register or memory (then the pinned registers must be in the CPU struct for the call)? m = the modrm byte */
 static int jhc_needs(const u8 *p, int cls, const u8 *m) {
@@ -229,7 +238,8 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
                   if (j->op == JO_FB && (g_jopt & JOPT_HC)) { int cl_ = jhc_class(op0); if (cl_ >= 0) {       /* a class entry of the interpreter: JO_HCI */ \
                       j->op = JO_HCI; j->t = (u8) cl_; j->sz2 = (u8)(p66 | pf3 << 1 | pf2 << 2 | a32 << 3 | lock << 4); \
                       j->hoff = (u8)(op0 - s) + (cl_ == 3 ? 1 : cl_ == 1 || cl_ == 2 ? 3 : 2); j->imm = op0[cl_ == 3 ? 0 : cl_ == 1 || cl_ == 2 ? 2 : 1]; \
-                      j->hq = (u8) jhc_needs(op0, cl_, s + j->hoff); } } \
+                      j->hq = (u8) jhc_needs(op0, cl_, s + j->hoff); \
+                      if (cl_ == 3 && (g_jopt & JOPT_X87)) { j->fx = (u8) jfx_kind(op0[0], s[j->hoff]); j->fxi = s[j->hoff] & 7; } } } \
                   return 1; } while (0)
 #define BADM(m) (lock || (a32 && (m).ismem))
 #define BADA(m) ((a32 && (m).ismem) || !(g_jopt & JOPT_ATOM))        /* like BADM, but a lock prefix is accepted (the caller checks it) */

@@ -1,0 +1,65 @@
+bx+si 00001313
+bx+di+8 0000141c
+bp+si 00002626
+bp+di-4 00002723
+si 00003333
+di+d16 00005678
+bp+d8 000055d4
+bx 00006666
+wrap 00000014
+abs16 0000abcd
+gs 00000001
+gs.load 1f1205f8
+gs.wrap 35281b0e
+gs.store 77665544
+gs.bp 00000028
+moffs16 f8ebded1
+moffs16.st 0badf00d
+xlat16 00000028
+lods16 00000042
+lods16.si 00000006
+rep lods16 000000eb
+rep lods16.si 70000013
+lods16.std 0000fffe
+lodsd.si 00000004
+lodsd.cx 00000000
+rep stos cx=0 00010000
+jcxz 00000000
+loop16 00000001
+loop16.cx 00010000
+loop16b 00000003
+loop16b.cx 00020000
+arpl.adj 00001003
+arpl.adjf 00000040
+arpl.keep 00001003
+arpl.keepf 00000000
+arpl.mem 00000103
+arpl.memf 00000040
+salc1 000000ff
+salc0 00000000
+op82 00000035
+op82.sub 000000f0
+op82.subf 00000085
+bound.ok fffffffb
+bound.ok 00000014
+boundw.ok 00000001
+into.nof 00000001
+lds 11223344
+lds.sel 0000002b
+les 11223344
+les.sel 0000002b
+lfs 11223344
+lfs.sel 0000002b
+lss 11223344
+lss.sel 0000002b
+lds16 aaaa5566
+ljmp 00000001
+lcall 00000007
+lcall.ret 00000002
+lret imm 00000008
+lret imm.ret 00000003
+ljmp mem 00000005
+lcall mem 00000004
+lcall mem.ret 00000006
+lret 00000001
+done

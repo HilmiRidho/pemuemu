@@ -24,7 +24,7 @@ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
 $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
 rc=0
 export PEMU_X87_LEAN=1          # the bit-level x87 paths on (an aarch64 host runs them by default, an x86_64 host has them off): the x87 guest must give the FPU's results through them
-for g in sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87; do
+for g in sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87 x87move; do
     case $g in mmxcvt) f=tests/guests/mmx_cvt.c; fl= ;; sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg|bmi) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; crypto) f=tests/guests/jit_$g.c; fl="-maes -mpclmul -msse4.2" ;; sha) f=tests/guests/jit_$g.c; fl="-msha -msse4.2" ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
     if [ $g = pin ]; then
         command -v python3 >/dev/null || { echo "jit_embed pin: python3 missing, skipping"; continue; }
@@ -69,6 +69,14 @@ d9on=$(grep 'run through a C helper' "$T/stats-fcw" | sed -n 's/.*\[p0 c3 d9\] x
 if [ -z "$d9on" ] || [ -z "$d9off" ]; then echo "jit_embed: no helper statistics for the fcw guest: FAILED"; rc=1
 elif [ "$d9off" -lt $((d9on + 500)) ]; then echo "jit_embed: fldcw / fnstcw still run through the helper ($d9on with, $d9off without the translation): FAILED"; rc=1
 else echo "jit_embed: fldcw / fnstcw are translated (D9 helper calls $d9off -> $d9on): ok"; fi
+# fld st(i) / fxch / fld1 / fldz (D9) and fst / fstp st(i) (DD) with the option (262144) off all run through the helper: with it on, the helper must see only the stack faults
+PEMU_JIT_OPT=262143 PEMU_JIT_STATS=1 timeout 300 "$T/core_embed" "$T/g_x87move" > "$T/jit-x87move-off" 2> "$T/stats-x87move-off" || true
+if ! diff -q "$T/jit-x87move" "$T/jit-x87move-off" > /dev/null; then echo "jit_embed: x87move output differs with the translation switched off: FAILED"; rc=1; fi
+mvsum() { grep 'run through a C helper' "$1" | grep -o '\[p0 c3 d[9d]\] x[0-9]*' | sed 's/.* x//' | awk '{ s += $1 } END { print s + 0 }'; }
+mv_on=$(mvsum "$T/stats-x87move"); mv_off=$(mvsum "$T/stats-x87move-off")
+if ! grep -q "run through a C helper" "$T/stats-x87move-off"; then echo "jit_embed: no helper statistics for the x87move guest: FAILED"; rc=1
+elif [ "$mv_off" -eq 0 ] || [ "$mv_on" -gt $((mv_off / 3)) ]; then echo "jit_embed: x87 register moves still run through the helper ($mv_off without, ${mv_on:-0} with the translation): FAILED"; rc=1
+else echo "jit_embed: fld st(i) / fxch / fld1 / fldz / fst(p) st(i) are translated (helper calls $mv_off -> ${mv_on:-0}): ok"; fi
 if ! grep -q 'flag producers fused' "$T/stats-fuse" || grep -q ' 0 flag producers fused' "$T/stats-fuse"; then echo "jit_embed: no flag producer was fused in the fuse guest: FAILED"; rc=1; else echo "jit_embed: cmp/test/sub/add + jcc are fused: ok"; fi
 if grep 'interpreter fallbacks executed' "$T/stats-vec" | grep -E ' 0f 3a x' > /dev/null; then echo "jit_embed: palignr still falls back: FAILED"; rc=1; else echo "jit_embed: palignr no longer falls back: ok"; fi
 if ! grep -q 'interpreter fallbacks executed' "$T/stats-pmul" && ! grep -q 'no translated instruction falls back' "$T/stats-pmul"; then echo "jit_embed: no fallback statistics for the pmul guest: FAILED"; rc=1

@@ -18,7 +18,7 @@ static void linux_exception(CPU *c, int excp) {
         log_ev("guest-fault", 0, "rip=%#llx x87 exception with no guest SIGFPE handler: process killed (fcw=%#x fsw=%#x)", (unsigned long long) c->rip, c->fcw, c->fsw);
         log_summary(); signal(SIGFPE, SIG_DFL); host_raise(SIGFPE); host_exit(128 + SIGFPE); }
     case EXCP_UD: log_summary(); signal(SIGILL, SIG_DFL); host_raise(SIGILL); host_exit(132);        /* the instruction was logged by undef() */
-    case EXCP_GP:                                      /* in/out/cli/sti/hlt: a real CPU raises #GP and Linux delivers SIGSEGV (si_code SI_KERNEL) */
+    case EXCP_GP: case EXCP_OF: case EXCP_BR:          /* in/out/cli/sti/hlt: a real CPU raises #GP and Linux delivers SIGSEGV (si_code SI_KERNEL); i386 into / bound (#OF / #BR) end the same way */
         log_ev("guest-fault", 0, "rip=%#llx privileged instruction (in/out/cli/sti/hlt) -> SIGSEGV%s", (unsigned long long) c->rip, gsa[SIGSEGV].handler > 1 ? " to the guest handler" : ", process killed");
         if (gsa[SIGSEGV].handler > 1) {
             memset(&pinfo[SIGSEGV], 0, sizeof pinfo[SIGSEGV]);

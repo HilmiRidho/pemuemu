@@ -191,6 +191,51 @@ static void jh_hci(CPU *c, u64 ip, u64 pk) {
         break; }
     }
 }
+/* x87 register forms that only move values around (JI.fx, see jfx_kind): the same state changes as x87m() makes, without a call. Scratch: x0-x4, x12, x16, x17; no host flag is written.
+ * Whatever is not plain (an unmasked exception pending: #MF; an empty source: stack underflow; a destination that is not empty: stack overflow) branches to the caller's helper call
+ * before anything was changed, so the helper sees the state it would have seen without this path. Returns the number of forward branches in sl[]. The state is
+ * fsw (C1 is cleared as the first step of every x87 instruction), top, ftw (bit n set = st[n] holds a value), st[] (16 bytes each: copied, never interpreted, so
+ * the format of long double does not matter here). fst / fstp st(i) leave the tag of st(i) as it is, like x87m(). */
+static int j_fx87(const JI *j, u32 **sl) {
+    int n = 0, k = j->fx, i = j->fxi;
+    a_ldst_u(1, 1, 0, RCPU, OFF_FSW); a_ldst_u(1, 1, 1, RCPU, OFF_FCW);
+    a_log(0, 0, 1, 1, 0, 1);                             /* bic w1, w0, w1: fsw & ~fcw */
+    a_andmask(1, 1, 6); sl[n++] = a_cbz_fwd(1, 1);       /* cbnz: an unmasked exception is pending */
+    a_ldst_u(2, 1, 2, RCPU, OFF_TOP); a_ldst_u(0, 1, 3, RCPU, OFF_FTW);                  /* w2 = top, w3 = ftw */
+    a_movi(1, OFF_ST); a_addsub(1, 0, 0, 1, RCPU, 1);    /* x1 = &st[0] */
+    if (k == 1 || k == 3 || k == 4) {                    /* pushes: st[nt] must be empty (nt = top - 1) */
+        a_addi(1, 16, 2, 1, 0); a_andmask(16, 16, 3);                                    /* x16 = nt */
+        a_shv(0, 1, 17, 3, 16); a_andmask(17, 17, 1); sl[n++] = a_cbz_fwd(1, 17);       /* bit nt of ftw set: overflow */
+    }
+    if (k == 1 || k == 2) { a_addi(0, 4, 2, (u32) i, 0); a_andmask(4, 4, 3); }          /* x4 = p = (top + i) & 7 */
+    if (k == 1) { a_shv(0, 1, 17, 3, 4); a_andmask(17, 17, 1); sl[n++] = a_cbz_fwd(0, 17); }     /* st[p] is empty: underflow */
+    if (k == 5 || k == 6) { a_shv(0, 1, 17, 3, 2); a_andmask(17, 17, 1); sl[n++] = a_cbz_fwd(0, 17); }   /* st[top] is empty: underflow */
+    /* committed: nothing below can leave the fast path */
+    if (!a_logimm(0, 0, 0, 0, 0xfffffdffu)) jpers_bad = 1;                                /* fsw &= ~C1 */
+    a_ldst_u(1, 0, 0, RCPU, OFF_FSW);
+    if (k == 2 && i) {                                                                   /* fxch: swap the two 16-byte values */
+        a_addsh(16, 1, 2, 4); a_addsh(17, 1, 4, 4);
+        a_ldp(0, 1, 16, 0); a_ldp(2, 3, 17, 0); a_stp(2, 3, 16, 0); a_stp(0, 1, 17, 0);
+    }
+    if (k == 1) { a_addsh(17, 1, 4, 4); a_addsh(12, 1, 16, 4); a_ldp(0, 4, 17, 0); a_stp(0, 4, 12, 0); }       /* st[nt] = st[p] */
+    if (k == 3 || k == 4) {                                                              /* st[nt] = 1.0L / 0.0L, bytes taken from this host's long double */
+        union { long double v; u64 q[2]; } u; memset(&u, 0, sizeof u); u.v = k == 3 ? 1.0L : 0.0L;
+        a_addsh(12, 1, 16, 4); a_movi(0, u.q[0]); a_movi(4, u.q[1]); a_stp(0, 4, 12, 0);
+    }
+    if (k == 5 || k == 6) {
+        if (i) { a_addi(0, 4, 2, (u32) i, 0); a_andmask(4, 4, 3); a_addsh(16, 1, 2, 4); a_addsh(17, 1, 4, 4); a_ldp(0, 4, 16, 0); a_stp(0, 4, 17, 0); }   /* st[(top + i) & 7] = st[top] */
+        if (k == 6) {                                                                    /* pop: tag of st[top] cleared, top + 1 */
+            a_movi(17, 1); a_shv(0, 0, 17, 17, 2); a_log(0, 0, 1, 3, 3, 17);            /* bic w3, w3, w17 */
+            a_ldst_u(0, 0, 3, RCPU, OFF_FTW);
+            a_addi(0, 2, 2, 1, 0); a_andmask(2, 2, 3); a_ldst_u(2, 0, 2, RCPU, OFF_TOP);
+        }
+    }
+    if (k == 1 || k == 3 || k == 4) {                                                    /* push: tag of st[nt] set, top = nt */
+        a_movi(17, 1); a_shv(0, 0, 17, 17, 16); a_log(0, 1, 0, 3, 3, 17);               /* orr w3, w3, w17 */
+        a_ldst_u(0, 0, 3, RCPU, OFF_FTW); a_ldst_u(2, 0, 16, RCPU, OFF_TOP);
+    }
+    return n;
+}
 static void j_cc_helper(int cc) { a_mov(0, RCPU); a_movi(1, (u64) cc); j_callabs((void*) jh_cc); fl.nz = 0; fl.pend = 0; }   /* x0 = 0 or 1 */
 
 static void fl_spill(void) {                                    /* la, lb, lr, lmeta are adjacent: two stp */
@@ -835,9 +880,12 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_HCI: {
         fl_flush(j->lvb);
         u64 pk = (u64) j->t | (u64) j->sz2 << 8 | (u64) j->rex << 16 | (u64) j->seg << 24 | (u64) j->hoff << 32 | (u64) j->imm << 40;
+        u32 *fxs[6]; int nfx = 0, fxd = 0; u32 *fxj = NULL;
+        if (j->fx) { nfx = j_fx87(j, fxs); fxj = a_b_fwd(); fxd = 1; for (int q = 0; q < nfx; q++) jpatch19(fxs[q]); }     /* inline; the helper below takes the cases that are not plain */
         a_mov(0, RCPU); a_movi(1, j->ip); a_movi(2, pk);
         if (j->hq) { a_movi(3, j->ip); c_st(3, OFF_RIP); j_pin_spill(); j_callraw((void*) jh_hci); j_pin_fill(); }
         else j_callabs((void*) jh_hci);
+        if (fxd) jpatch26(fxj);
         fl.nz = 0;
         break; }
     case JO_FCW:                                         /* (t = 2, 3: ldmxcsr / stmxcsr, below) fldcw (t = 0): fcw = [m16]; fnstcw (t = 1): [m16] = fcw. A faulting load leaves fcw unchanged, as in x87() */

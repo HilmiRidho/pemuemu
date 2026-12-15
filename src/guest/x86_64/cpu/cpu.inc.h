@@ -168,7 +168,7 @@ static __thread u64 g_ring[64]; static __thread unsigned g_ringi;      /* diagno
  *   exception(c, e)  the CPU raised exception e (EXCP_*, x86 vector numbers). It may return, and the core then carries on
  *                    after the instruction, or it may terminate the process.
  *   negative(k,key,m) record an event that is a limit or a failure of the emulator (see PEMU_NEG below); may be NULL */
-enum { EXCP_DE = 0, EXCP_BP = 3, EXCP_UD = 6, EXCP_GP = 13, EXCP_MF = 16 };   /* MF: x87 exception pending (c->fsw / c->fcw say which) */
+enum { EXCP_DE = 0, EXCP_BP = 3, EXCP_OF = 4, EXCP_BR = 5, EXCP_UD = 6, EXCP_GP = 13, EXCP_MF = 16 };   /* OF (into) and BR (bound): i386 only; Linux delivers SIGSEGV for both, as for #GP */   /* MF: x87 exception pending (c->fsw / c->fcw say which) */
 typedef struct PemuOS {
     void (*syscall)(CPU *c);
     void (*exception)(CPU *c, int excp);

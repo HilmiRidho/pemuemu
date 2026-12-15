@@ -77,6 +77,9 @@ extern void embed_clear(void);
 _Static_assert(offsetof(CPU, lr) == offsetof(CPU, la) + 16 && offsetof(CPU, lmeta) == offsetof(CPU, lr) + 8, "fl_spill stores lr and lmeta with one stp");
 #define OFF_FCW    ((u32) offsetof(CPU, fcw))
 #define OFF_FSW    ((u32) offsetof(CPU, fsw))
+#define OFF_TOP    ((u32) offsetof(CPU, top))
+#define OFF_FTW    ((u32) offsetof(CPU, ftw))
+#define OFF_ST     ((u32) offsetof(CPU, st))
 #define OFF_MXCSR  ((u32) offsetof(CPU, mxcsr))
 #define OFF_RSBI   ((u32) offsetof(CPU, rsbi))
 #define OFF_RSB    ((int) offsetof(CPU, rsb))      /* must stay below 512: ldp/stp immediate */
@@ -143,7 +146,7 @@ static unsigned long long jst_fused, jst_xdead;                  /* statistics: 
 #define JOPT_FUSE 16384u                /* cmp/test/add/sub whose flags only the next jcc reads: one flag-setting instruction on the pinned registers, no lazy flag state; flags dead at a block exit are not written */
 #define JOPT_SSE4 4096u                 /* 66 0F 38 xx: pmin/pmax{s,u}{b,w,d}, pcmpeqq, pcmpgtq, pmulld, packusdw, pabs{b,w,d}, pmovsx/pmovzx, ptest as NEON instead of the interpreter */
 #define JOPT_HC   131072u               /* instructions that are translated as a call of a dedicated C helper (cpuid, rdtsc, xgetbv, string instructions, shld/shrd, locked bt*, the SSE/x87 long tail ...) instead of the generic interpreter step */
-#define JOPT_X87  262144u               /* fldcw m16 / fnstcw m16: inline halfword load / store of the control word instead of the x87 helper */
+#define JOPT_X87  262144u               /* fldcw m16 / fnstcw m16: inline halfword load / store of the control word instead of the x87 helper; fld st(i), fxch, fst / fstp st(i), fld1, fldz inline (JO_HCI fast path) */
 #define JOPT_MISC 2048u                 /* bt/bts/btr/btc, popcnt, tzcnt/lzcnt with live flags, 8/16-bit shl/shr/sar by immediate with live flags, xchg r,r, cld/std, movlps/movhps/movlpd/movhpd/movlhps/movhlps, pshufb */
 static unsigned g_jopt = JOPT_MISC | JOPT_SHFL | JOPT_FP | JOPT_PIN | JOPT_SB | JOPT_RSB | JOPT_FCMP | JOPT_DIV | JOPT_CC | JOPT_INT | JOPT_ATOM | JOPT_RCPC | JOPT_SSE4 | JOPT_ARITH | JOPT_FUSE | JOPT_PIN16 | JOPT_ACQ | JOPT_HC | JOPT_X87;   /* PEMU_JIT_OPT=<mask> overrides (0 = none): handy to bisect a misbehaving guest */
 /* Register pinning: guest registers live in host registers while translated code runs, so an access is one register
