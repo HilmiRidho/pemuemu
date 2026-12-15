@@ -69,7 +69,7 @@ static const u8 *jfb_end(const u8 *p, int p66, int rexw, int *neutral, int *term
         case 0xE8: case 0xE9: *term = 1; return p + zi;                                      /* call / jmp rel16 (0x66) or rel32 */
         case 0xA0: case 0xA1: case 0xA2: case 0xA3: *neutral = 1; return p + 4;             /* mov al / eax, moffs32 and back (a 0x67 prefix: 16-bit addressing, not decoded at all) */
         case 0xCD: *term = 1; return p + 1;                                                  /* int n: int 0x80 is the system call */
-        case 0xC4: if ((p[0] & 0xC0) != 0xC0) return NULL; break;                            /* les, not a VEX prefix */
+        case 0xC4: case 0xC5: if ((p[0] & 0xC0) != 0xC0) return NULL; break;                            /* les, not a VEX prefix */
         case 0x0F: if (p[0] == 0xA0 || p[0] == 0xA1 || p[0] == 0xA8 || p[0] == 0xA9) { *neutral = 1; return p + 1; }      /* push / pop fs, gs */
                    if (p[0] == 0x34) { *term = 1; return p + 1; }                             /* sysenter: a system call, the interpreter sets rip */
                    if (p[0] >= 0x80 && p[0] <= 0x8F) { *term = 1; return p + 1 + zi; }       /* jcc rel16 / rel32 */
@@ -88,7 +88,7 @@ static const u8 *jfb_end(const u8 *p, int p66, int rexw, int *neutral, int *term
     case 0xC8: *neutral = 1; return p + 3;
     case 0xC4: {                                           /* three-byte VEX: only the BMI1 / BMI2 general-register forms (bmi.inc.h); any other VEX instruction is #UD and ends the block */
         u8 b1 = p[0], b2 = p[1], o = p[2]; int map = b1 & 31, pp = b2 & 3;
-        if ((b2 & 4) || !((map == 2 && (o == 0xF2 || o == 0xF3 || o == 0xF5 || o == 0xF6 || o == 0xF7)) || (map == 3 && o == 0xF0))) return NULL;
+        if ((b2 & 4) || !((map == 2 && (o == 0xF2 || o == 0xF3 || o == 0xF5 || o == 0xF6 || o == 0xF7)) || (map == 3 && o == 0xF0))) goto vexlen;
         *neutral = !(map == 2 && (o == 0xF2 || o == 0xF3 || ((o == 0xF5 || o == 0xF7) && pp == 0)));      /* andn, bls*, bzhi, bextr write flags */
         return jmodrm_skip(p + 3) + (map == 3); }
     case 0xC9: case 0xF5: case 0xF8: case 0xF9: case 0xFC: case 0xFD: return p;
@@ -136,6 +136,16 @@ static const u8 *jfb_end(const u8 *p, int p66, int rexw, int *neutral, int *term
             { const u8 *e = jmodrm_skip(p); if ((o >= 0x70 && o <= 0x73) || o == 0xC2 || o == 0xC4 || o == 0xC5 || o == 0xC6) e++; return e; }
         }
     }
+    case 0xC5: vexlen: {                                   /* VEX (avx.inc.h): the interpreter runs it; length from the prefix, modrm and the imm8 of the opcode */
+        if (g_j32 && (p[0] & 0xC0) != 0xC0) return NULL;   /* les / lds */
+        int two = *(p - 1) == 0xC5, map = two ? 1 : (p[0] & 31), vo = two ? p[1] : p[2]; const u8 *q = p + (two ? 2 : 3);
+        if (map < 1 || map > 3) return NULL;
+        if (map == 1 && vo == 0x77) { *neutral = 1; return q; }                                /* vzeroupper / vzeroall: no modrm */
+        int imm = map == 3 || (map == 1 && (vo == 0x70 || vo == 0xC2 || vo == 0xC4 || vo == 0xC5 || vo == 0xC6 || (vo >= 0x71 && vo <= 0x73)));
+        int fl = (map == 1 && (vo == 0x2E || vo == 0x2F)) || (map == 2 && (vo == 0x17 || vo == 0x0E || vo == 0x0F || (vo >= 0xF2 && vo <= 0xF7))) || (map == 3 && vo >= 0x60 && vo <= 0x63);
+        *neutral = !fl;
+        if (map == 2 && (q[0] & 0xC0) != 0xC0 && vo >= 0x90 && vo <= 0x93) { *neutral = 1; return jmodrm_skip(q); }
+        return jmodrm_skip(q) + imm; }
     default: return NULL;
     }
 }

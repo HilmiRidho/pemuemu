@@ -15,7 +15,7 @@
  * with an x87 subset (all of D8-DF, precision control, tag word; no exception flags / unmasked exceptions). cpuid reports only
  * what is implemented: every instruction of an advertised feature must exist, because glibc picks its code paths from it.
  * Threads (CLONE_THREAD) are supported: each guest thread runs on its own host pthread with its own CPU state.
- * NOT supported: AVX/AVX2/FMA/F16C/XSAVE (no YMM state, no VEX vector instructions), x87 exception flags and unmasked x87 exceptions.
+ * AVX/AVX2/FMA/F16C/XSAVE: implemented in avx.inc.h (interpreter), advertised only with PEMU_AVX=1. NOT supported: AVX-512, x87 exception flags and unmasked x87 exceptions.
  * 32-bit (i386) code: interpreter only, partial (docs/COMPAT32.md).
  *
  * JIT (aarch64 hosts): guest basic blocks are translated to AArch64 code (see the "JIT" section below). Anything the
@@ -107,11 +107,15 @@ typedef struct {
     /* 32-bit (i386) mode, docs/COMPAT32.md. Kept at the end: the JIT uses fixed offsets into the fields above. */
     u8 m32;                                           /* 1 = this process runs i386 code (interpreter only) */
     u32 tls32[3];                                     /* bases of the GDT TLS entries 12..14 (set_thread_area) */
+    V yh[16] __attribute__((aligned(16)));            /* AVX: upper 128 bits of ymm0-15 (avx.inc.h); legacy SSE and the JIT never touch them */
 } CPU;
 
 static CPU cpu;
 static __thread CPU *g_cur = &cpu;        /* CPU of the calling host thread (one host thread per guest thread) */
 #include "../../../../host/host.h"   /* every call that leaves the emulator for the host kernel (see there) */
+/* AVX is advertised by cpuid (and /proc/cpuinfo) only with PEMU_AVX=1: glibc then picks AVX2 string functions, slower here than its SSE2 ones. The instructions work either way. */
+static int g_avx_state = -1;
+static int pemu_avx(void) { int v = g_avx_state; if (v < 0) { const char *e = getenv("PEMU_AVX"); v = e && *e && *e != '0'; g_avx_state = v; } return v; }
 static int g_trace;                        /* diagnostics: the interpreter keeps a ring of the last instruction addresses (g_ring); the OS layer sets it (-strace) and prints the system call trace */
 #ifdef HAVE_JIT
 static volatile int g_jit_on;                 /* JIT active */

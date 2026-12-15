@@ -93,12 +93,13 @@ static void iretq_do(CPU *c) {
 
 static void cpuid(CPU*c) {
     u32 leaf = (u32) c->r[RAX], sub = (u32) c->r[RCX], a = 0, b = 0, cc = 0, d = 0;
-    if (leaf == 0) { a = PEMU_CPUID_MAXLEAF; b = 0x756e6547; d = 0x49656e69; cc = 0x6c65746e; }          /* "GenuineIntel": glibc only reads leaf 1 for known vendors */
+    if (leaf == 0) { a = pemu_avx() ? 0xD : PEMU_CPUID_MAXLEAF; b = 0x756e6547; d = 0x49656e69; cc = 0x6c65746e; }          /* "GenuineIntel": glibc only reads leaf 1 for known vendors */
     else if (leaf == 1) { a = 0x000106a5; b = 0x00000800 | (pemu_ncpu() << 16);      /* family 6 model 0x1a (Nehalem): the one Intel core with exactly SSE4.2 and no AVX; glibc then picks its SSE2 unaligned memmove */
-           cc = PEMU_CPUID1_ECX;                                                          /* x86-64-v2 plus PCLMULQDQ, MOVBE, AES-NI, RDRAND; no XSAVE/AVX */
+           cc = PEMU_CPUID1_ECX | (pemu_avx() ? ((1u << 12) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29)) : 0);                                                          /* x86-64-v2 plus PCLMULQDQ, MOVBE, AES-NI, RDRAND; no XSAVE/AVX */
         d = PEMU_CPUID1_EDX_N(pemu_ncpu()); }
     else if (leaf == 2) { a = 1; }                                                      /* one round, no cache descriptors */
-    else if (leaf == 7) { if (sub == 0) { b = PEMU_CPUID7_EBX; cc = PEMU_CPUID7_ECX; } }                          /* structured extended features: subleaf 0 only (EAX = highest subleaf = 0); ECX / EDX clear */
+    else if (leaf == 7) { if (sub == 0) { b = PEMU_CPUID7_EBX | (pemu_avx() ? (1u << 5) : 0); cc = PEMU_CPUID7_ECX; } }
+    else if (leaf == 0xD && pemu_avx()) { if (sub == 0) { a = 7; b = 832; cc = 832; } else if (sub == 1) { a = 3; b = 832; } else if (sub == 2) { a = 256; b = 576; } }                          /* structured extended features: subleaf 0 only (EAX = highest subleaf = 0); ECX / EDX clear */
     else if (leaf == 4) {                                                               /* deterministic cache parameters */
         static const u32 e[4][4] = {
             {(1 << 5) | 1, (7u << 22) | 63, 63, 0},          /* L1d 32K 8-way */
@@ -379,10 +380,14 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
         } else if (op == 0xFF && ext == 6) { const int n_ = m32 && in.p66 ? 2 : slot; u64 v = rdm(c, &in, &m, n_); push_n(c, v, n_); }
         else goto bad;
         break; }
-    case 0xC4:                                                /* three-byte VEX: only the BMI1 / BMI2 general-register instructions (bmi.inc.h); AVX and the rest are #UD */
+    case 0xC4: case 0xC5: {                                   /* VEX: BMI1 / BMI2 general-register forms (bmi.inc.h), the vector instructions in avx.inc.h */
         if (in.rex || in.p66 || in.rep || in.repne || in.lock) goto bad;      /* a legacy prefix or REX before a VEX prefix is #UD */
-        if (vex_gpr(c, &in) < 0) goto bad;
-        break;
+        const u8 *ip0 = in.ip;
+        if (op == 0xC4) { u8 b2 = ip0[1], o3 = ip0[2]; int mp = ip0[0] & 31;
+            if (!(b2 & 4) && ((mp == 2 && (o3 == 0xF2 || o3 == 0xF3 || o3 == 0xF5 || o3 == 0xF6 || o3 == 0xF7)) || (mp == 3 && o3 == 0xF0)) && vex_gpr(c, &in) == 0) break;
+            in.ip = ip0; in.rex = 0; in.w = 0; }
+        if (vex_avx(c, &in, op == 0xC5) < 0) goto bad;
+        break; }
     case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
         { int xr = x87(c, &in, op); if (xr < 0) undef(c, start, "x87"); if (xr > 0) return; }      /* > 0: an unmasked exception was raised, the OS layer has taken over */
         break;
@@ -439,7 +444,7 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
                 mwr(m.ea, 0, 2);
                 break;
             }
-            if (b == 0xD0) { c->r[RAX] = 3; c->r[RDX] = 0; }                                   /* XCR0 = x87 | SSE (no AVX state is emulated) */
+            if (b == 0xD0) { c->r[RAX] = pemu_xcr0(); c->r[RDX] = 0; }                                   /* XCR0 = x87 | SSE (no AVX state is emulated) */
             else if (b == 0xF9) { u64 t = tsc_now(); c->r[RAX] = (u32) t; c->r[RDX] = t >> 32; c->r[RCX] = 0; }
             else if ((b < 0xC0 && (((b >> 3) & 7) == 2 || ((b >> 3) & 7) == 3 || ((b >> 3) & 7) >= 6)) || b == 0xC8 || b == 0xC9 || b == 0xD1 || b == 0xF8) { gp_fault(c); return; }   /* lgdt, lidt, lmsw, invlpg; monitor, mwait, xsetbv, swapgs */
             else goto bad;
@@ -468,6 +473,7 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
                 RF(c) &= ~(u64)(CF_ | PF_ | AF_ | ZF_ | SF_ | OF_); RF(c) |= CF_;
                 break;
             }
+            if (m.ismem && (m.reg & 7) == 4) { xsave_do(c, (u8*) m.ea, (c->r[RDX] << 32) | (u32) c->r[RAX], 1); break; }      /* xsavec */
             if (!m.ismem || (m.reg & 7) != 1) goto bad;
             cmpxchg_8b16b(c, m.ea, in.w);
             break; }
@@ -547,7 +553,10 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
             else if (ext == 1) fx_restore(c, (const u8*) m.ea);
             else if (ext == 2) c->mxcsr = *(u32u*) m.ea;
             else if (ext == 3) *(u32u*) m.ea = c->mxcsr;
-            else if (ext == 7) g_clflush((const void*) m.ea);        /* clflush: really clean the line, see g_clflush() */
+            else if (ext == 4) xsave_do(c, (u8*) m.ea, (c->r[RDX] << 32) | (u32) c->r[RAX], 0);      /* xsave / xsave64 */
+            else if (ext == 5) xrstor_do(c, (const u8*) m.ea, (c->r[RDX] << 32) | (u32) c->r[RAX]);
+            else if (ext == 6) { if (!in.p66) xsave_do(c, (u8*) m.ea, (c->r[RDX] << 32) | (u32) c->r[RAX], 0); }   /* xsaveopt; 66: clwb (no-op) */
+            else if (ext == 7) g_clflush((const void*) m.ea);        /* clflush / clflushopt: really clean the line, see g_clflush() */
             else goto bad;
             break; }
         case 0xAF: {

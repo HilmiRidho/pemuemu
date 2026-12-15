@@ -195,7 +195,7 @@ static int step32_only(CPU*c, I*in, u8 op, int opsz) {
         c->rip = (u64) in->ip; g_os->exception(c, EXCP_OF); return 3;
     case 0xD6: setr(c, RAX, 1, 0, (RF(c) & CF_) ? 0xff : 0); return 1;      /* salc (undocumented, valid in 32-bit mode) */
     case 0xC4: case 0xC5: {                                   /* les / lds r, m16:16|32 (a register modrm after C4 is a VEX prefix: BMI, handled by the shared code) */
-        if (op == 0xC4 && (*in->ip >> 6) == 3) return 0;
+        if ((*in->ip >> 6) == 3) return 0;
         M m; modrm(c, in, &m, 0); if (!m.ismem) return 2;
         u64 off = mrd(m.ea, n); u16 sel = (u16) mrd((u32)(m.ea + (u32) n), 2);
         if (load_sreg32(c, op == 0xC4 ? 0 : 3, sel)) { gp_fault(c); return 3; }

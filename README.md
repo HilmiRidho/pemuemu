@@ -8,6 +8,8 @@ No root, no `ptrace`, no helper process: one static binary with built-in chroot,
 | x86_64 | aarch64 (Termux, Android, arm64 Linux) | interpreter + JIT |
 | x86_64 | x86_64 (Debian, Ubuntu, ...) | interpreter |
 
+AVX, AVX2, FMA, F16C, XSAVE and FSGSBASE are implemented (interpreter; not AVX-512). cpuid advertises them only with `PEMU_AVX=1` in the environment of pemu, because glibc then uses AVX2 string functions, which are slower in an interpreter; code built for AVX2 that does not ask cpuid runs either way.
+
 Static i386 programs also run (experimental, [docs/COMPAT32.md](docs/COMPAT32.md)).
 
 ## Install

@@ -3,7 +3,7 @@ static __thread int g_mf;                                   /* the SIGFPE being 
 static void fx_save(CPU*c, u8*p);                      /* FXSAVE image: fxsave, signal frame (defined with the x87 code) */
 static void fx_restore(CPU*c, const u8*p);
 static const int gidx[16] = {8, 9, 10, 11, 12, 13, 14, 15, 7, 6, 5, 3, 2, 0, 1, 4};
-#define SFRAME 1088
+#define SFRAME 1344                                        /* 1088 + the upper halves of ymm0-15 (avx.inc.h) at sp + 1088 */
 static void deliver_sig32(CPU*c, int s);                    /* sigframe32.inc.h: the frame of an i386 guest */
 static void deliver_sig(CPU*c, int s) {
     if (__builtin_expect(c->m32, 0)) { deliver_sig32(c, s); return; }
@@ -58,6 +58,7 @@ static void deliver_sig(CPU*c, int s) {
     }
     *(u64*)(mc + 8 * 23) = fp;
     fx_save(c, (u8*) fp);
+    memcpy((void*)(sp + 1088), c->yh, 256); memset(c->yh, 0, sizeof c->yh);
     g_mf = 0;
     c->fcw = 0x37f; c->fsw = 0; c->top = 0; c->ftw = 0; c->mxcsr = 0x1f80;                     /* the handler starts with a default FPU, as on Linux; sigreturn restores the interrupted state */
     u64 nm = (old | h->mask | ((h->flags & 0x40000000) ? 0 : (1ULL << (s - 1)))) & ~(1ULL << (SIGSYS - 1));   /* never SIGSYS: see hsys */
@@ -73,7 +74,7 @@ static void g_sigreturn(CPU*c) {
     u64 sp = c->r[RSP] - 8, uc = sp + 8, mc = uc + 40, fp = *(u64*)(mc + 8 * 23);
     for (int i = 0; i < 16; i++) c->r[gidx[i]] = *(u64*)(mc + 8 * (u64) i);
     c->rip = *(u64*)(mc + 8 * 16); RF(c) = *(u64*)(mc + 8 * 17);
-    if (fp) fx_restore(c, (const u8*) fp);
+    if (fp) { fx_restore(c, (const u8*) fp); memcpy(c->yh, (const void*)(sp + 1088), 256); }
     u64 m = *(u64*)(uc + 296);
     host_syscall_e(HOP_rt_sigprocmask, SIG_SETMASK, &m, NULL, 8);
 }

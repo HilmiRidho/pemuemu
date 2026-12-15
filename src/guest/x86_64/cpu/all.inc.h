@@ -11,4 +11,5 @@
 #include "ssse3_sse4.inc.h"
 #include "bmi.inc.h"
 #include "x87.inc.h"
+#include "avx.inc.h"
 #include "interp.inc.h"
