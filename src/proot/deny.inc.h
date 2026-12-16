@@ -15,7 +15,7 @@
 enum { PEMU_DN_ALWAYS, PEMU_DN_NEWNS, PEMU_DN_TRANSLATE, PEMU_DN_TIMEX0, PEMU_DN_TIMEX1 };
 
 /* unshare(2) knows CLONE_NEWTIME (0x80) as well; clone(2) has no such flag (that bit is the exit signal), see PEMU_CLONE_NEWMASK */
-#define PEMU_UNSHARE_NEWMASK (PEMU_CLONE_NEWMASK | 0x80ULL)
+#define PEMU_UNSHARE_NEWMASK (PEMU_CLONE_NEWMASK | 0x80ULL | 0x00100000ULL /* UNSHARE_EMPTY_MNTNS: a new mount namespace as well */)
 
 struct core_deny { const char *name; int nr; int how; };         /* nr: x86_64 syscall number */
 static const struct core_deny deny_tab[] = {

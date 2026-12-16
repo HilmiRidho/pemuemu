@@ -1,0 +1,9 @@
+nnp child: 0
+plain child: 0
+nnp with thread: errno 22
+autoreap with exit signal: errno 22
+autoreap with parent: errno 22
+autokill without pidfd: errno 22
+autokill without autoreap: errno 22
+unknown flag: errno 22
+unshare empty mntns: errno 1

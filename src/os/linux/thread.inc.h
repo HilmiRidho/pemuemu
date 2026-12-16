@@ -99,6 +99,7 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
     if (pid == 0) {
         pns_fork_child(&pf);
         pcap_pub();                                                             /* the child is a new thread id with the sets of the forking thread */
+        if (flags & (1ULL << 35)) core_sct.nnp = 1;                             /* CLONE_NNP (clone3): the child starts with no_new_privs */
         atfork_child();                                                         /* a lock (or half-done table edit) of another thread at fork time would stay locked in the child */
         ur_fork_done(1);
         if (isclone && stack) guest_set_sp(c, stack);
@@ -138,9 +139,19 @@ static long do_clone3(CPU*c, const u8*uargs, u64 size, int*noset) {
     memset(&ca, 0, sizeof ca);
     memcpy(&ca, uargs, size < sizeof ca ? (size_t) size : sizeof ca);
     for (u64 i = sizeof ca; i < size; i++) if (uargs[i]) return -E2BIG;       /* unknown trailing fields must be zero */
-    if ((ca.flags >> 32) & ~1ULL) return PLOG_REFUSE(EINVAL, "clone3: CLONE_INTO_CGROUP / unknown flags are not supported (EINVAL)");   /* CLONE_INTO_CGROUP and unknown flags */
+    /* flags above bit 31 (include/uapi/linux/sched.h): 32 CLEAR_SIGHAND, 33 INTO_CGROUP, 34 AUTOREAP, 35 NNP, 36 PIDFD_AUTOKILL, 37 EMPTY_MNTNS; more are unknown */
+    if (ca.flags >> 38) return PLOG_REFUSE(EINVAL, "clone3: unknown flags (EINVAL)");
+    if (ca.flags & (1ULL << 33)) return PLOG_REFUSE(EINVAL, "clone3: CLONE_INTO_CGROUP is not supported (EINVAL)");
     if ((ca.flags & (1ULL << 32)) && (ca.flags & 0x800 /*CLONE_SIGHAND*/)) return -EINVAL;
     if (ca.exit_signal > 0xff) return -EINVAL;
+    if ((ca.flags & (1ULL << 34 /*AUTOREAP*/)) && ((ca.flags & (0x10000 /*THREAD*/ | 0x8000 /*PARENT*/)) || ca.exit_signal)) return -EINVAL;   /* the checks of copy_process() */
+    if ((ca.flags & (1ULL << 35 /*NNP*/)) && (ca.flags & 0x10000)) return -EINVAL;
+    if (ca.flags & (1ULL << 36 /*PIDFD_AUTOKILL*/)) {
+        if (!(ca.flags & 0x1000 /*PIDFD*/) || !(ca.flags & (1ULL << 34)) || (ca.flags & 0x10000)) return -EINVAL;
+        if (!(ca.flags & (1ULL << 35)) && !PEMU_CAPABLE(PCAP_SYS_ADMIN) && (fakeroot || geteuid() != 0)) return PLOG_REFUSE(EPERM, "clone3: CLONE_PIDFD_AUTOKILL needs CLONE_NNP or (fake) root (EPERM)");
+    }
+    if (ca.flags & (1ULL << 37 /*EMPTY_MNTNS*/)) return PLOG_REFUSE(EPERM, "clone3: CLONE_EMPTY_MNTNS is a new mount namespace: refused (EPERM)");
+    if (ca.flags & ((1ULL << 34) | (1ULL << 36))) return PLOG_REFUSE(EINVAL, "clone3: CLONE_AUTOREAP / CLONE_PIDFD_AUTOKILL are not supported (EINVAL)");   /* the child is a host child that the guest reaps itself */
     int want[PNS_MAX_LEVEL + 1], nwant = 0;                                    /* set_tid: the numbers the child gets, innermost namespace first */
     if (ca.set_tid_size) {
         if (ca.set_tid_size > PNS_MAX_LEVEL + 1 || !ca.set_tid) return -EINVAL;

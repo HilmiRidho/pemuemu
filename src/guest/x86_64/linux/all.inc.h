@@ -19,6 +19,7 @@
 #include "uring.inc.h"                           /* io_uring emulated in userspace (io_uring_setup / enter / register); runs ring operations through gsys_body */
 #include "compat32.inc.h"                         /* i386 syscall ABI (int 0x80): compat32_gsys() and the parts it includes */
 #include "jit_hooks.inc.h"                       /* the Linux layer's calls into the CPU core / JIT: address-space changes, start-up (the core knows no system call numbers) */
+#include "open7.inc.h"                          /* O_EMPTYPATH, OPENAT2_REGULAR, openat2 flag check (Linux 7.x) */
 #include "syscall.inc.h"                          /* dispatch: core_sys, gsys, do_syscall */
 #include "pidns_sys.inc.h"                        /* PID namespaces: gsys_body() around gsys_raw() */
 #include "cpu_loop.inc.h"

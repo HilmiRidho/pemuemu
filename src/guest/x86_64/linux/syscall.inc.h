@@ -242,10 +242,14 @@ static long xattrat_map(u64 *n, u64 *a0, u64 *a1, u64 *a2, u64 *a3, u64 *a4, u64
         memcpy(&v, ua, 8); memcpy(t, ua + 8, 8); sz = t[0]; fl = t[1];
         if (nr == 464 && fl) return -EINVAL;
     }
-    if (!p) return -EFAULT;
-    fdform = !*p;
-    if (fdform) { if (!(af & 0x1000)) return -ENOENT; }
-    else { long e = xat_path((long) dfd, p, follow, xp, sizeof xp); if (e) return e; }
+    if (!p && !(af & 0x1000)) return -EFAULT;                                        /* NULL is an empty path with AT_EMPTY_PATH (getname_maybe_null) */
+    fdform = !p || !*p;
+    if (fdform) {
+        if (!(af & 0x1000)) return -ENOENT;
+        if ((int) dfd == AT_FDCWD && nr <= 464) { p = "."; fdform = 0; follow = 1; }   /* set / get act on the cwd; list / remove need a real fd (EBADF) */
+    }
+    if (!fdform && p[0] != '/' && (int) dfd != AT_FDCWD && host_fcntl((int) dfd, F_GETFD, 0) < 0) return -EBADF;     /* a relative path needs a dirfd that exists */
+    if (!fdform) { long e = xat_path((long) dfd, p, follow, xp, sizeof xp); if (e) return e; }
     u64 first = fdform ? dfd : (u64) (uintptr_t) xp;
     switch (nr) {
     case 463: *n = fdform ? 190 : follow ? 188 : 189; *a0 = first; *a1 = name; *a2 = v; *a3 = sz; *a4 = fl; break;
@@ -302,6 +306,8 @@ static long gsys_raw(CPU*c, int*noset) {
     u64 n = c->r[RAX], a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], a3 = c->r[10], a4 = c->r[8], a5 = c->r[9];
     long r, nr;
     if (n == 468 || n == 469) return fileattr_sys(c, n, a0, a1, a2, a3, a4);                              /* file_getattr / file_setattr: via FS_IOC_FSGETXATTR */
+    if (n == 292 && ((a2 & ~02000000ULL) || (u32) a0 == (u32) a1)) return -EINVAL;                     /* dup3: only O_CLOEXEC, and two different fds */
+    if ((n == 2 || n == 257 || n == 437) && open7(c, n, a0, a1, a2, a3, &r)) return r;                    /* the open flags of Linux 7.x (open7.inc.h) */
     if (n >= 463 && n <= 466) { long xe = xattrat_map(&n, &a0, &a1, &a2, &a3, &a4, a5); if (xe) return xe; }      /* *xattrat: the call it stands for, from here on */
     if (core_policy(n, a0, a1, a2, a3, a4, &r)) return r;     /* the one refusal table (src/proot/deny.inc.h), with or without a rootfs */
     if (fence_call(n, a0, a1, a2, a3, &r)) return r;      /* only processes of the guest's own tree; mq names per rootfs (src/proot/pidfence.inc.h) */

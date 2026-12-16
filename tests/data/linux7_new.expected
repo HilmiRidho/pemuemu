@@ -1,0 +1,10 @@
+regular file: 0
+flags kept: 0
+regular on a dir: errno 134
+regular on a fifo: errno 134
+regular with O_DIRECTORY: errno 22
+regular creates: 0
+unknown flag: errno 22
+empty path: 0
+openat empty path: 0
+empty path, no flag: errno 2
