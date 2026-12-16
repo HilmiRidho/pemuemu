@@ -166,5 +166,6 @@ static unsigned long long jdyn[512], jst_dyn;
 static unsigned long long jdynv[1 << 18];                         /* statistics: the same, by variant (see jfb_key) */
 static unsigned jfbv[1 << 18];                     /* statistics: interpreter fallbacks EXECUTED, by opcode (jfbh below counts translated sites) */
 static unsigned long long jdyn3[512]; static unsigned jfb3[512];  /* statistics: third opcode byte of 0F 38 xx (0..255) and 0F 3A xx (256..511): executed fallbacks / translated sites */
+static unsigned long long jdynx[1 << 13]; static unsigned jfbx[1 << 13];  /* statistics: VEX (C4 / C5) fallbacks, by jfb_idxv: executed / translated sites */
 static unsigned jfbh[512], jst_fb;                               /* statistics: interpreter fallbacks by opcode (0x100 + x for 0F xx) */
 

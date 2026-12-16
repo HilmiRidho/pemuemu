@@ -144,6 +144,8 @@ static void m_ld(int sz, int sgn, int sf, int rt, int rn, int off) {      /* gue
     a_ldst_s(size, opc, rt, rn, off); a_dmb_ld();
 }
 #define OFF_X(n) ((u32) offsetof(CPU, x) + 16u * (u32)(n))
+#define OFF_YH(n) ((u32) offsetof(CPU, yh) + 16u * (u32)(n))                      /* upper 128 bits of ymm n (AVX) */
+_Static_assert(offsetof(CPU, yh) + 16 * 16 <= 32760, "the JIT reaches yh with scaled immediates (ldr q: 65520, str x: 32760)");
 static void q_ldc(int vt, u32 off) { E(0x3DC00000u | ((off >> 4) & 0xfff) << 10 | (u32) RCPU << 5 | (u32) vt); }       /* ldr qt, [cpu, #off] */
 static void q_stc(int vt, u32 off) { E(0x3D800000u | ((off >> 4) & 0xfff) << 10 | (u32) RCPU << 5 | (u32) vt); }       /* str qt, [cpu, #off] */
 static void q_ldm(int vt, int rn, int off) { E(0x3CC00000u | ((u32) off & 0x1ff) << 12 | (u32) rn << 5 | (u32) vt); a_dmb_ld(); }  /* ldur qt, [rn, #off] */

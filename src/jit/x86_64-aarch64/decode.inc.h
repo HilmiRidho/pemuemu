@@ -2,9 +2,15 @@
 /* ------------------------------------------------------------ decoder (static, no guest state) */
 enum { OT_NONE, OT_REG, OT_MEM, OT_IMM };
 enum { JO_FB, JO_FBT, JO_NOP, JO_MOV, JO_MOVX, JO_LEA, JO_PUSH, JO_POP, JO_ALU, JO_NOT, JO_NEG, JO_SHIFT, JO_IMUL,
-       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_MOVFS, JO_MOVTS, JO_PUSHSR, JO_POPSR, JO_CX, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_FLAGOP, JO_PUSHA, JO_SMALL32, JO_JRCXZ, JO_IRET };
+       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_MOVFS, JO_MOVTS, JO_PUSHSR, JO_POPSR, JO_CX, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_VX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_FLAGOP, JO_PUSHA, JO_SMALL32, JO_JRCXZ, JO_IRET };
 /* JO_VEX kinds (JI.t): the BMI1 / BMI2 general-register instructions behind a C4 prefix. The ones that write flags come first. */
 enum { VX_ANDN, VX_BLSR, VX_BLSMSK, VX_BLSI, VX_BZHI, VX_SHLX, VX_SARX, VX_SHRX, VX_RORX, VX_MULX, VX_PDEP, VX_PEXT };
+/* JO_VX kinds (JI.t): VEX-encoded (AVX / AVX2) vector instructions of map 0F, 128 and 256 bits wide. JI.hq = VEX.L, JI.hoff = vvvv (the first source), JI.ar = ModRM.reg,
+ * JI.br / bt = ModRM.rm (register or memory). A 128-bit form clears the upper half of the destination (CPU.yh), a 256-bit one works on both halves (each is a NEON op). */
+enum { VXK_LOG, VXK_V3, VXK_FP, VXK_MOVLD, VXK_MOVST, VXK_ZUPPER, VXK_MSK, VXK_SMOV, VXK_SFP, VXK_FMA, VXK_MOVD, VXK_MOVDST, VXK_MOVQ, VXK_MOVQST, VXK_SCVTI, VXK_SCVTF, VXK_CVTT, VXK_COMIS, VXK_MXCSR,
+       VXK_BCAST, VXK_DDUP, VXK_SHUFD, VXK_SHI, VXK_PACK, VXK_PABS, VXK_PSHUFB, VXK_ALIGNR, VXK_P2X, VXK_INS128, VXK_EXT128, VXK_PERMQ, VXK_BLENDV, VXK_BLEND, VXK_CMP, VXK_PMM };
+/* the kinds that are floating point (JOPT_FP) */
+static int jvx_fp(int t) { return t == VXK_FP || t == VXK_SFP || t == VXK_FMA || t == VXK_PMM || t == VXK_SMOV || t == VXK_SCVTI || t == VXK_SCVTF || t == VXK_CMP; }
 typedef struct {
     u64 ip, imm, target; s64 disp;
     u8 len, op, sz, sz2, t, fr, fw, at, bt, ar, br, rex, lva, lvb, scale, seg, sx, cnt, nost, incdec, mmx, lk, a32, hoff, hq;
@@ -171,9 +177,11 @@ static int jfb_bydesign(const u8 *q) {
 /* Instructions that the interpreter runs through one of its class entry points (sse, sse38 / mmx38, x87, fxsave and friends). JO_HCI calls that entry directly
  * with the prefixes already decoded (jh_hci): same code, same results, but no generic decode and, for register forms that touch no general register, no spill
  * of the pinned registers. Returns the class (0 0F xx SSE/MMX, 1 0F 38, 2 0F 3A, 3 x87, 4 0F AE) or -1. p = the opcode byte (after prefixes and REX). */
+static int jvx_hok(const u8 *q);
 static int jhc_class(const u8 *p) {
     u8 op = *p;
     if (op >= 0xD8 && op <= 0xDF) return 3;
+    if (op == 0xC4 || op == 0xC5) return !g_j32 && jvx_hok(p) ? 5 : -1;      /* VEX (AVX / AVX2 / FMA / F16C): vex_avx() of the interpreter, called from the translated code */
     if (op != 0x0F) return -1;
     u8 o = p[1];
     if (o == 0x38) return 1;
@@ -181,6 +189,24 @@ static int jhc_class(const u8 *p) {
     if (o == 0xAE) return 4;
     if (o == 0xC3) return -1;                                    /* movnti: an explicit case of the interpreter, not part of sse() */
     return jsse_ok(o) ? 0 : -1;
+}
+/* VEX (q = the C4 / C5 byte) that jh_hci can run through vex_avx(): every map 1-3 instruction except the BMI general-register forms (those are translated, or stay with the interpreter) */
+static int jvx_hok(const u8 *q) {
+    int two = q[0] == 0xC5, map = two ? 1 : (q[1] & 31), o = two ? q[2] : q[3];
+    if (map < 1 || map > 3) return 0;
+    if (!two && !(q[2] & 4) && ((map == 2 && (o == 0xF2 || o == 0xF3 || o == 0xF5 || o == 0xF6 || o == 0xF7)) || (map == 3 && o == 0xF0))) return 0;
+    return 1;
+}
+/* does the VEX instruction at q read or write a general register or memory (then the pinned registers must be in the CPU struct for the call)? */
+static int jvx_needs(const u8 *q) {
+    int two = q[0] == 0xC5, map = two ? 1 : (q[1] & 31), o = two ? q[2] : q[3], pp = (two ? q[1] : q[2]) & 3;
+    if (map == 1 && o == 0x77) return 0;                                       /* vzeroupper / vzeroall: no modrm */
+    if (((two ? q[3] : q[4]) >> 6) != 3) return 1;                              /* a memory operand */
+    switch (map) {
+    case 1: return o == 0x2A || o == 0x2C || o == 0x2D || o == 0x50 || o == 0xC4 || o == 0xC5 || o == 0xD7 || (pp == 1 && (o == 0x6E || o == 0x7E));
+    case 3: return (o >= 0x14 && o <= 0x17) || (o >= 0x20 && o <= 0x22) || (o >= 0x60 && o <= 0x63);
+    default: return 0;
+    }
 }
 /* x87 register forms that only move values between the stack registers and so need no arithmetic: JO_HCI emits them inline (with the helper behind it for every case that is not plain:
  * a pending exception, an empty source, a full destination). 1 fld st(i), 2 fxch st(i), 3 fld1, 4 fldz, 5 fst st(i), 6 fstp st(i); 0 = none. op = the opcode byte, mb = the modrm byte. */
@@ -224,6 +250,156 @@ static int jsse38(JI *j, u8 o3, int ismem) {
     return 0;
 }
 
+/* VEX prefix (C5 / C4, p = the byte after it), 64-bit code. Translated forms (everything else, and every form the translator does not model, returns 0: the helper
+ * vex_avx() runs it, see jvx_hok): maps 0F, 0F38, 0F3A: moves, logic, integer add / sub / compare / min / max / unpack / pack / saturating / average / mullw / shifts by an immediate,
+ * pshufb, pshufd, palignr, packed and scalar float arithmetic, FMA, vcmpps/pd/ss/sd, vcomis*, cvtsi2s*, cvtt s*2si, cvt ss<->sd, vmovd / vmovq, broadcasts, vperm2x128,
+ * vinsert / vextract 128, vpermq / vpermpd, blends, vpmovmskb, vzeroupper / vzeroall, vldmxcsr / vstmxcsr. Fills j (without len). */
+static int jdec_vx(JI *j, const u8 **pq, int two) {
+    const u8 *p = *pq; int R, X = 0, B = 0, map, vv, L, pp, W = 0;
+    if (two) { u8 b1 = *p++; R = !(b1 & 0x80); map = 1; vv = (~b1 >> 3) & 15; L = (b1 >> 2) & 1; pp = b1 & 3; }
+    else { u8 b1 = p[0], b2 = p[1]; p += 2; R = !(b1 & 0x80); X = !(b1 & 0x40); B = !(b1 & 0x20); map = b1 & 31; W = b2 >> 7; vv = (~b2 >> 3) & 15; L = (b2 >> 2) & 1; pp = b2 & 3; }
+    if (map < 1 || map > 3) return 0;
+    u8 o = *p++; int t = -1, sz = 0, sz2 = 0, nds = 1, nimm = 0, shape = 0, scalar = 0, special = 0;   /* shape 0: reg = dst, vvvv = src1, rm = src2; 1: rm = dst, reg = src; 2: vvvv = dst, rm = src (shifts by an immediate) */
+    if (map == 1) {
+        if (pp <= 1) switch (o) {                                                              /* pp 0: ps, 1: pd / integer */
+        case 0x54: case 0x55: case 0x56: case 0x57: t = VXK_LOG; sz = o == 0x57 ? 0 : o == 0x56 ? 1 : 2; sz2 = o == 0x55; if (o == 0x55) sz = 3; break;
+        case 0x58: case 0x59: case 0x5C: case 0x5E: t = VXK_FP; sz = o == 0x58 ? 0 : o == 0x59 ? 1 : o == 0x5C ? 2 : 3; sz2 = pp ? 8 : 4; break;
+        case 0x51: t = VXK_FP; sz = 4; sz2 = pp ? 8 : 4; nds = 0; break;
+        case 0x5D: case 0x5F: t = VXK_PMM; sz = o == 0x5F; sz2 = pp ? 8 : 4; break;
+        case 0x10: case 0x28: t = VXK_MOVLD; nds = 0; break;
+        case 0x11: case 0x29: case 0x2B: t = VXK_MOVST; nds = 0; shape = 1; break;
+        case 0x14: case 0x15: t = VXK_V3; sz2 = o == 0x14 ? 14 : 15; sz = pp ? 3 : 2; break;
+        case 0xC2: t = VXK_CMP; sz2 = pp ? 8 : 4; nimm = 1; break;
+        case 0x2E: case 0x2F: if (L || vv || !(g_jopt & JOPT_FCMP)) return 0; t = VXK_COMIS; sz2 = pp ? 8 : 4; nds = 0; special = 1; break;
+        case 0x77: if (pp == 0) { j->op = JO_VX; j->t = VXK_ZUPPER; j->sz2 = (u8) L; *pq = p; return 1; } break;
+        case 0xAE: if (pp == 0) { t = VXK_MXCSR; nds = 0; special = 1; } break;
+        default: break;
+        }
+        if (t < 0 && pp == 1) switch (o) {
+        case 0xEF: case 0xEB: case 0xDB: case 0xDF: t = VXK_LOG; sz = o == 0xEF ? 0 : o == 0xEB ? 1 : o == 0xDB ? 2 : 3; sz2 = o == 0xDF; break;
+        case 0xFC: case 0xFD: case 0xFE: case 0xD4: t = VXK_V3; sz2 = 0; sz = o == 0xD4 ? 3 : o - 0xFC; break;
+        case 0xF8: case 0xF9: case 0xFA: case 0xFB: t = VXK_V3; sz2 = 1; sz = o - 0xF8; break;
+        case 0x74: case 0x75: case 0x76: t = VXK_V3; sz2 = 2; sz = o - 0x74; break;
+        case 0x64: case 0x65: case 0x66: t = VXK_V3; sz2 = 7; sz = o - 0x64; break;
+        case 0xDA: t = VXK_V3; sz2 = 3; sz = 0; break;                                                 /* pminub */
+        case 0xDE: t = VXK_V3; sz2 = 4; sz = 0; break;                                                 /* pmaxub */
+        case 0xEA: t = VXK_V3; sz2 = 5; sz = 1; break;                                                 /* pminsw */
+        case 0xEE: t = VXK_V3; sz2 = 6; sz = 1; break;                                                 /* pmaxsw */
+        case 0x60: case 0x61: case 0x62: t = VXK_V3; sz2 = 14; sz = o - 0x60; break;                   /* punpckl* */
+        case 0x6C: t = VXK_V3; sz2 = 14; sz = 3; break;
+        case 0x68: case 0x69: case 0x6A: t = VXK_V3; sz2 = 15; sz = o - 0x68; break;                   /* punpckh* */
+        case 0x6D: t = VXK_V3; sz2 = 15; sz = 3; break;
+        case 0xD8: case 0xD9: t = VXK_V3; sz2 = 10; sz = o - 0xD8; break;                              /* psubusb / w */
+        case 0xDC: case 0xDD: t = VXK_V3; sz2 = 8; sz = o - 0xDC; break;                               /* paddusb / w */
+        case 0xE8: case 0xE9: t = VXK_V3; sz2 = 11; sz = o - 0xE8; break;                              /* psubsb / w */
+        case 0xEC: case 0xED: t = VXK_V3; sz2 = 9; sz = o - 0xEC; break;                               /* paddsb / w */
+        case 0xE0: case 0xE3: t = VXK_V3; sz2 = 12; sz = o == 0xE0 ? 0 : 1; break;                     /* pavgb / w */
+        case 0xD5: t = VXK_V3; sz2 = 13; sz = 1; break;                                                /* pmullw */
+        case 0x63: case 0x67: case 0x6B: t = VXK_PACK; sz = o == 0x6B; sz2 = o != 0x67; break;         /* packsswb / packuswb / packssdw: sz2 1 = signed */
+        case 0xD7: t = VXK_MSK; nds = 0; break;
+        case 0x6F: t = VXK_MOVLD; nds = 0; break;
+        case 0x7F: case 0xE7: t = VXK_MOVST; nds = 0; shape = 1; break;
+        case 0x70: t = VXK_SHUFD; nds = 0; nimm = 1; break;
+        case 0x71: case 0x72: case 0x73: t = VXK_SHI; shape = 2; nimm = 1; sz = o == 0x71 ? 16 : o == 0x72 ? 32 : 64; break;
+        case 0x6E: if (L || vv) return 0; t = VXK_MOVD; sz = W ? 8 : 4; nds = 0; special = 1; break;
+        case 0x7E: if (L || vv) return 0; t = VXK_MOVDST; sz = W ? 8 : 4; nds = 0; special = 1; break;
+        case 0xD6: if (L || vv) return 0; t = VXK_MOVQST; nds = 0; special = 1; break;
+        default: break;
+        }
+        if (t < 0 && (pp == 2 || pp == 3)) {                                                              /* F3: ss, F2: sd */
+            int dbl = pp == 3; scalar = 1;
+            switch (o) {
+            case 0x10: case 0x11: t = VXK_SMOV; sz2 = dbl ? 8 : 4; nds = 0; special = 1; break;       /* the register form has vvvv: checked below */
+            case 0x51: t = VXK_SFP; sz = 4; sz2 = dbl ? 8 : 4; break;
+            case 0x58: t = VXK_SFP; sz = 0; sz2 = dbl ? 8 : 4; break;
+            case 0x59: t = VXK_SFP; sz = 1; sz2 = dbl ? 8 : 4; break;
+            case 0x5C: t = VXK_SFP; sz = 2; sz2 = dbl ? 8 : 4; break;
+            case 0x5E: t = VXK_SFP; sz = 3; sz2 = dbl ? 8 : 4; break;
+            case 0x5D: t = VXK_SFP; sz = 5; sz2 = dbl ? 8 : 4; break;
+            case 0x5F: t = VXK_SFP; sz = 6; sz2 = dbl ? 8 : 4; break;
+            case 0xC2: t = VXK_CMP; sz = 1; sz2 = dbl ? 8 : 4; nimm = 1; break;
+            case 0x5A: t = VXK_SCVTF; sz2 = dbl ? 8 : 4; break;                                         /* source element size */
+            case 0x2A: t = VXK_SCVTI; sz2 = dbl ? 8 : 4; sz = W ? 8 : 4; break;
+            case 0x2C: if (L || vv || !(g_jopt & JOPT_ARITH)) return 0; t = VXK_CVTT; sz2 = dbl ? 8 : 4; sz = W ? 8 : 4; nds = 0; special = 1; break;
+            case 0x7E: if (pp == 2) { if (L || vv) return 0; t = VXK_MOVQ; nds = 0; special = 1; } else t = -1; break;
+            case 0x6F: if (pp == 2) { t = VXK_MOVLD; nds = 0; scalar = 0; } else t = -1; break;
+            case 0x7F: if (pp == 2) { t = VXK_MOVST; nds = 0; shape = 1; scalar = 0; } else t = -1; break;
+            case 0x12: if (pp == 3) { t = VXK_DDUP; nds = 0; scalar = 0; } else t = -1; break;
+            default: break;
+            }
+        }
+    } else if (map == 2 && pp == 1) {
+        static const struct { u8 o, t, sz; } mm[] = {                                                   /* pmins* pminu* pmaxs* pmaxu*, pcmpeqq, pcmpgtq, pmulld */
+            { 0x38, 5, 0 }, { 0x39, 5, 2 }, { 0x3A, 3, 1 }, { 0x3B, 3, 2 }, { 0x3C, 6, 0 }, { 0x3D, 6, 2 }, { 0x3E, 4, 1 }, { 0x3F, 4, 2 },
+            { 0x29, 2, 3 }, { 0x37, 7, 3 }, { 0x40, 13, 2 } };
+        for (unsigned k = 0; k < sizeof mm / sizeof mm[0]; k++) if (mm[k].o == o) { t = VXK_V3; sz2 = mm[k].t; sz = mm[k].sz; }
+        if (t < 0 && o == 0x00) t = VXK_PSHUFB;
+        else if (t < 0 && o == 0x2B) { t = VXK_PACK; sz = 1; sz2 = 0; }
+        else if (t < 0 && o >= 0x1C && o <= 0x1E) { t = VXK_PABS; sz = o - 0x1C; nds = 0; }
+        else if (t < 0 && (o == 0x78 || o == 0x79 || o == 0x58 || o == 0x59 || o == 0x18 || o == 0x19)) {
+            if (o == 0x19 && !L) return 0;
+            t = VXK_BCAST; sz = o == 0x78 ? 1 : o == 0x79 ? 2 : (o == 0x58 || o == 0x18) ? 4 : 8; nds = 0; special = 1;
+        } else if (t < 0 && o >= 0x98 && o <= 0xBF && (o & 0x0F) >= 8 && (o >> 4) >= 9) {                       /* FMA: 98..9F, A8..AF, B8..BF */
+            int lo = o & 15; t = VXK_FMA; sz = (o >> 4) == 9 ? 0 : (o >> 4) == 0xA ? 1 : 2; sz2 = W ? 8 : 4;
+            j->imm = (u64)((lo & 1) | (((lo - 8) >> 1) << 1));                                                   /* bit 0: scalar, bits 1-2: 0 madd, 1 msub, 2 nmadd, 3 nmsub */
+            scalar = lo & 1;
+        }
+    } else if (map == 3 && pp == 1) {
+        switch (o) {
+        case 0x0F: t = VXK_ALIGNR; nimm = 1; break;
+        case 0x06: case 0x46: if (!L) return 0; t = VXK_P2X; nimm = 1; break;
+        case 0x18: case 0x38: if (!L) return 0; t = VXK_INS128; nimm = 1; break;
+        case 0x19: case 0x39: if (!L) return 0; t = VXK_EXT128; nimm = 1; nds = 0; shape = 1; break;
+        case 0x00: case 0x01: if (!L || !W) return 0; t = VXK_PERMQ; sz2 = o; nimm = 1; nds = 0; break;
+        case 0x4A: case 0x4B: case 0x4C: t = VXK_BLENDV; sz = o == 0x4A ? 2 : o == 0x4B ? 3 : 0; nimm = 1; break;
+        case 0x02: case 0x0C: t = VXK_BLEND; sz = 2; nimm = 1; break;
+        case 0x0D: t = VXK_BLEND; sz = 3; nimm = 1; break;
+        case 0x04: t = VXK_SHUFD; nds = 0; nimm = 1; sz2 = 0; break;                                      /* vpermilps imm */
+        case 0x05: t = VXK_SHUFD; nds = 0; nimm = 1; sz2 = 1; break;                                      /* vpermilpd imm */
+        default: break;
+        }
+    }
+    if (t < 0) return 0;
+    if (scalar && L) return 0;
+    if (!nds && vv != 0 && t != VXK_SMOV) return 0;                                                    /* vvvv must be 1111 (read back as 0 after inversion) */
+    j->rex = (u8)(0x40 | R << 2 | X << 1 | B);
+    JM m; jmodrm(&p, j, &m, nimm);
+    j->op = JO_VX; j->t = (u8) t; j->sz = (u8) sz; j->sz2 = (u8) sz2; j->hq = (u8) L; j->hoff = (u8) vv;
+    if (nimm) j->imm = *p++;
+    if (t == VXK_FMA) { int lo = o & 15; j->imm = (u64)((lo & 1) | (((lo - 8) >> 1) << 1)); }
+    if (t == VXK_MSK && m.ismem) return 0;
+    if (t == VXK_COMIS) { j->op = JO_FCMP; j->t = 0; j->sz = 0; j->sz2 = (u8) sz2; j->fw = 1; j->at = OT_REG; j->ar = (u8) m.reg; j->bt = m.ismem ? OT_MEM : OT_REG; j->br = (u8) m.rm; *pq = p; return 1; }
+    if (t == VXK_CVTT) { j->op = JO_CVTTF2SI; j->t = 0; j->sz2 = (u8) sz2; j->sz = (u8) sz; j->at = OT_REG; j->ar = (u8) m.reg; j->bt = m.ismem ? OT_MEM : OT_REG; j->br = (u8) m.rm; *pq = p; return 1; }
+    if (t == VXK_MXCSR) {
+        int ext = m.reg & 7; if (!(g_jopt & JOPT_X87) || (ext != 2 && ext != 3) || !m.ismem) return 0;
+        j->op = JO_FCW; j->t = (u8)(2 + (ext == 3)); j->at = OT_MEM; j->ar = (u8) m.rm; *pq = p; return 1;
+    }
+    if (t == VXK_SMOV) {                                                                                 /* sz: 0 = load, 1 = register merge, 2 = store */
+        int st = o == 0x11;
+        if (m.ismem) { if (vv) return 0; j->sz = st ? 2 : 0; }
+        else j->sz = 1;
+        if (st && m.ismem) { j->at = OT_MEM; j->ar = (u8) m.rm; j->bt = OT_REG; j->br = (u8) m.reg; }
+        else if (st) { j->at = OT_REG; j->ar = (u8) m.rm; j->bt = OT_REG; j->br = (u8) m.reg; }                 /* vmovsd xmm1(rm), xmm2(vvvv), xmm3(reg) */
+        else { j->at = OT_REG; j->ar = (u8) m.reg; j->bt = m.ismem ? OT_MEM : OT_REG; j->br = (u8) m.rm; }
+        *pq = p; return 1;
+    }
+    if (t == VXK_MOVDST || t == VXK_MOVQST) {                                                             /* xmm (reg) -> r/m */
+        if (t == VXK_MOVQST && !m.ismem) return 0;
+        j->at = m.ismem ? OT_MEM : OT_REG; j->ar = (u8) m.rm; j->bt = OT_REG; j->br = (u8) m.reg; *pq = p; return 1;
+    }
+    if (shape == 1) { j->at = m.ismem ? OT_MEM : OT_REG; j->ar = (u8) m.rm; j->bt = OT_REG; j->br = (u8) m.reg; }                 /* r/m = destination, reg = source */
+    else if (shape == 2) {                                                                              /* shifts by an immediate: reg = the operation, vvvv = destination */
+        int ext = m.reg & 7;
+        if (m.ismem) return 0;
+        if (o == 0x73) { if (ext == 2 || ext == 6) j->sz = 64; else if (ext == 3 || ext == 7) j->sz = 0; else return 0; }
+        else if (ext != 2 && ext != 4 && ext != 6) return 0;
+        j->sz2 = (u8) ext; j->at = OT_REG; j->ar = (u8) vv; j->bt = OT_REG; j->br = (u8) m.rm;
+    }
+    else { j->at = OT_REG; j->ar = (u8) m.reg; j->bt = m.ismem ? OT_MEM : OT_REG; j->br = (u8) m.rm; }
+    if (t == VXK_BLENDV) j->cnt = (u8)(j->imm >> 4);
+    *pq = p; return 1;
+}
+
 /* Decode one instruction. Returns 0 if its length is unknown (the translator ends the block before it). */
 static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
     memset(j, 0, sizeof *j);
@@ -245,10 +421,10 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
     j->ip = ip; j->rex = (u8) rex; j->seg = (u8) seg;
 #define FB() do { int nt_, tm_; const u8 *e_ = jfb_end(op0, p66, w, &nt_, &tm_); if (!e_ || e_ - s > 15) return 0; \
                   j->len = (u8)(e_ - s); j->op = tm_ ? JO_FBT : JO_FB; j->fr = j->fw = !nt_; \
-                  if (j->op == JO_FB && (g_jopt & JOPT_HC)) { int cl_ = jhc_class(op0); if (cl_ >= 0) {       /* a class entry of the interpreter: JO_HCI */ \
+                  if (j->op == JO_FB && (g_jopt & JOPT_HC)) { int cl_ = jhc_class(op0); if (cl_ == 5 && (p66 || pf3 || pf2 || lock || rex)) cl_ = -1; if (cl_ >= 0) {       /* a class entry of the interpreter: JO_HCI */ \
                       j->op = JO_HCI; j->t = (u8) cl_; j->sz2 = (u8)(p66 | pf3 << 1 | pf2 << 2 | a32 << 3 | lock << 4); \
-                      j->hoff = (u8)(op0 - s) + (cl_ == 3 ? 1 : cl_ == 1 || cl_ == 2 ? 3 : 2); j->imm = op0[cl_ == 3 ? 0 : cl_ == 1 || cl_ == 2 ? 2 : 1]; \
-                      j->hq = (u8) jhc_needs(op0, cl_, s + j->hoff); \
+                      j->hoff = (u8)(op0 - s) + (cl_ == 5 || cl_ == 3 ? 1 : cl_ == 1 || cl_ == 2 ? 3 : 2); j->imm = op0[cl_ == 5 || cl_ == 3 ? 0 : cl_ == 1 || cl_ == 2 ? 2 : 1]; \
+                      j->hq = (u8) (cl_ == 5 ? jvx_needs(op0) : jhc_needs(op0, cl_, s + j->hoff)); \
                       if (cl_ == 3 && (g_jopt & JOPT_X87)) { j->fx = (u8) jfx_kind(op0[0], s[j->hoff]); j->fxi = s[j->hoff] & 7; } } } \
                   return 1; } while (0)
 #define BADM(m) (lock || (a32 && (m).ismem))
@@ -390,7 +566,16 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
         if (j->sz == 1) j->imm = (u8) *p++; else IMMZ(j->imm);
         break; }
     case 0xC9: if (m32 && p66) FB(); j->op = JO_LEAVE; break;
-    case 0xC4: {                                                                                           /* three-byte VEX: BMI1 / BMI2 (map 0F38: andn F2, bls* F3, bzhi / pdep / pext F5, mulx F6, shlx / sarx / shrx F7; map 0F3A: rorx F0); bextr and the rest stay with the interpreter */
+    case 0xC5: {
+        if (m32 || rex || p66 || pf3 || pf2 || lock || a32 || !(g_jopt & JOPT_MISC)) FB();
+        const u8 *q = p; JI sv = *j; if (!jdec_vx(j, &q, 1) || (j->op == JO_VX && jvx_fp(j->t) && !(g_jopt & JOPT_FP))) { *j = sv; FB(); }
+        p = q; break; }
+    case 0xC4: {
+        if (!(m32 || rex || p66 || pf3 || pf2 || lock || a32 || !(g_jopt & JOPT_MISC))) {         /* AVX / AVX2 forms of map 0F; BMI (maps 2, 3) below */
+            const u8 *q = p; JI sv = *j;
+            if (jdec_vx(j, &q, 0) && !(j->op == JO_VX && jvx_fp(j->t) && !(g_jopt & JOPT_FP))) { p = q; break; }
+            *j = sv;
+        }                                                                                           /* three-byte VEX: BMI1 / BMI2 (map 0F38: andn F2, bls* F3, bzhi / pdep / pext F5, mulx F6, shlx / sarx / shrx F7; map 0F3A: rorx F0); bextr and the rest stay with the interpreter */
         if (m32 || rex || p66 || pf3 || pf2 || lock || !(g_jopt & JOPT_MISC)) FB();                      /* (i386: BMI code is rare, and C4 may be les) */
         u8 b1 = p[0], b2 = p[1], o3 = p[2]; int map = b1 & 31, pp = b2 & 3, vw = b2 >> 7, k = -1;
         if ((b2 & 4) || (map != 2 && map != 3)) FB();

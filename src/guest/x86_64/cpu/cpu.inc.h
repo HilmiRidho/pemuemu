@@ -15,7 +15,7 @@
  * with an x87 subset (all of D8-DF, precision control, tag word; no exception flags / unmasked exceptions). cpuid reports only
  * what is implemented: every instruction of an advertised feature must exist, because glibc picks its code paths from it.
  * Threads (CLONE_THREAD) are supported: each guest thread runs on its own host pthread with its own CPU state.
- * AVX/AVX2/FMA/F16C/XSAVE: implemented in avx.inc.h (interpreter), advertised only with PEMU_AVX=1. NOT supported: AVX-512, x87 exception flags and unmasked x87 exceptions.
+ * AVX/AVX2/FMA/F16C/XSAVE: implemented in avx.inc.h (interpreter) and, for the common forms, in the JIT; always advertised by cpuid. NOT supported: AVX-512, x87 exception flags and unmasked x87 exceptions.
  * 32-bit (i386) code: interpreter only, partial (docs/COMPAT32.md).
  *
  * JIT (aarch64 hosts): guest basic blocks are translated to AArch64 code (see the "JIT" section below). Anything the
@@ -113,9 +113,6 @@ typedef struct {
 static CPU cpu;
 static __thread CPU *g_cur = &cpu;        /* CPU of the calling host thread (one host thread per guest thread) */
 #include "../../../../host/host.h"   /* every call that leaves the emulator for the host kernel (see there) */
-/* AVX is advertised by cpuid (and /proc/cpuinfo) only with PEMU_AVX=1: glibc then picks AVX2 string functions, slower here than its SSE2 ones. The instructions work either way. */
-static int g_avx_state = -1;
-static int pemu_avx(void) { int v = g_avx_state; if (v < 0) { const char *e = getenv("PEMU_AVX"); v = e && *e && *e != '0'; g_avx_state = v; } return v; }
 static int g_trace;                        /* diagnostics: the interpreter keeps a ring of the last instruction addresses (g_ring); the OS layer sets it (-strace) and prints the system call trace */
 #ifdef HAVE_JIT
 static volatile int g_jit_on;                 /* JIT active */
@@ -141,8 +138,8 @@ static void jcache_flush(void);
  * the feature bits below go beyond what that silicon had (no real CPU has SSE4.2 + AES + BMI2 and no AVX), because pemu implements them.
  * cpuid() and /proc/cpuinfo both take their feature lists from the macros below, so they cannot disagree. */
 #define PEMU_CPUID1_ECX     ((1u << 0) | (1u << 1) | (1u << 9) | (1u << 13) | (1u << 19) | (1u << 20) | (1u << 22) | (1u << 23) | (1u << 25) | (1u << 30))
-                            /* SSE3 PCLMULQDQ SSSE3 CX16 SSE4.1 SSE4.2 MOVBE POPCNT AES RDRAND; no XSAVE / OSXSAVE / AVX / F16C / FMA */
-#define PEMU_CPUID7_EBX     ((1u << 0) | (1u << 3) | (1u << 8) | (1u << 18) | (1u << 19) | (1u << 29))   /* cpuid(7, 0).EBX: FSGSBASE BMI1 BMI2 RDSEED ADX SHA; no AVX2 / ERMS */
+                            /* SSE3 PCLMULQDQ SSSE3 CX16 SSE4.1 SSE4.2 MOVBE POPCNT AES RDRAND; plus FMA XSAVE OSXSAVE AVX F16C, added in cpuid() */
+#define PEMU_CPUID7_EBX     ((1u << 0) | (1u << 3) | (1u << 8) | (1u << 18) | (1u << 19) | (1u << 29))   /* cpuid(7, 0).EBX: FSGSBASE BMI1 BMI2 RDSEED ADX SHA; AVX2 is added in cpuid(); no ERMS */
 #define PEMU_CPUID7_ECX     (1u << 22)                                            /* cpuid(7, 0).ECX: RDPID */
 #define PEMU_CPUID81_ECX    ((1u << 0) | (1u << 5))                                 /* cpuid(0x80000001).ECX: LAHF/SAHF in 64-bit mode, ABM (LZCNT) */
 #define PEMU_CPUINFO_FLAGS_B \

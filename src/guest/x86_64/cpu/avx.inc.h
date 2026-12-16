@@ -3,12 +3,12 @@
  * State: xmm0-15 are c->x[] as before; the upper 128 bits of ymm0-15 are c->yh[] (kept apart so the JIT, which only knows the xmm half, is unchanged: a legacy
  * SSE instruction leaves yh alone, exactly what the hardware does without the SSE/AVX transition penalty). A VEX.128 instruction writes yh[dst] = 0.
  *
- * How the instructions are executed (interpreter only; the JIT hands every VEX instruction to vex_avx() as an interpreter fallback, see jfb_end):
+ * How the instructions are executed (interpreter; the JIT translates the common forms itself and calls vex_avx() for the others from the translated block, see jdec_vx and JO_HCI class 5):
  *  - The VEX forms of the SSE .. SSE4.2 / AES / PCLMUL instructions (about 190 opcodes) are done by the legacy handlers sse() / sse38() of sse2.inc.h, mmx.inc.h and ssse3_sse4.inc.h:
  *    "vop dst, src1, src2" is "dst = src1; op dst, src2" on each 128-bit lane (vx_run).  Lane-crossing and AVX-only instructions (vperm*, vbroadcast*, vinsert/vextract,
  *    vgather*, vmaskmov*, vpsllv*, vtest*, vcvtph2ps / vcvtps2ph, FMA, vcmp with the 32 predicates, vblendv*, ...) are done here.
- *  - cpuid advertises AVX, AVX2, FMA, F16C, XSAVE, OSXSAVE only with PEMU_AVX=1 in the environment of pemu (pemu_avx()): glibc then selects its AVX2 string functions, which cost more
- *    in an interpreter than the SSE2 ones.  The instructions themselves always work, so code built with -mavx2 that never asks cpuid runs either way.
+ *  - cpuid always advertises AVX, AVX2, FMA, F16C, XSAVE, OSXSAVE (there is no switch); glibc therefore selects its AVX2 string functions, which the JIT translates
+ *    for the common VEX forms (jit decode: JO_VX), the rest calls this interpreter code through a helper.
  * Known differences: no #AC / #GP for misaligned vmovaps; MXCSR rounding modes and exception flags are not modelled (as for SSE); VSIB gathers work in 64-bit mode only.
  * Reference for the encodings and the lane rules: Intel SDM vol. 2 (VEX), QEMU target/i386/tcg (translate.c, ops_sse.h) as shipped in unicorn. */
 typedef struct { V lo, hi; } Y;
@@ -489,7 +489,7 @@ static int vex_avx(CPU*c, I*in, int two) {
 
 /* ------------------------------------------------------------ XSAVE / XRSTOR (x87, SSE, AVX components; standard and compacted formats) */
 #define XSAVE_AVX_OFF 576
-static inline u64 pemu_xcr0(void) { return pemu_avx() ? 7 : 3; }
+static inline u64 pemu_xcr0(void) { return 7; }
 static void xsave_do(CPU*c, u8*p, u64 rfbm, int compact) {
     rfbm &= pemu_xcr0();
     if (rfbm & 3) {

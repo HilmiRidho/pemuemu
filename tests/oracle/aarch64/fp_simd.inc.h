@@ -99,8 +99,8 @@ static int fp_insn(CPU*c, u32 i) {
     if ((i & 0xFF000000) == 0x1F000000) {                      /* FMADD family */
         int ra = (i >> 10) & 31, o1 = (i >> 21) & 1, o0 = (i >> 15) & 1;
         double a = fget(c, rn, type), b = fget(c, rm, type), d = fget(c, ra, type);
-        if (o1) a = -a;
-        if (o0) d = -d;
+        if (o1 ^ o0) a = -a;                                   /* FMSUB, FNMADD: the product is negated; FNMADD, FNMSUB: the addend */
+        if (o1) d = -d;
         double r = type == 0 ? (double) fmaf((float) a, (float) b, (float) d) : fma(a, b, d);
         fput(c, rd, type, r);
         return 0;
@@ -130,6 +130,58 @@ static int simd_insn(CPU*c, u32 i) {
             }
         }
         c->v[rd][0] = o[0]; c->v[rd][1] = o[1]; return 0;
+    }
+    if ((i & 0xBFA0FC00) == 0x0E20E400 || (i & 0xBFA0FC00) == 0x2E20E400 || (i & 0xBFA0FC00) == 0x2EA0E400) {   /* FCMEQ / FCMGE / FCMGT (vector, register): all ones or zero per lane */
+        int dbl = (i >> 22) & 1, kind = (i & 0xBFA0FC00) == 0x0E20E400 ? 0 : (i & 0xBFA0FC00) == 0x2E20E400 ? 1 : 2; u64 o[2] = {0, 0};
+        if (dbl && !q) return -1;
+        for (int k = 0; k < (dbl ? 2 : q ? 4 : 2); k++) {
+            double x, y;
+            if (dbl) { memcpy(&x, &c->v[rn][k], 8); memcpy(&y, &c->v[rm][k], 8); }
+            else { float fx, fy; u32 xs = ((u32 *) c->v[rn])[k], ys = ((u32 *) c->v[rm])[k]; memcpy(&fx, &xs, 4); memcpy(&fy, &ys, 4); x = fx; y = fy; }
+            int r = kind == 0 ? x == y : kind == 1 ? x >= y : x > y;
+            if (dbl) o[k] = r ? ~0ULL : 0; else if (r) o[k >> 1] |= 0xffffffffULL << (32 * (k & 1));
+        }
+        c->v[rd][0] = o[0]; c->v[rd][1] = o[1]; return 0;
+    }
+    if ((i & 0xBFA0FC00) == 0x0E20CC00 || (i & 0xBFA0FC00) == 0x0EA0CC00) {                       /* FMLA / FMLS (vector): d = d +- n * m, fused */
+        int dbl = (i >> 22) & 1, sub = (i >> 23) & 1; u64 o[2] = {c->v[rd][0], c->v[rd][1]};
+        if (dbl && !q) return -1;
+        for (int k = 0; k < (dbl ? 2 : q ? 4 : 2); k++) {
+            if (dbl) { double x, y, a; memcpy(&x, &c->v[rn][k], 8); memcpy(&y, &c->v[rm][k], 8); memcpy(&a, &c->v[rd][k], 8); if (sub) x = -x; double r = fma(x, y, a); memcpy(&o[k], &r, 8); }
+            else {
+                float x, y, a; u32 xs = ((u32 *) c->v[rn])[k], ys = ((u32 *) c->v[rm])[k], as = ((u32 *) c->v[rd])[k]; memcpy(&x, &xs, 4); memcpy(&y, &ys, 4); memcpy(&a, &as, 4);
+                if (sub) x = -x; float r = fmaf(x, y, a); u32 rs; memcpy(&rs, &r, 4);
+                if (k & 1) o[k >> 1] = (o[k >> 1] & 0xffffffffULL) | ((u64) rs << 32); else o[k >> 1] = (o[k >> 1] & ~0xffffffffULL) | rs;
+            }
+        }
+        c->v[rd][0] = o[0]; c->v[rd][1] = o[1]; if (!q) c->v[rd][1] = 0; return 0;
+    }
+    if ((i & 0xBFBFFC00) == 0x2EA0F800) {                      /* FNEG (vector) */
+        int dbl = (i >> 22) & 1;
+        if (dbl && !q) return -1;
+        u64 a = c->v[rn][0], b = c->v[rn][1];
+        if (dbl) { a ^= 1ULL << 63; b ^= 1ULL << 63; } else { a ^= 0x8000000080000000ULL; b ^= 0x8000000080000000ULL; }
+        c->v[rd][0] = a; c->v[rd][1] = q ? b : 0; return 0;
+    }
+    if ((i & 0xBFFFFC00) == 0x2E205800) { c->v[rd][1] = q ? ~c->v[rn][1] : 0; c->v[rd][0] = ~c->v[rn][0]; return 0; }      /* NOT / MVN */
+    if ((i & 0xBF3FFC00) == 0x0E20A800) {                      /* CMLT Vd, Vn, #0 */
+        int sz = (i >> 22) & 3, esz = 1 << sz; if (sz == 3 && !q) return -1;
+        u8 *n = (u8*) c->v[rn], t[16] = {0};
+        for (int k = 0; k < (q ? 16 : 8) / esz; k++) { u64 a = 0; memcpy(&a, n + k * esz, (size_t) esz); u64 r = (a >> (esz * 8 - 1)) & 1 ? ~0ULL : 0; memcpy(t + k * esz, &r, (size_t) esz); }
+        memcpy(c->v[rd], t, 16); return 0;
+    }
+    if ((i & 0xBF3FFC00) == 0x0E214800) {                      /* SQXTN / SQXTN2: signed lanes narrowed to signed half-width with saturation */
+        int sz = (i >> 22) & 3; if (sz == 3) return -1;
+        int esz = 1 << sz, wide = esz * 2, lanes = 8 / esz;
+        u8 *d = (u8*) c->v[rd], *n = (u8*) c->v[rn], t[16] = {0};
+        if (q) memcpy(t, d, 8);
+        for (int k = 0; k < lanes; k++) {
+            u64 a = 0; memcpy(&a, n + k * wide, (size_t) wide);
+            s64 v = wide == 2 ? (s64)(int16_t) a : wide == 4 ? (s64)(int32_t) a : (s64) a;
+            s64 mx = (1LL << (esz * 8 - 1)) - 1, mn = -mx - 1; u64 r = (u64)(v < mn ? mn : v > mx ? mx : v);
+            memcpy(t + (q ? 8 : 0) + k * esz, &r, (size_t) esz);
+        }
+        memcpy(d, t, 16); return 0;
     }
     if ((i & 0x9F200400) == 0x0E200400 && ((i >> 11) & 31) == 3) {  /* 3-same logical */
         int u = (i >> 29) & 1, sz = (i >> 22) & 3;

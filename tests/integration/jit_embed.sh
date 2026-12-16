@@ -7,6 +7,8 @@
 # cvttss2si / cvttsd2si (tests/guests/jit_cvt.c), cvtpi2ps / cvt(t)ps2pi and the pd forms with an MMX register (tests/guests/mmx_cvt.c) pmuludq (tests/guests/jit_pmul.c) and packed float arithmetic (tests/guests/jit_pfp.c).
 # BMI1 / BMI2 (VEX), ADX, MOVBE, LZCNT / TZCNT, RDRAND / RDSEED (tests/guests/jit_bmi.c) AES-NI / PCLMULQDQ (tests/guests/jit_crypto.c) and the SHA extensions (tests/guests/jit_sha.c).
 # jrcxz / jecxz in every flag state and as a loop head, rdrand / rdseed behind a branch never taken (tests/guests/jit_jrcxz.c).
+# avx2: scalar float, FMA, vcmp, conversions, vmovd / vmovq, broadcasts, shuffles, shifts, packs, blends, 128-bit lane operations (tests/guests/jit_avx2.c; needs an AVX2 + FMA host).
+# avx: VEX moves / logic / integer and packed float arithmetic / vpmovmskb / vzeroupper, 128 and 256 bits (tests/guests/jit_avx.c; needs an AVX2 host).
 # fldcw / fnstcw m16 in every addressing form, with the effect on rounding and precision and a faulting access (tests/guests/jit_fcw.c).
 # x87 (tests/guests/jit_x87.c): fld / fild / fst / fist / fcom / fcomi on values around every format boundary, in every rounding control.
 # Each guest is run natively, under the interpreter (-nojit) and under the AArch64 JIT, whose generated code is executed by the interpreter of tests/oracle/aarch64/ (-DPEMU_JIT_EMBED,
@@ -24,8 +26,9 @@ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
 $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
 rc=0
 export PEMU_X87_LEAN=1          # the bit-level x87 paths on (an aarch64 host runs them by default, an x86_64 host has them off): the x87 guest must give the FPU's results through them
-for g in sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87 x87move; do
-    case $g in mmxcvt) f=tests/guests/mmx_cvt.c; fl= ;; sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg|bmi) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; crypto) f=tests/guests/jit_$g.c; fl="-maes -mpclmul -msse4.2" ;; sha) f=tests/guests/jit_$g.c; fl="-msha -msse4.2" ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
+for g in avx avx2 sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87 x87move; do
+    case $g in avx) f=tests/guests/jit_avx.c; fl=-mavx2 ;; avx2) f=tests/guests/jit_avx2.c; fl="-mavx2 -mfma" ;; mmxcvt) f=tests/guests/mmx_cvt.c; fl= ;; sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg|bmi) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; crypto) f=tests/guests/jit_$g.c; fl="-maes -mpclmul -msse4.2" ;; sha) f=tests/guests/jit_$g.c; fl="-msha -msse4.2" ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
+    if { [ $g = avx ] || [ $g = avx2 ]; } && ! grep -qw avx2 /proc/cpuinfo; then echo "jit_embed avx: host lacks avx2, skipping"; continue; fi
     if [ $g = pin ]; then
         command -v python3 >/dev/null || { echo "jit_embed pin: python3 missing, skipping"; continue; }
         python3 tests/guests/jit_pin_gen.py > "$T/jit_pin.c"; f=$T/jit_pin.c; fl=-no-pie     # fixed addresses: pointers in registers print the same natively and emulated

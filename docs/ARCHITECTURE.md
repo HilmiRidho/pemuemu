@@ -56,7 +56,7 @@ The FUSE design is in the header of `fuse.inc.h` (tests `test_fuse.c`, `fuse.sh`
 ## Recipes
 
 ### Instruction
-1. Interpreter in `cpu/`: `decode` (opcode map), `sse2`, `mmx`, `ssse3_sse4`, `x87`, `crypto`, `bmi`. The CPU reports x86-64-v2 plus PCLMULQDQ, AES, MOVBE, RDRAND/RDSEED, LZCNT, BMI1/2, ADX (`PEMU_CPUID*`); AVX/AVX2/FMA/F16C/XSAVE live in `avx.inc.h` and are advertised only with `PEMU_AVX=1`; the JIT runs every VEX instruction through the interpreter (`jfb_end`).
+1. Interpreter in `cpu/`: `decode` (opcode map), `sse2`, `mmx`, `ssse3_sse4`, `x87`, `crypto`, `bmi`. The CPU reports x86-64-v2 plus PCLMULQDQ, AES, MOVBE, RDRAND/RDSEED, LZCNT, BMI1/2, ADX (`PEMU_CPUID*`); AVX/AVX2/FMA/F16C/XSAVE live in `avx.inc.h` and are always advertised; the JIT translates the common VEX forms (`JO_VX`, `jdec_vx` / `jg_vx`) and calls `vex_avx()` for every other VEX instruction from the translated block (`JO_HCI` class 5, `jvx_hok`), so no VEX instruction ends a block. `PEMU_JIT_STATS=1` lists the VEX opcodes (map/pp/L/opcode) that still take the helper.
 2. Optional JIT in `decode.inc.h` + `codegen.inc.h`; otherwise it falls back (`jit-fallback`). Translated: MOVBE, BMI except `bextr`; helpers: ADX, AES, PCLMULQDQ; interpreter: `rdrand`, `rdseed`, `bextr`. x87: `fld st(i)`, `fxch`, `fld1`, `fldz`, `fst` / `fstp st(i)` are inline (the stack, its tags and `fsw` are updated by the translated code; a pending exception or a stack fault goes to the helper, `j_fx87`), `fldcw` / `fnstcw` are inline; the rest of x87 is a helper call (the values are host `long double`: quad on aarch64, so arithmetic stays in `x87.inc.h`).
 3. Add a guest and integration case; JIT output runs on `tests/oracle/aarch64/`.
 

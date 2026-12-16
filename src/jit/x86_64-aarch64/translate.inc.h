@@ -92,7 +92,7 @@ static void jtranslate_one(u64 pc) {                      /* the caller is not a
     if (g_jstats)
         for (int i = 0; i < n; i++)
             if (ji[i].op == JO_FB || ji[i].op == JO_FBT) {
-                if ((ji[i].ip & 0xfff) <= 4096 - 16) { u8 qb_[16]; const u8 *q_ = jbytes(ji[i].ip, qb_); jfbh[jfb_idx(q_)]++; jfbv[jfb_key(q_)]++; JST3(jfb3, ji[i].ip); jst_fb++; }
+                if ((ji[i].ip & 0xfff) <= 4096 - 16) { u8 qb_[16]; const u8 *q_ = jbytes(ji[i].ip, qb_); jfbh[jfb_idx(q_)]++; jfbv[jfb_key(q_)]++; JST3(jfb3, ji[i].ip); JSTV(jfbx, q_); jst_fb++; }
             }
     for (int i = 0; i < n; i++) {                                 /* pages that now hold translated code */
         jpg_add(ji[i].ip >> 12);
@@ -215,7 +215,7 @@ static void jit_dispatch(CPU *c) {
         u64 pc = c->rip;
         if (c->patch == 1) {                                  /* the block ended with an instruction the translator does not handle: interpret it here */
             c->patch = 0;
-            if (__builtin_expect(g_jstats, 0)) if ((pc & 0xfff) <= 4096 - 16) { u8 qb_[16]; const u8 *q_ = jbytes(pc, qb_); jdyn[jfb_idx(q_)]++; jdynv[jfb_key(q_)]++; JST3(jdyn3, pc); jst_dyn++; }
+            if (__builtin_expect(g_jstats, 0)) if ((pc & 0xfff) <= 4096 - 16) { u8 qb_[16]; const u8 *q_ = jbytes(pc, qb_); jdyn[jfb_idx(q_)]++; jdynv[jfb_key(q_)]++; JST3(jdyn3, pc); JSTV(jdynx, q_); jst_dyn++; }
             if (!c->m32 && ((const u8*) pc)[0] == 0x0F && ((const u8*) pc)[1] == 0x05) {   /* syscall: what step() does for it, without decoding the instruction again */
                 c->rip = pc + 2; c->r[RCX] = c->rip; c->r[11] = RF(c); g_os->syscall(c); return;
             }
@@ -346,6 +346,14 @@ static void jit_report(void) {
           fprintf(stderr, " [p%d c%d %02x] x%llu", b >> 11, (b >> 8) & 7, b & 255, jst_hci[b]); jst_hci[b] = 0;
       }
       fprintf(stderr, "\n"); }
+    { unsigned long long tot = 0; for (int i = 0; i < (1 << 13); i++) tot += jst_hv[i];
+      fprintf(stderr, "pemu jit: %llu VEX instructions run through vex_avx() from the translated code (map/pp/L/opcode):", tot);
+      for (int k = 0; k < 40; k++) {
+          int b = -1; for (int i = 0; i < (1 << 13); i++) if (jst_hv[i] && (b < 0 || jst_hv[i] > jst_hv[b])) b = i;
+          if (b < 0) break;
+          fprintf(stderr, " %d/%d/%d/%02x x%llu", b >> 11, (b >> 9) & 3, (b >> 8) & 1, b & 255, jst_hv[b]); jst_hv[b] = 0;
+      }
+      fprintf(stderr, "\n"); }
     fprintf(stderr, "pemu jit: fallback variants by sites (prefixes, /reg, r=register m=memory form):");
     for (int k = 0; k < 8; k++) {
         int b = -1; for (int i = 0; i < (1 << 18); i++) if (jfbv[i] && (b < 0 || jfbv[i] > jfbv[b])) b = i;
@@ -363,6 +371,19 @@ static void jit_report(void) {
             if (b < 0) break;
             fprintf(stderr, " %s/%02x x%llu", b >= 256 ? "3a" : "38", b & 255, pass ? jdyn3[b] : (unsigned long long) jfb3[b]);
             if (pass) jdyn3[b] = 0; else jfb3[b] = 0;
+        }
+        fprintf(stderr, "\n");
+    }
+    for (int pass = 0; pass < 2; pass++) {                       /* VEX (C4 / C5): map / pp / L / opcode, which the variant lines cannot tell apart */
+        int any = 0; for (int i = 0; i < (1 << 13); i++) if (pass ? jdynx[i] : jfbx[i]) any = 1;
+        if (!any) continue;
+        fprintf(stderr, "pemu jit: VEX map/pp/L/opcode, %s:", pass ? "executed fallbacks (count)" : "fallback sites");
+        for (int k = 0; k < 40; k++) {
+            int b = -1;
+            for (int i = 0; i < (1 << 13); i++) if ((pass ? jdynx[i] : jfbx[i]) && (b < 0 || (pass ? jdynx[i] > jdynx[b] : jfbx[i] > jfbx[b]))) b = i;
+            if (b < 0) break;
+            fprintf(stderr, " %d/%d/%d/%02x x%llu", b >> 11, (b >> 9) & 3, (b >> 8) & 1, b & 255, pass ? jdynx[b] : (unsigned long long) jfbx[b]);
+            if (pass) jdynx[b] = 0; else jfbx[b] = 0;
         }
         fprintf(stderr, "\n");
     }
