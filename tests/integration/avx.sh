@@ -5,7 +5,7 @@
 # Skips (exit 0) when the host is not x86_64 with AVX2 + FMA + F16C, or has no python3 / static libc.  usage: tests/integration/avx.sh [builddir]
 set -e
 cd "$(dirname "$0")/../.."
-skip() { echo "avx: $1, skipping"; [ -z "$PEMU_REQUIRE_TESTS" ] || { echo "avx: FAILED (PEMU_REQUIRE_TESTS is set)"; exit 1; }; exit 0; }
+skip() { echo "avx: $1, skipping"; [ -z "$PEMU_REQUIRE_TESTS" ] || [ "$(uname -m)" != x86_64 ] || { echo "avx: FAILED (PEMU_REQUIRE_TESTS is set)"; exit 1; }; exit 0; }
 [ "$(uname -m)" = x86_64 ] || skip "x86_64 host required"
 for f in avx2 fma f16c; do grep -qw $f /proc/cpuinfo || skip "host lacks $f"; done
 command -v python3 >/dev/null || skip "no python3"
