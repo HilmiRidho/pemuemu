@@ -18,7 +18,7 @@ Static i386 programs also run (experimental, [docs/COMPAT32.md](docs/COMPAT32.md
 - **APK**: see [docs/ANDROID-APP.md](docs/ANDROID-APP.md).
 - **Source** (only a C compiler): `./build.sh` builds `./build/pemu` and runs the tests. Variables: `CC`, `OUT`, `ARCH`, `OPT` (optimisation flags), `NATIVE=1` (tune for this CPU, not for a `.deb`), `SKIP_TESTS=1` (required for cross builds).
 
-`pemu install` needs `curl` or GNU `wget`. The built-in downloader does **not** verify certificates and runs only with `PEMU_FETCH_INSECURE=1`.
+`pemu install` uses the built-in downloader, which does **not** verify certificates. Set `PEMU_FETCH_INSECURE=0` to require `curl` or GNU `wget`, which do.
 
 ## Usage
 
@@ -77,7 +77,7 @@ pemu is **not a security boundary**.
 |---|---|
 | `PEMU_ROOTFS_DIR` | rootfs folder |
 | `PEMU_TMPDIR=/abs` | FUSE cache, `/dev/shm`, SysV IPC (default `~/.pemu/tmp`, never host `/tmp`; prefer tmpfs) |
-| `PEMU_FETCH_INSECURE=1` | built-in downloader, no certificate check |
+| `PEMU_FETCH_INSECURE=0` | require `curl` / GNU `wget` with certificate check (default `1`: built-in downloader, no check) |
 | `PEMU_FETCH_EXTERNAL=1` | never use the built-in downloader |
 | `PEMU_ALLOW_UNCHECKED=1` | install downloads without a SHA-256 |
 | `PEMU_JIT=0` | disable the JIT |

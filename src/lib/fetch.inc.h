@@ -7,7 +7,7 @@
  *                names from /etc/hosts, resolvers from /etc/resolv.conf ($PREFIX/etc/resolv.conf) or 1.1.1.1 / 8.8.8.8 when there is none.
  * TLS 1.3 only, one cipher suite (TLS_CHACHA20_POLY1305_SHA256), one group (x25519).  Every record is authenticated and the server's Finished is checked, but the server's CERTIFICATE IS NOT
  * VERIFIED (that needs X.509, RSA / ECDSA and a CA store): the traffic is encrypted, a man in the middle is not detected.  core_fetch (src/proot/subcmd.inc.h) uses curl / GNU wget, which verify
- * the certificate, and calls this client only when PEMU_FETCH_INSECURE is set (and PEMU_FETCH_EXTERNAL is not).
+ * the certificate, and calls this client first unless PEMU_FETCH_INSECURE=0 or PEMU_FETCH_EXTERNAL is set.
  */
 
 /* ---------------------------------------------------------------- crypto: SHA-256 HMAC / HKDF (the hash is dec_sha), ChaCha20-Poly1305, X25519 */

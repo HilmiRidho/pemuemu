@@ -82,7 +82,7 @@ static void core_usage(FILE *f) {
           "  PEMU_ROOTFS_DIR       folder for root filesystems\n"
           "  PEMU_TMPDIR=DIR       temp dir (default ~/.pemu/tmp)\n"
           "  PEMU_FETCH_EXTERNAL=1 no built-in downloader\n"
-          "  PEMU_FETCH_INSECURE=1 download WITHOUT certificate check\n"
+          "  PEMU_FETCH_INSECURE=0 check certificates (default 1: no check)\n"
           "  PEMU_ALLOW_UNCHECKED=1 install without a SHA-256\n"
           "  PEMU_JIT=0            disable the JIT\n"
           "  PEMU_JIT_CACHE=DIR    keep translated code\n"
@@ -328,7 +328,7 @@ static int run_visible(char *const av[]) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : 255;
 }
 /* HTTPS: curl or GNU wget, which verify the server certificate.  pemu's own client (fetch.inc.h: TLS 1.3, encrypted but the certificate is NOT checked)
- * is used only when PEMU_FETCH_INSECURE is set.  Other wgets (BusyBox) are not used: they may accept any certificate.
+ * is the default; PEMU_FETCH_INSECURE=0 turns it off.  Other wgets (BusyBox) are not used: they may accept any certificate.
  * out == NULL: the body is returned in *buf (malloc'd, NUL terminated, *len bytes); out != NULL: the body is saved to that file and the progress shows on stderr.  0 = ok */
 static int env_on(const char *n) { const char *v = getenv(n); return v && *v && strcmp(v, "0"); }
 static int wget_is_gnu(void) {
@@ -343,8 +343,9 @@ static int core_fetch(const char *url, const char *out, char **buf, size_t *len)
     char *wg[] = { "wget", "-q", "-O", "-", (char*) url, NULL };
     char *cf[] = { "curl", "-fL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "20", "-#", "-o", (char*) out, (char*) url, NULL };
     char *wf[] = { "wget", "-O", (char*) out, (char*) url, NULL };
-    if (env_on("PEMU_FETCH_INSECURE") && !env_on("PEMU_FETCH_EXTERNAL")) {
-        core_err("pemu: warning: PEMU_FETCH_INSECURE is set, the server certificate is NOT verified\n");
+    const char *ins = getenv("PEMU_FETCH_INSECURE");                 /* unset or empty = 1 */
+    if ((!ins || strcmp(ins, "0")) && !env_on("PEMU_FETCH_EXTERNAL")) {
+        core_err("pemu: warning: the server certificate is NOT verified (PEMU_FETCH_INSECURE=0 to require curl / GNU wget)\n");
         if (fetch_url(url, out, buf, len) == 0) return 0;
         if (out) host_unlink(out);
     }
@@ -373,7 +374,7 @@ static int core_fetch(const char *url, const char *out, char **buf, size_t *len)
         notfound++;
     }
     if (notfound)
-        core_err("pemu: no curl or GNU wget to verify the server: install one, or set PEMU_FETCH_INSECURE=1 to download WITHOUT verification\n");
+        core_err("pemu: no curl or GNU wget to verify the server: install one, or unset PEMU_FETCH_INSECURE to download WITHOUT verification\n");
     return -1;
 }
 /* ---- the image list of images.linuxcontainers.org: one entry per (distro, release), amd64, the plain "default" variant (or the first non-cloud one when a distro has none) */

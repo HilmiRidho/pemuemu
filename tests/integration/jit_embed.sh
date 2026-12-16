@@ -7,6 +7,7 @@
 # cvttss2si / cvttsd2si (tests/guests/jit_cvt.c), cvtpi2ps / cvt(t)ps2pi and the pd forms with an MMX register (tests/guests/mmx_cvt.c) pmuludq (tests/guests/jit_pmul.c) and packed float arithmetic (tests/guests/jit_pfp.c).
 # BMI1 / BMI2 (VEX), ADX, MOVBE, LZCNT / TZCNT, RDRAND / RDSEED (tests/guests/jit_bmi.c) AES-NI / PCLMULQDQ (tests/guests/jit_crypto.c) and the SHA extensions (tests/guests/jit_sha.c).
 # jrcxz / jecxz in every flag state and as a loop head, rdrand / rdseed behind a branch never taken (tests/guests/jit_jrcxz.c).
+# xsave: xsave / xsaveopt / xsavec / xrstor and rdfsbase, which the JIT leaves to the interpreter (tests/guests/jit_xsave.c; needs an AVX host).
 # avx2: scalar float, FMA, vcmp, conversions, vmovd / vmovq, broadcasts, shuffles, shifts, packs, blends, 128-bit lane operations (tests/guests/jit_avx2.c; needs an AVX2 + FMA host).
 # avx: VEX moves / logic / integer and packed float arithmetic / vpmovmskb / vzeroupper, 128 and 256 bits (tests/guests/jit_avx.c; needs an AVX2 host).
 # fldcw / fnstcw m16 in every addressing form, with the effect on rounding and precision and a faulting access (tests/guests/jit_fcw.c).
@@ -26,8 +27,9 @@ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
 $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
 rc=0
 export PEMU_X87_LEAN=1          # the bit-level x87 paths on (an aarch64 host runs them by default, an x86_64 host has them off): the x87 guest must give the FPU's results through them
-for g in avx avx2 sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87 x87move shiftx; do
-    case $g in avx) f=tests/guests/jit_avx.c; fl=-mavx2 ;; avx2) f=tests/guests/jit_avx2.c; fl="-mavx2 -mfma" ;; mmxcvt) f=tests/guests/mmx_cvt.c; fl= ;; sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg|bmi) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; shiftx) f=tests/guests/jit_shiftx.c; fl="-mno-red-zone -DFULL" ;; crypto) f=tests/guests/jit_$g.c; fl="-maes -mpclmul -msse4.2" ;; sha) f=tests/guests/jit_$g.c; fl="-msha -msse4.2" ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
+for g in xsave avx avx2 sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87 x87move shiftx; do
+    case $g in xsave) f=tests/guests/jit_xsave.c; fl=-mavx ;; avx) f=tests/guests/jit_avx.c; fl=-mavx2 ;; avx2) f=tests/guests/jit_avx2.c; fl="-mavx2 -mfma" ;; mmxcvt) f=tests/guests/mmx_cvt.c; fl= ;; sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg|bmi) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; shiftx) f=tests/guests/jit_shiftx.c; fl="-mno-red-zone -DFULL" ;; crypto) f=tests/guests/jit_$g.c; fl="-maes -mpclmul -msse4.2" ;; sha) f=tests/guests/jit_$g.c; fl="-msha -msse4.2" ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
+    if [ $g = xsave ] && ! grep -qw avx /proc/cpuinfo; then echo "jit_embed xsave: host lacks avx, skipping"; continue; fi
     if { [ $g = avx ] || [ $g = avx2 ]; } && ! grep -qw avx2 /proc/cpuinfo; then echo "jit_embed avx: host lacks avx2, skipping"; continue; fi
     if [ $g = shiftx ] && ! grep -qw bmi2 /proc/cpuinfo; then echo "jit_embed shiftx: host lacks bmi2, skipping"; continue; fi
     if [ $g = pin ]; then
