@@ -147,8 +147,9 @@ static unsigned long long jst_fused, jst_xdead;                  /* statistics: 
 #define JOPT_SSE4 4096u                 /* 66 0F 38 xx: pmin/pmax{s,u}{b,w,d}, pcmpeqq, pcmpgtq, pmulld, packusdw, pabs{b,w,d}, pmovsx/pmovzx, ptest as NEON instead of the interpreter */
 #define JOPT_HC   131072u               /* instructions that are translated as a call of a dedicated C helper (cpuid, rdtsc, xgetbv, string instructions, shld/shrd, locked bt*, the SSE/x87 long tail ...) instead of the generic interpreter step */
 #define JOPT_X87  262144u               /* fldcw m16 / fnstcw m16: inline halfword load / store of the control word instead of the x87 helper; fld st(i), fxch, fst / fstp st(i), fld1, fldz inline (JO_HCI fast path) */
+#define JOPT_SSEN 524288u               /* legacy SSE integer / shuffle / blend / min-max forms as NEON (JO_SSEN) instead of a C helper call */
 #define JOPT_MISC 2048u                 /* bt/bts/btr/btc, popcnt, tzcnt/lzcnt with live flags, 8/16-bit shl/shr/sar by immediate with live flags, xchg r,r, cld/std, movlps/movhps/movlpd/movhpd/movlhps/movhlps, pshufb */
-static unsigned g_jopt = JOPT_MISC | JOPT_SHFL | JOPT_FP | JOPT_PIN | JOPT_SB | JOPT_RSB | JOPT_FCMP | JOPT_DIV | JOPT_CC | JOPT_INT | JOPT_ATOM | JOPT_RCPC | JOPT_SSE4 | JOPT_ARITH | JOPT_FUSE | JOPT_PIN16 | JOPT_ACQ | JOPT_HC | JOPT_X87;   /* PEMU_JIT_OPT=<mask> overrides (0 = none): handy to bisect a misbehaving guest */
+static unsigned g_jopt = JOPT_MISC | JOPT_SHFL | JOPT_FP | JOPT_PIN | JOPT_SB | JOPT_RSB | JOPT_FCMP | JOPT_DIV | JOPT_CC | JOPT_INT | JOPT_ATOM | JOPT_RCPC | JOPT_SSE4 | JOPT_ARITH | JOPT_FUSE | JOPT_PIN16 | JOPT_ACQ | JOPT_HC | JOPT_X87 | JOPT_SSEN;   /* PEMU_JIT_OPT=<mask> overrides (0 = none): handy to bisect a misbehaving guest */
 /* Register pinning: guest registers live in host registers while translated code runs, so an access is one register
  * operand and they survive chained block-to-block branches. The CPU struct is only written back when translated code is
  * left (jepi), around an interpreter fallback (j_pin_spill / j_pin_fill), around every C helper call for the

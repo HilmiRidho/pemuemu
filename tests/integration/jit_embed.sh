@@ -10,6 +10,7 @@
 # xsave: xsave / xsaveopt / xsavec / xrstor and rdfsbase, in the JIT (rdfsbase: interpreter) (tests/guests/jit_xsave.c; needs an AVX host).
 # avx2: scalar float, FMA, vcmp, conversions, vmovd / vmovq, broadcasts, shuffles, shifts, packs, blends, 128-bit lane operations (tests/guests/jit_avx2.c; needs an AVX2 + FMA host).
 # avx: VEX moves / logic / integer and packed float arithmetic / vpmovmskb / vzeroupper, 128 and 256 bits (tests/guests/jit_avx.c; needs an AVX2 host).
+# ssen: legacy SSE integer / shuffle / blend / min-max forms translated to NEON (tests/guests/jit_ssen_gen.py, needs python3).
 # fldcw / fnstcw m16 in every addressing form, with the effect on rounding and precision and a faulting access (tests/guests/jit_fcw.c).
 # x87 (tests/guests/jit_x87.c): fld / fild / fst / fist / fcom / fcomi on values around every format boundary, in every rounding control.
 # Each guest is run natively, under the interpreter (-nojit) and under the AArch64 JIT, whose generated code is executed by the interpreter of tests/oracle/aarch64/ (-DPEMU_JIT_EMBED,
@@ -27,7 +28,7 @@ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
 $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
 rc=0
 export PEMU_X87_LEAN=1          # the bit-level x87 paths on (an aarch64 host runs them by default, an x86_64 host has them off): the x87 guest must give the FPU's results through them
-for g in xsave avx avx2 sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87 x87move shiftx; do
+for g in xsave avx avx2 sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87 x87move shiftx ssen; do
     case $g in xsave) f=tests/guests/jit_xsave.c; fl=-mavx ;; avx) f=tests/guests/jit_avx.c; fl=-mavx2 ;; avx2) f=tests/guests/jit_avx2.c; fl="-mavx2 -mfma" ;; mmxcvt) f=tests/guests/mmx_cvt.c; fl= ;; sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg|bmi) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; shiftx) f=tests/guests/jit_shiftx.c; fl="-mno-red-zone -DFULL" ;; crypto) f=tests/guests/jit_$g.c; fl="-maes -mpclmul -msse4.2" ;; sha) f=tests/guests/jit_$g.c; fl="-msha -msse4.2" ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
     if [ $g = xsave ] && ! grep -qw avx /proc/cpuinfo; then echo "jit_embed xsave: host lacks avx, skipping"; continue; fi
     if { [ $g = avx ] || [ $g = avx2 ]; } && ! grep -qw avx2 /proc/cpuinfo; then echo "jit_embed avx: host lacks avx2, skipping"; continue; fi
@@ -39,6 +40,11 @@ for g in xsave avx avx2 sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmu
     if [ $g = inplace ]; then
         command -v python3 >/dev/null || { echo "jit_embed inplace: python3 missing, skipping"; continue; }
         python3 tests/guests/jit_inplace_gen.py > "$T/jit_inplace.c"; f=$T/jit_inplace.c       # shl/shr/sar/rol/ror by imm and imul on pinned registers, flags dead: translated to one host instruction
+    fi
+    if [ $g = ssen ]; then
+        command -v python3 >/dev/null || { echo "jit_embed ssen: python3 missing, skipping"; continue; }
+        grep -qw sse4_2 /proc/cpuinfo || { echo "jit_embed ssen: host lacks sse4.2, skipping"; continue; }
+        python3 tests/guests/jit_ssen_gen.py > "$T/jit_ssen.c"; f=$T/jit_ssen.c; fl=-msse4.2
     fi
     $CC -O1 -w $fl -static -o "$T/g_$g" "$f" -lm
     "$T/g_$g" | grep -v '^~' > "$T/native-$g"

@@ -839,6 +839,92 @@ static void j_alu_fused(const JI *j) {
     fl.kind = kind; fl.sz = sz; fl.nz = 1; fl.pend = 0; jst_fused++;
 }
 
+/* ------------------------------------------------------------ legacy SSE as NEON (JO_SSEN, see jdec_ssen). v0 = destination, v1 = source, v2-v4 scratch.
+ * The source is loaded first, so a faulting load leaves every register as it was. */
+static void q_2(u32 enc, int vd, int vn) { E(enc | (u32) vn << 5 | (u32) vd); }
+static void q_3(u32 enc, int vd, int vn, int vm) { E(enc | (u32) vm << 16 | (u32) vn << 5 | (u32) vd); }
+static void jg_ssen(const JI *j) {
+    int rb, off, k = j->t, sz = j->sz;
+    fl_flush(j->lvb);                                        /* a memory access or the shift count compare */
+    if (k == SN_PEXTR) {                                     /* umov w0, v1.<b|h|s|d>[i] */
+        int i = (int)(j->imm & ((16 >> sz) - 1));
+        q_ldc(1, OFF_X(j->br));
+        E((sz == 3 ? 0x4E003C00u : 0x0E003C00u) | (u32)((i << (sz + 1)) | 1 << sz) << 16 | 1u << 5 | 0u);
+        g_st(0, j->ar, sz == 3 ? 8 : 4, j->rex); return;
+    }
+    if (k == SN_PINSR) {                                     /* ins v0.<b|h|s|d>[i], w0 */
+        int i = (int)(j->imm & ((16 >> sz) - 1));
+        g_ld(0, j->br, sz == 3 ? 8 : 4, j->rex);
+        q_ldc(0, OFF_X(j->ar));
+        E(0x4E001C00u | (u32)((i << (sz + 1)) | 1 << sz) << 16 | 0u << 5 | 0u);
+        q_stc(0, OFF_X(j->ar)); return;
+    }
+    if (j->bt == OT_MEM) {
+        j_ea(j, &rb, &off);
+        if ((k == SN_DUP && sz == 0) || k == SN_CVTDQ2PD) f_ldm(8, 1, rb, off); else q_ldm(1, rb, off);     /* movddup and cvtdq2pd read 8 bytes */
+    } else q_ldc(1, OFF_X(j->br));
+    q_ldc(0, OFF_X(j->ar));
+    int res = 0;
+    switch (k) {
+    case SN_PMADDWD: q_3(0x0E60C000u, 2, 0, 1); q_3(0x4E60C000u, 3, 0, 1); q_3(0x4EA0BC00u, 0, 2, 3); break;          /* smull, smull2, addp .4s (wraps like pmaddwd) */
+    case SN_PMADDUBSW:                                       /* unsigned dst bytes * signed src bytes, adjacent pairs added with signed saturation */
+        q_2(0x2F08A400u, 2, 0); q_2(0x6F08A400u, 3, 0);      /* uxtl / uxtl2 v2, v3 = dst */
+        q_2(0x0F08A400u, 4, 1); q_3(0x4E609C00u, 2, 2, 4);   /* sxtl v4 = src low; mul .8h */
+        q_2(0x4F08A400u, 4, 1); q_3(0x4E609C00u, 3, 3, 4);
+        q_3(0x4E401800u, 4, 2, 3); q_3(0x4E405800u, 2, 2, 3); q_v3(9, 1, 0, 4, 2); break;          /* uzp1 (even), uzp2 (odd), sqadd */
+    case SN_PSADBW: q_3(0x6E207400u, 0, 0, 1); q_2(0x6E202800u, 0, 0); q_2(0x6E602800u, 0, 0); q_2(0x6EA02800u, 0, 0); break;   /* uabd, uaddlp x3 */
+    case SN_PMULH: q_3(sz ? 0x2E60C000u : 0x0E60C000u, 2, 0, 1); q_3(sz ? 0x6E60C000u : 0x4E60C000u, 3, 0, 1); q_3(0x4E405800u, 0, 2, 3); break;   /* (u|s)mull(2), uzp2 .8h */
+    case SN_PMULHRSW: q_3(0x0E60C000u, 2, 0, 1); q_3(0x4E60C000u, 3, 0, 1); q_2(0x0F118C00u, 0, 2); q_2(0x4F118C00u, 0, 3); break;   /* rshrn / rshrn2 #15 */
+    case SN_PMULDQ: q_2(0x0EA12800u, 0, 0); q_2(0x0EA12800u, 1, 1); q_3(0x0EA0C000u, 0, 0, 1); break;                      /* xtn, xtn, smull .2d */
+    case SN_PACKSS: q_2(0x0E214800u | (u32) sz << 22, 0, 0); q_2(0x4E214800u | (u32) sz << 22, 0, 1); break;              /* sqxtn, sqxtn2 */
+    case SN_PHADD: {
+        int lg = sz & 3;
+        if (!(sz & 4)) q_3(0x4E20BC00u | (u32) lg << 22, 0, 0, 1);                                                         /* addp */
+        else { q_3(0x4E001800u | (u32) lg << 22, 2, 0, 1); q_3(0x4E005800u | (u32) lg << 22, 3, 0, 1); q_v3(1, lg, 0, 2, 3); }   /* uzp1 - uzp2 */
+        break; }
+    case SN_PHADDSW: q_3(0x4E401800u, 2, 0, 1); q_3(0x4E405800u, 3, 0, 1); q_v3(sz ? 11 : 9, 1, 0, 2, 3); break;
+    case SN_PSIGN:                                           /* src < 0: -dst, src == 0: 0, src > 0: dst */
+        q_log(0, 4, 4, 4);
+        q_v3(7, sz, 2, 4, 1); q_v3(7, sz, 3, 1, 4);          /* v2 = src < 0, v3 = src > 0 */
+        q_v3(1, sz, 4, 4, 0);                                /* v4 = -dst */
+        q_log(2, 2, 2, 4); q_log(2, 3, 3, 0); q_log(1, 0, 2, 3); break;
+    case SN_SHIFT: {                                         /* the count is the low 64 bits of the source; counts >= the lane width saturate at the width */
+        int lg = sz & 3, width = 8 << lg;
+        f_tox(8, 0, 1);
+        a_movi(1, (u64) width);
+        E(0xEB01001Fu);                                      /* cmp x0, x1 */
+        E(0x9A813000u);                                      /* csel x0, x0, x1, lo */
+        if (!(sz & 8)) E(0xCB0003E0u);                       /* neg x0, x0: a right shift */
+        E(0x4E000C00u | (u32)(1 << lg) << 16 | 0u << 5 | 2u);             /* dup v2.T, w0|x0 */
+        q_3(((sz & 4) ? 0x4E204400u : 0x6E204400u) | (u32) lg << 22, 0, 0, 2);   /* sshl (arithmetic) / ushl */
+        fl.nz = 0; break; }
+    case SN_DUP:
+        if (sz == 0) q_2(0x4E080400u, 0, 1);                             /* dup v0.2d, v1.d[0] */
+        else q_3(sz == 1 ? 0x4E802800u : 0x4E806800u, 0, 1, 1);          /* trn1 / trn2 .4s */
+        break;
+    case SN_PSHUFW:
+        q_log(1, 0, 1, 1);                                   /* orr v0, v1, v1 */
+        for (int i = 0; i < 4; i++) q_ins8h(0, (sz ? 4 : 0) + i, 1, (sz ? 4 : 0) + (int)((j->imm >> (2 * i)) & 3));
+        break;
+    case SN_BLEND:
+        if (sz == 1) { for (int i = 0; i < 8; i++) if (j->imm >> i & 1) q_ins8h(0, i, 1, i); }
+        else if (sz == 2) { for (int i = 0; i < 4; i++) if (j->imm >> i & 1) q_ins4s(0, i, 1, i); }
+        else { for (int i = 0; i < 2; i++) if (j->imm >> i & 1) q_ins2d(0, i, 1, i); }
+        break;
+    case SN_BLENDV: {                                        /* the mask is the sign of each lane of xmm0 */
+        int esz = 8 << sz;
+        q_ldc(2, OFF_X(0));
+        q_shi(4, esz, 2, 2, esz - 1);                        /* sshr */
+        q_3(0x6E601C00u, 2, 1, 0); res = 2; break; }         /* bsl v2, v1 (src), v0 (dst) */
+    case SN_PMINMAX: {                                       /* x86: dst OP src ? dst : src, so a NaN or a pair of zeros gives src */
+        u32 gt = (sz & 2) ? 0x6EE0E400u : 0x6EA0E400u;       /* fcmgt .2d / .4s */
+        if (sz & 1) q_3(gt, 2, 0, 1); else q_3(gt, 2, 1, 0);
+        q_3(0x6E601C00u, 2, 0, 1); res = 2; break; }         /* bsl v2, v0, v1 */
+    case SN_CVTDQ2PD: q_2(0x0F20A400u, 0, 1); q_2(0x4E61D800u, 0, 0); break;                  /* sxtl .2d, scvtf .2d (exact) */
+    }
+    q_stc(res, OFF_X(j->ar));
+}
+
 /* ------------------------------------------------------------ AVX / AVX2 / FMA (JO_VX, see jdec_vx). Every source is loaded before anything is stored, so a fault leaves the registers as they were.
  * Scratch: v0-v7. A 128-bit form (L = 0) clears the upper half of the destination (CPU.yh); a 256-bit one works on both halves, each of them a NEON operation. */
 static void vx_hz(int r) { c_st(31, OFF_YH(r)); c_st(31, OFF_YH(r) + 8); }
@@ -1494,6 +1580,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         g_ld(0, j->ar, sz, 0);
         if (m == 0) a_csel(sf, cc, 0, 1, 0); else if (m == 1) a_mov(0, 1);
         g_st(0, j->ar, sz, 0); break; }
+    case JO_SSEN: jg_ssen(j); break;
     case JO_VX: jg_vx(j); break;                         /* AVX / AVX2 / FMA, see jdec_vx and jg_vx */
     case JO_XLD:
         if (j->bt == OT_MEM) { fl_flush(j->lvb); j_ea(j, &rb, &off); vm_ldm(j->mmx, 0, rb, off); } else vm_ldc(j->mmx, 0, j->br);

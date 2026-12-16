@@ -2,7 +2,7 @@
 /* ------------------------------------------------------------ decoder (static, no guest state) */
 enum { OT_NONE, OT_REG, OT_MEM, OT_IMM };
 enum { JO_FB, JO_FBT, JO_NOP, JO_MOV, JO_MOVX, JO_LEA, JO_PUSH, JO_POP, JO_ALU, JO_NOT, JO_NEG, JO_SHIFT, JO_IMUL,
-       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_MOVFS, JO_MOVTS, JO_PUSHSR, JO_POPSR, JO_CX, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_VX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_FLAGOP, JO_PUSHA, JO_SMALL32, JO_JRCXZ, JO_IRET };
+       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_MOVFS, JO_MOVTS, JO_PUSHSR, JO_POPSR, JO_CX, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_VX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_FLAGOP, JO_PUSHA, JO_SMALL32, JO_JRCXZ, JO_IRET, JO_SSEN };
 /* JO_VEX kinds (JI.t): the BMI1 / BMI2 general-register instructions behind a C4 prefix. The ones that write flags come first (VX_BEXTR writes them too, but sits last so the numbers of the others stay). */
 enum { VX_ANDN, VX_BLSR, VX_BLSMSK, VX_BLSI, VX_BZHI, VX_SHLX, VX_SARX, VX_SHRX, VX_RORX, VX_MULX, VX_PDEP, VX_PEXT, VX_BEXTR };
 /* JO_VX kinds (JI.t): VEX-encoded (AVX / AVX2) vector instructions of map 0F, 128 and 256 bits wide. JI.hq = VEX.L, JI.hoff = vvvv (the first source), JI.ar = ModRM.reg,
@@ -403,6 +403,69 @@ static int jdec_vx(JI *j, const u8 **pq, int two) {
     *pq = p; return 1;
 }
 
+/* Legacy (non-VEX) SSE instructions that have an exact NEON sequence. JO_SSEN: t = SN_* kind, sz = lane size / variant, ar = destination, br = source
+ * (bt = OT_MEM: a memory source), imm = the immediate. Only the low 128 bits of the destination are written: the upper half of the ymm register is kept. */
+enum { SN_PMADDWD, SN_PMADDUBSW, SN_PSADBW, SN_PMULH, SN_PMULHRSW, SN_PMULDQ, SN_PACKSS, SN_PHADD, SN_PHADDSW, SN_PSIGN, SN_SHIFT, SN_DUP, SN_PSHUFW,
+       SN_BLEND, SN_BLENDV, SN_PMINMAX, SN_CVTDQ2PD, SN_PINSR, SN_PEXTR };
+/* op0 = the 0F byte. Returns the end of the instruction, or NULL when it is not handled here (j is then unchanged). */
+static const u8 *jdec_ssen(JI *j, const u8 *op0, int p66, int pf3, int pf2, int w) {
+    if (op0[0] != 0x0F) return NULL;
+    const u8 *p = op0 + 1; u8 o = *p++; int map = 1;
+    if (o == 0x38) { map = 2; o = *p++; } else if (o == 0x3A) { map = 3; o = *p++; }
+    const int only66 = p66 && !pf3 && !pf2;
+    int k = -1, sz = 0, nimm = 0, greg = 0;                  /* greg: 1 = the rm operand is a general register, 2 = the reg operand is */
+    if (map == 1) {
+        if (o == 0x12 && pf2 && !p66 && !pf3) { k = SN_DUP; sz = 0; }                    /* movddup */
+        else if (o == 0x12 && pf3 && !p66 && !pf2) { k = SN_DUP; sz = 1; }               /* movsldup */
+        else if (o == 0x16 && pf3 && !p66 && !pf2) { k = SN_DUP; sz = 2; }               /* movshdup */
+        else if (o == 0x70 && !p66 && pf2 != pf3) { k = SN_PSHUFW; sz = pf3; nimm = 1; }  /* pshuflw (F2) / pshufhw (F3) */
+        else if (o == 0xE6 && pf3 && !p66 && !pf2) k = SN_CVTDQ2PD;
+        else if ((o == 0x5D || o == 0x5F) && !pf3 && !pf2) { k = SN_PMINMAX; sz = (o == 0x5F) | p66 << 1; }   /* minps / maxps / minpd / maxpd */
+        else if (only66) switch (o) {
+            case 0xF5: k = SN_PMADDWD; break;
+            case 0xF6: k = SN_PSADBW; break;
+            case 0xE4: k = SN_PMULH; sz = 1; break;           /* pmulhuw */
+            case 0xE5: k = SN_PMULH; sz = 0; break;           /* pmulhw */
+            case 0x63: k = SN_PACKSS; sz = 0; break;          /* packsswb */
+            case 0x6B: k = SN_PACKSS; sz = 1; break;          /* packssdw */
+            case 0xD1: case 0xD2: case 0xD3: k = SN_SHIFT; sz = (o - 0xD1 + 1); break;              /* psrl w d q: sz = lane log2 */
+            case 0xE1: case 0xE2: k = SN_SHIFT; sz = (o - 0xE1 + 1) | 4; break;                      /* psra w d */
+            case 0xF1: case 0xF2: case 0xF3: k = SN_SHIFT; sz = (o - 0xF1 + 1) | 8; break;           /* psll w d q */
+            case 0xC4: k = SN_PINSR; sz = 1; nimm = 1; greg = 1; break;
+            case 0xC5: k = SN_PEXTR; sz = 1; nimm = 1; greg = 1; break;                              /* sz bit 4 set below: reg is the general register */
+            default: break;
+        }
+    } else if (map == 2 && only66) switch (o) {
+        case 0x01: case 0x02: k = SN_PHADD; sz = o; break;            /* phaddw / d: sz = lane log2 */
+        case 0x05: case 0x06: k = SN_PHADD; sz = (o - 4) | 4; break;  /* phsubw / d */
+        case 0x03: case 0x07: k = SN_PHADDSW; sz = o == 0x07; break;
+        case 0x04: k = SN_PMADDUBSW; break;
+        case 0x08: case 0x09: case 0x0A: k = SN_PSIGN; sz = o - 0x08; break;
+        case 0x0B: k = SN_PMULHRSW; break;
+        case 0x28: k = SN_PMULDQ; break;
+        case 0x10: k = SN_BLENDV; sz = 0; break;
+        case 0x14: k = SN_BLENDV; sz = 2; break;
+        case 0x15: k = SN_BLENDV; sz = 3; break;
+        default: break;
+    } else if (map == 3 && only66) switch (o) {
+        case 0x0C: k = SN_BLEND; sz = 2; nimm = 1; break;
+        case 0x0D: k = SN_BLEND; sz = 3; nimm = 1; break;
+        case 0x0E: k = SN_BLEND; sz = 1; nimm = 1; break;
+        case 0x14: case 0x15: case 0x16: k = SN_PEXTR; sz = o == 0x16 ? (w ? 3 : 2) : o - 0x14; nimm = 1; greg = 1; break;
+        case 0x20: k = SN_PINSR; sz = 0; nimm = 1; greg = 1; break;
+        case 0x22: k = SN_PINSR; sz = w ? 3 : 2; nimm = 1; greg = 1; break;
+        default: break;
+    }
+    if (k < 0) return NULL;
+    JM m; jmodrm(&p, j, &m, nimm);
+    if (greg && m.ismem) return NULL;                        /* memory forms of pinsr / pextr stay with the helper */
+    j->op = JO_SSEN; j->t = (u8) k; j->sz = (u8) sz; j->fr = j->fw = 0;
+    j->at = OT_REG; j->ar = (u8) m.reg; j->bt = m.ismem ? OT_MEM : OT_REG; j->br = (u8) m.rm;
+    if (k == SN_PEXTR && map == 3) { j->ar = (u8) m.rm; j->br = (u8) m.reg; }             /* pextrb/w/d/q r/m, xmm: ar = general destination, br = xmm source */
+    if (nimm) j->imm = *p++;
+    return p;
+}
+
 /* Decode one instruction. Returns 0 if its length is unknown (the translator ends the block before it). */
 static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
     memset(j, 0, sizeof *j);
@@ -424,6 +487,7 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
     j->ip = ip; j->rex = (u8) rex; j->seg = (u8) seg;
 #define FB() do { int nt_, tm_; const u8 *e_ = jfb_end(op0, p66, w, &nt_, &tm_); if (!e_ || e_ - s > 15) return 0; \
                   j->len = (u8)(e_ - s); j->op = tm_ ? JO_FBT : JO_FB; j->fr = j->fw = !nt_; \
+                  if (j->op == JO_FB && (g_jopt & JOPT_SSEN) && !lock && !a32 && jdec_ssen(j, op0, p66, pf3, pf2, w) == e_) return 1; \
                   if (j->op == JO_FB && (g_jopt & JOPT_HC)) { int cl_ = jhc_class(op0); if (cl_ == 5 && (p66 || pf3 || pf2 || lock || rex)) cl_ = -1; if (cl_ >= 0) {       /* a class entry of the interpreter: JO_HCI */ \
                       j->op = JO_HCI; j->t = (u8) cl_; j->sz2 = (u8)(p66 | pf3 << 1 | pf2 << 2 | a32 << 3 | lock << 4); \
                       j->hoff = (u8)(op0 - s) + (cl_ == 5 || cl_ == 3 ? 1 : cl_ == 1 || cl_ == 2 ? 3 : 2); j->imm = op0[cl_ == 5 || cl_ == 3 ? 0 : cl_ == 1 || cl_ == 2 ? 2 : 1]; \

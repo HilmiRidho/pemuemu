@@ -108,6 +108,58 @@ static int fp_insn(CPU*c, u32 i) {
     return -1;
 }
 static int simd_insn(CPU*c, u32 i) {
+    {   /* the forms used by the legacy-SSE translations (JO_SSEN) */
+        int rn_ = (i >> 5) & 31, rd_ = i & 31, rm_ = (i >> 16) & 31, q_ = (i >> 30) & 1, sz_ = (i >> 22) & 3, u_ = (i >> 29) & 1, es = 1 << sz_;
+        u8 n[16], m[16], t[16] = {0}; memcpy(n, c->v[rn_], 16); memcpy(m, c->v[rm_], 16);
+#define LU(p, k, z) ({ u64 x_ = 0; memcpy(&x_, (p) + (k) * (z), (size_t)(z)); x_; })
+#define LS(p, k, z) ((s64)(LU(p, k, z) << (64 - 8 * (z))) >> (64 - 8 * (z)))
+#define PUT(k, z, v) do { u64 x_ = (u64)(v); memcpy(t + (k) * (z), &x_, (size_t)(z)); } while (0)
+#define DONE() do { memcpy(c->v[rd_], t, 16); return 0; } while (0)
+        if ((i & 0x9F20FC00) == 0x0E20C000 && (sz_ == 1 || sz_ == 2)) {                  /* SMULL(2) / UMULL(2) */
+            for (int k = 0; k < 8 / es; k++) { int a = k + (q_ ? 8 / es : 0); PUT(k, es * 2, u_ ? LU(n, a, es) * LU(m, a, es) : (u64)(LS(n, a, es) * LS(m, a, es))); }
+            DONE(); }
+        if ((i & 0xBF20FC00) == 0x0E20BC00 && q_) {                                      /* ADDP (vector) */
+            int h = 8 / es; for (int k = 0; k < h; k++) { PUT(k, es, LU(n, 2 * k, es) + LU(n, 2 * k + 1, es)); PUT(h + k, es, LU(m, 2 * k, es) + LU(m, 2 * k + 1, es)); }
+            DONE(); }
+        if (((i & 0xBF20FC00) == 0x0E001800 || (i & 0xBF20FC00) == 0x0E005800) && q_) {   /* UZP1 / UZP2 */
+            int h = 8 / es, o = (i >> 14) & 1; for (int k = 0; k < h; k++) { PUT(k, es, LU(n, 2 * k + o, es)); PUT(h + k, es, LU(m, 2 * k + o, es)); }
+            DONE(); }
+        if (((i & 0xBF20FC00) == 0x0E002800 || (i & 0xBF20FC00) == 0x0E006800) && q_) {   /* TRN1 / TRN2 */
+            int h = 8 / es, o = (i >> 14) & 1; for (int k = 0; k < h; k++) { PUT(2 * k, es, LU(n, 2 * k + o, es)); PUT(2 * k + 1, es, LU(m, 2 * k + o, es)); }
+            DONE(); }
+        if ((i & 0xBF3FFC00) == 0x0E214800 && sz_ < 3) {                                 /* SQXTN(2) */
+            if (q_) memcpy(t, c->v[rd_], 8);
+            s64 mx = (1LL << (8 * es - 1)) - 1;
+            for (int k = 0; k < 8 / es; k++) { s64 v = LS(n, k, es * 2); PUT(k + (q_ ? 8 / es : 0), es, v < -mx - 1 ? -mx - 1 : v > mx ? mx : v); }
+            DONE(); }
+        if ((i & 0xBFFFFC00) == 0x0F118C00) {                                            /* RSHRN(2) Vd.4H, Vn.4S, #15 */
+            if (q_) memcpy(t, c->v[rd_], 8);
+            for (int k = 0; k < 4; k++) PUT(k + (q_ ? 4 : 0), 2, (LU(n, k, 4) + (1u << 14)) >> 15);
+            DONE(); }
+        if ((i & 0xFFE0FC00) == 0x6E207400) { for (int k = 0; k < 16; k++) t[k] = n[k] > m[k] ? n[k] - m[k] : m[k] - n[k]; DONE(); }       /* UABD .16B */
+        if ((i & 0xFF3FFC00) == 0x6E202800 && sz_ < 3) { for (int k = 0; k < 8 / es; k++) PUT(k, es * 2, LU(n, 2 * k, es) + LU(n, 2 * k + 1, es)); DONE(); }   /* UADDLP */
+        if ((i & 0x9F87FC00) == 0x0F00A400 && ((i >> 19) & 15)) {                        /* SSHLL(2) / USHLL(2) with shift 0: SXTL / UXTL */
+            int z = 1 << (31 - __builtin_clz((i >> 19) & 15));
+            if (((i >> 16) & 127) == (u32)(8 * z)) { for (int k = 0; k < 8 / z; k++) { int a = k + (q_ ? 8 / z : 0); PUT(k, z * 2, u_ ? LU(n, a, z) : (u64) LS(n, a, z)); } DONE(); }
+        }
+        if ((i & 0x9F20FC00) == 0x0E204400 && q_) {                                      /* SSHL / USHL: the count is the signed low byte of each lane of Vm */
+            int bits = 8 * es;
+            for (int k = 0; k < 16 / es; k++) { int sh = (int8_t) m[k * es]; u64 r;
+                if (sh >= 0) r = sh >= bits ? 0 : LU(n, k, es) << sh;
+                else if (u_) r = -sh >= bits ? 0 : LU(n, k, es) >> -sh;
+                else r = (u64)(LS(n, k, es) >> (-sh >= bits ? bits - 1 : -sh));
+                PUT(k, es, r); }
+            DONE(); }
+        if ((i & 0xFFA0FC00) == 0x6EA0E400) {                                            /* FCMGT .4S / .2D */
+            if (sz_ & 1) { for (int k = 0; k < 2; k++) { double a, b; memcpy(&a, n + 8 * k, 8); memcpy(&b, m + 8 * k, 8); PUT(k, 8, a > b ? ~0ULL : 0); } }
+            else for (int k = 0; k < 4; k++) { float a, b; memcpy(&a, n + 4 * k, 4); memcpy(&b, m + 4 * k, 4); PUT(k, 4, a > b ? ~0ULL : 0); }
+            DONE(); }
+        if ((i & 0xFFFFFC00) == 0x4E61D800) { for (int k = 0; k < 2; k++) { double v = (double) LS(n, k, 8); memcpy(t + 8 * k, &v, 8); } DONE(); }   /* SCVTF .2D */
+#undef LU
+#undef LS
+#undef PUT
+#undef DONE
+    }
     int rd = i & 31, rn = (i >> 5) & 31, rm = (i >> 16) & 31, q = (i >> 30) & 1;
     if ((i & 0xFFFFFC00) == 0x4E21D800) {                      /* SCVTF Vd.4S, Vn.4S (vector, integer): cvtdq2ps of the x86-64 JIT */
         u32 o[4]; for (int k = 0; k < 4; k++) { float f = (float) (s32) ((u32 *) c->v[rn])[k]; memcpy(&o[k], &f, 4); }
