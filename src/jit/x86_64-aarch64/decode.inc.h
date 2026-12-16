@@ -640,9 +640,9 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
     case 0x60: case 0x61:                                                                                  /* pusha / popa (i386 only) */
         if (!m32 || lock || !(g_jopt & JOPT_MISC)) FB();
         j->op = JO_PUSHA; j->t = op & 1; j->sz = p66 ? 2 : 4; break;
-    case 0xE2: {                                                                                           /* loop: ends the block like jecxz (t = 1) */
-        if (lock || !(g_jopt & JOPT_MISC) || (p66 && m32)) FB();
-        s8 rel = (s8) *p++; j->len = (u8)(p - s); j->op = JO_JRCXZ; j->t = 1; j->a32 = (u8)(a32 | m32); j->target = ip + j->len + (u64)(s64) rel; return 1; }
+    case 0xE0: case 0xE1: case 0xE2: {                                                                     /* loopne / loope / loop: ends the block like jecxz (t = 1 loop, 2 loopne, 3 loope; the last two read ZF) */
+        if (lock || !(g_jopt & JOPT_MISC) || (p66 && m32) || (op != 0xE2 && m32 && a32)) FB();        /* i386 loope / loopne with 0x67 count in cx: left to the interpreter */
+        s8 rel = (s8) *p++; j->len = (u8)(p - s); j->op = JO_JRCXZ; j->t = op == 0xE2 ? 1 : op == 0xE1 ? 3 : 2; j->fr = op != 0xE2; j->a32 = (u8)(a32 | m32); j->target = ip + j->len + (u64)(s64) rel; return 1; }
     case 0x9C: if (lock || (p66 && !m32) || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_PUSHF; j->sz = m32 && p66 ? 2 : slot; j->fr = 1; break;      /* pushf: reads every flag (the lazy state is flushed first); i386: 4-byte slot, 2 with 0x66 */
     case 0x9D: if (lock || (p66 && !m32) || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_POPF; j->sz = m32 && p66 ? 2 : slot; j->fw = 1; break;      /* popf: writes every flag the interpreter models */
     case 0x06: case 0x0E: case 0x16: case 0x1E:                                                            /* i386: push es / cs / ss / ds (the selector is c->sel) */

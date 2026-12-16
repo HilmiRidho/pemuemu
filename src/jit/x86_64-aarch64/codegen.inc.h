@@ -97,7 +97,8 @@ static void jh_small32(CPU *c, u64 a) {
 }
 static void jh_pusha(CPU *c, u64 n) { u64 sp0 = c->r[RSP]; for (int r = 0; r < 8; r++) push_n(c, r == RSP ? sp0 : c->r[r], (int) n); }
 static void jh_popa(CPU *c, u64 n) { for (int r = 7; r >= 0; r--) { u64 v = pop_n(c, (int) n); if (r != RSP) setr(c, r, (int) n, 0, v); } }
-static u64 jh_loop(CPU *c, u64 a32) { u64 v = a32 ? (u64)(u32)(c->r[RCX] - 1) : c->r[RCX] - 1; c->r[RCX] = v; return v; }
+/* loop / loopne / loope: arg bit 0 = 32-bit count, bits 1.. = 0 loop, 1 loopne, 2 loope. Returns non-zero when the branch is taken (rcx - 1 != 0 and, for the last two, ZF clear / set); the flags were flushed first */
+static u64 jh_loop(CPU *c, u64 a) { u64 v = (a & 1) ? (u64)(u32)(c->r[RCX] - 1) : c->r[RCX] - 1; c->r[RCX] = v; if (!v) return 0; u64 k = a >> 1; return k == 0 ? 1 : k == 1 ? !cond(c, 4) : (u64) cond(c, 4); }
 static void jh_popf(CPU *c, u64 n) {
     u64 v = pop_n(c, (int) n); if (n == 2) v |= RF(c) & ~0xffffULL;
     RF(c) = (v & (CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_ | 0x40000 | 0x200000)) | 0x202;
@@ -1987,7 +1988,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         u64 next = j->ip + j->len;
         fl_flush(1);
         if (j->t) {                                      /* loop: decrement, taken while the count is not zero */
-            j_hc(j, (void*) jh_loop, j->a32);
+            j_hc(j, (void*) jh_loop, (u64) j->a32 | (u64)(j->t - 1) << 1);
             u32 *z = a_cbz_fwd(0, 0);
             jx_direct(j->ip, j->target); jpatch19(z); jx_direct(j->ip, next);
             return 1;
