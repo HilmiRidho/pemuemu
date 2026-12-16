@@ -1,5 +1,5 @@
 /* 0F AE under the JIT: xsave / xsaveopt / xsavec / xrstor (glibc's _dl_runtime_resolve uses xrstor [rsp] and xrstor 0x40(%rsp)) and rdfsbase.
- * Instructions the JIT's JO_HCI helper does not implement must go to the interpreter, not end in SIGILL. */
+ * The memory forms run in the JIT's JO_HCI helper, rdfsbase in the interpreter; neither may end in SIGILL. */
 #include <stdio.h>
 #include <string.h>
 static unsigned char area[1024] __attribute__((aligned(64)));

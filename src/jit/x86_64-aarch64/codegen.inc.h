@@ -189,7 +189,7 @@ static void jh_hci(CPU *c, u64 ip, u64 pk) {
     case 1: case 2: if (sse38(c, &in, op, cls == 2) < 0) undef(c, (const u8*) ip, cls == 2 ? "0F3A" : "0F38"); break;
     case 5: if (vex_avx(c, &in, op == 0xC5) < 0) undef(c, (const u8*) ip, "VEX"); break;                 /* VEX: the opcode byte of pk is the C4 / C5 prefix, in.ip is behind it */
     case 3: if (x87(c, &in, (u8) op) < 0) undef(c, (const u8*) ip, "x87"); break;
-    default: {                                                   /* 0F AE: fxsave / fxrstor / ldmxcsr / stmxcsr / clflush, lfence / mfence / sfence */
+    default: {                                                   /* 0F AE: fxsave / fxrstor / ldmxcsr / stmxcsr / xsave / xrstor / xsaveopt / clflush, lfence / mfence / sfence */
         M m; modrm(c, &in, &m, 0);
         int ext = m.reg & 7;
         if (!m.ismem) { if (ext >= 5) { __atomic_thread_fence(__ATOMIC_SEQ_CST); break; } undef(c, (const u8*) ip, "opcode"); break; }
@@ -197,8 +197,10 @@ static void jh_hci(CPU *c, u64 ip, u64 pk) {
         else if (ext == 1) fx_restore(c, (const u8*) m.ea);
         else if (ext == 2) c->mxcsr = *(u32u*) m.ea;
         else if (ext == 3) *(u32u*) m.ea = c->mxcsr;
-        else if (ext == 7) g_clflush((const void*) m.ea);        /* clflush: really clean the line, see g_clflush() */
-        else undef(c, (const u8*) ip, "opcode");
+        else if (ext == 4) xsave_do(c, (u8*) m.ea, (c->r[RDX] << 32) | (u32) c->r[RAX], 0);      /* edx:eax: jhc_needs spills the pinned registers for memory forms */
+        else if (ext == 5) xrstor_do(c, (const u8*) m.ea, (c->r[RDX] << 32) | (u32) c->r[RAX]);
+        else if (ext == 6) { if (!in.p66) xsave_do(c, (u8*) m.ea, (c->r[RDX] << 32) | (u32) c->r[RAX], 0); }   /* xsaveopt; 66: clwb (no-op) */
+        else g_clflush((const void*) m.ea);                      /* /7 clflush: really clean the line, see g_clflush() */
         break; }
     }
 }

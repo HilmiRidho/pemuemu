@@ -7,7 +7,7 @@
 # cvttss2si / cvttsd2si (tests/guests/jit_cvt.c), cvtpi2ps / cvt(t)ps2pi and the pd forms with an MMX register (tests/guests/mmx_cvt.c) pmuludq (tests/guests/jit_pmul.c) and packed float arithmetic (tests/guests/jit_pfp.c).
 # BMI1 / BMI2 (VEX), ADX, MOVBE, LZCNT / TZCNT, RDRAND / RDSEED (tests/guests/jit_bmi.c) AES-NI / PCLMULQDQ (tests/guests/jit_crypto.c) and the SHA extensions (tests/guests/jit_sha.c).
 # jrcxz / jecxz in every flag state and as a loop head, rdrand / rdseed behind a branch never taken (tests/guests/jit_jrcxz.c).
-# xsave: xsave / xsaveopt / xsavec / xrstor and rdfsbase, which the JIT leaves to the interpreter (tests/guests/jit_xsave.c; needs an AVX host).
+# xsave: xsave / xsaveopt / xsavec / xrstor and rdfsbase, in the JIT (rdfsbase: interpreter) (tests/guests/jit_xsave.c; needs an AVX host).
 # avx2: scalar float, FMA, vcmp, conversions, vmovd / vmovq, broadcasts, shuffles, shifts, packs, blends, 128-bit lane operations (tests/guests/jit_avx2.c; needs an AVX2 + FMA host).
 # avx: VEX moves / logic / integer and packed float arithmetic / vpmovmskb / vzeroupper, 128 and 256 bits (tests/guests/jit_avx.c; needs an AVX2 host).
 # fldcw / fnstcw m16 in every addressing form, with the effect on rounding and precision and a faulting access (tests/guests/jit_fcw.c).
@@ -50,6 +50,11 @@ for g in xsave avx avx2 sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmu
         if diff -u "$T/native-$g" "$T/$v-$g.def" > "$T/diff"; then echo "jit_embed $g ($v = native): ok"; else cat "$T/diff"; echo "jit_embed $g ($v = native): FAILED"; rc=1; fi
     done
 done
+if [ -f "$T/g_xsave" ]; then       # xsave / xrstor (ld.so's symbol lookup) must not fall back to the interpreter
+    mkdir -p "$T/hx"; HOME="$T/hx" timeout 60 "$T/core_embed" "$T/g_xsave" > /dev/null 2>&1 || true
+    if grep -qE 'jit-fallback.*: (41 )?0f ae (24|2c|34|6c)' "$T/hx/.pemu/pemu.log" 2>/dev/null; then echo "jit_embed: xsave / xrstor still fall back: FAILED"; rc=1
+    else echo "jit_embed: xsave / xrstor no longer fall back: ok"; fi
+fi
 # what the JIT translates must not run through the interpreter any more (the register-operand guest uses no memory form, so even pmovsxbq/pmovzxbq are translated)
 if ! grep -q 'third opcode byte, executed fallbacks' "$T/stats-sse4_reg" && ! grep -q 'interpreter fallbacks executed' "$T/stats-sse4_reg"; then
     echo "jit_embed: no per-opcode fallback statistics in the JIT output: FAILED"; rc=1

@@ -186,9 +186,9 @@ static int jhc_class(const u8 *p) {
     u8 o = p[1];
     if (o == 0x38) return 1;
     if (o == 0x3A) return 2;
-    if (o == 0xAE) {                                              /* only the forms jh_hci implements: xsave / xrstor / xsaveopt and rdfsbase & co. stay with the interpreter */
+    if (o == 0xAE) {                                              /* only the forms jh_hci implements: rdfsbase & co. (F3, register form) stay with the interpreter */
         int ext = (p[2] >> 3) & 7, reg = (p[2] >> 6) == 3;
-        return (reg ? ext >= 5 : ext <= 3 || ext == 7) ? 4 : -1;
+        return !reg || ext >= 5 ? 4 : -1;
     }
     if (o == 0xC3) return -1;                                    /* movnti: an explicit case of the interpreter, not part of sse() */
     return jsse_ok(o) ? 0 : -1;
