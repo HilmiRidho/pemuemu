@@ -6,7 +6,8 @@
 cd "$(dirname "$0")/../.."
 B=$(cd "${1:-build}" && pwd); S=$(pwd)
 skip() { echo "linux7: $1, skipping"; [ -z "$PEMU_REQUIRE_TESTS" ] || { echo "linux7: FAILED (PEMU_REQUIRE_TESTS is set, a skip is not allowed)"; exit 1; }; exit 0; }
-[ "$(uname -m)" = x86_64 ] || skip "x86_64 host required"
+# x86_64-only by design: not a missing tool, so PEMU_REQUIRE_TESTS does not turn this skip into a failure (arm64 CI runner)
+[ "$(uname -m)" = x86_64 ] || { echo "linux7: x86_64 host required, skipping"; exit 0; }
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 gcc -O1 -w -static -o "$T/g" tests/guests/linux7_guest.c 2>/dev/null || skip "cannot build a static guest"
 gcc -O1 -w -static -o "$T/c" tests/guests/linux7_clone.c 2>/dev/null || skip "cannot build a static guest"

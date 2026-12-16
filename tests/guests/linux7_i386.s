@@ -20,11 +20,14 @@ _start:
     sys $192, $0, $8192, $3, $0x22, $-1          # mmap2
     movl %eax, page
     sys $462, page, $4096                         # mseal
+    cmpl $-38, %eax                               # ENOSYS: the host has no mseal (old kernel, container seccomp): skip the sealing steps
+    je xattr
     expect 0, 1
     sys $125, page, $4096, $1                     # mprotect
     expect -1, 2
     sys $91, page, $4096                          # munmap
     expect -1, 3
+xattr:
     sys $5, $path, $0101, $0644                   # open O_CREAT|O_WRONLY
     sys $463, $-100, $path, $0, $name, $args, $16 # setxattrat
     expect 0, 4
