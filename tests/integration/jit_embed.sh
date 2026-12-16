@@ -26,9 +26,10 @@ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
 $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
 rc=0
 export PEMU_X87_LEAN=1          # the bit-level x87 paths on (an aarch64 host runs them by default, an x86_64 host has them off): the x87 guest must give the FPU's results through them
-for g in avx avx2 sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87 x87move; do
-    case $g in avx) f=tests/guests/jit_avx.c; fl=-mavx2 ;; avx2) f=tests/guests/jit_avx2.c; fl="-mavx2 -mfma" ;; mmxcvt) f=tests/guests/mmx_cvt.c; fl= ;; sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg|bmi) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; crypto) f=tests/guests/jit_$g.c; fl="-maes -mpclmul -msse4.2" ;; sha) f=tests/guests/jit_$g.c; fl="-msha -msse4.2" ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
+for g in avx avx2 sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87 x87move shiftx; do
+    case $g in avx) f=tests/guests/jit_avx.c; fl=-mavx2 ;; avx2) f=tests/guests/jit_avx2.c; fl="-mavx2 -mfma" ;; mmxcvt) f=tests/guests/mmx_cvt.c; fl= ;; sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg|bmi) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; shiftx) f=tests/guests/jit_shiftx.c; fl="-mno-red-zone -DFULL" ;; crypto) f=tests/guests/jit_$g.c; fl="-maes -mpclmul -msse4.2" ;; sha) f=tests/guests/jit_$g.c; fl="-msha -msse4.2" ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
     if { [ $g = avx ] || [ $g = avx2 ]; } && ! grep -qw avx2 /proc/cpuinfo; then echo "jit_embed avx: host lacks avx2, skipping"; continue; fi
+    if [ $g = shiftx ] && ! grep -qw bmi2 /proc/cpuinfo; then echo "jit_embed shiftx: host lacks bmi2, skipping"; continue; fi
     if [ $g = pin ]; then
         command -v python3 >/dev/null || { echo "jit_embed pin: python3 missing, skipping"; continue; }
         python3 tests/guests/jit_pin_gen.py > "$T/jit_pin.c"; f=$T/jit_pin.c; fl=-no-pie     # fixed addresses: pointers in registers print the same natively and emulated
@@ -126,13 +127,21 @@ if ! grep -q 'run through a C helper' "$T/stats-mxcsr"; then echo "jit_embed: no
 elif grep 'run through a C helper' "$T/stats-mxcsr" | grep -q '\[p0 c4 ae\]'; then
     grep 'run through a C helper' "$T/stats-mxcsr"; echo "jit_embed: ldmxcsr / stmxcsr still run through a C helper: FAILED"; rc=1
 else echo "jit_embed: ldmxcsr / stmxcsr are translated: ok"; fi
-# BMI1 / BMI2 and movbe: the VEX instructions other than bextr, and movbe r32|r64, are translated (bextr, rdrand / rdseed, the 16-bit forms stay with the interpreter);
+# BMI1 / BMI2 (bextr included), movbe r32|r64 and the 16-bit lzcnt / tzcnt are translated (rdrand / rdseed stay with the interpreter, by design);
 # adcx / adox, aes* and pclmulqdq run through the helper of the 0F 38 / 0F 3A class, not through a generic fallback
 if ! grep -q 'interpreter fallbacks executed' "$T/stats-bmi"; then echo "jit_embed: no fallback statistics for the bmi guest: FAILED"; rc=1
 else
     c4=$(grep 'interpreter fallbacks executed' "$T/stats-bmi" | grep -oE ' c4 x[0-9]+' | sed 's/.* x//' | head -1); c4=${c4:-0}
-    if [ "$c4" -gt 7500 ] || grep 'run through a C helper' "$T/stats-bmi" | grep -qE '\[p0 c1 f[01]\]'; then
-        grep -E 'fallbacks executed|C helper' "$T/stats-bmi"; echo "jit_embed: BMI / movbe still fall back (c4 x$c4, only bextr may): FAILED"; rc=1
-    else echo "jit_embed: BMI1 / BMI2 (except bextr) and movbe are translated: ok"; fi
+    bc=$(grep 'interpreter fallbacks executed' "$T/stats-bmi" | grep -oE ' 0f b[cd] x[0-9]+' | sed 's/.* x//' | head -1); bc=${bc:-0}
+    if [ "$c4" -gt 0 ] || [ "$bc" -gt 0 ] || grep 'run through a C helper' "$T/stats-bmi" | grep -qE '\[p0 c1 f[01]\]'; then
+        grep -E 'fallbacks executed|C helper' "$T/stats-bmi"; echo "jit_embed: BMI / movbe / lzcnt / tzcnt still fall back (c4 x$c4, 0f bc / bd x$bc): FAILED"; rc=1
+    else echo "jit_embed: BMI1 / BMI2 (bextr too), movbe and the 16-bit lzcnt / tzcnt are translated: ok"; fi
+fi
+# shifts / rotates / rcl / rcr with the flags wanted or the count in cl, and pop [rsp+disp], are translated or run through a dedicated helper
+if grep -qw bmi2 /proc/cpuinfo; then
+    if ! grep -q 'interpreter fallbacks executed' "$T/stats-shiftx"; then echo "jit_embed: no fallback statistics for the shiftx guest: FAILED"; rc=1
+    elif grep 'interpreter fallbacks executed' "$T/stats-shiftx" | grep -E ' (c0|c1|d0|d1|d2|d3|8f|c4) x' > /dev/null; then
+        grep 'interpreter fallbacks executed' "$T/stats-shiftx"; echo "jit_embed: shifts / rotates / pop [rsp+disp] still fall back: FAILED"; rc=1
+    else echo "jit_embed: shifts / rotates / rcl / rcr and pop [rsp+disp] no longer fall back: ok"; fi
 fi
 exit $rc

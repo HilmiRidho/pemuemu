@@ -68,6 +68,8 @@ static u64 jh_bmif(CPU *c, u64 r, u64 cf, u64 sz) {
     if (g_par[(u8) r]) *f |= PF_;
     return r ? 0 : 1;
 }
+/* shifts / rotates the inline code does not cover (rcl / rcr, 8/16-bit by cl, flags wanted after a rotate or shift by cl): the interpreter's shiftop, without decoding the instruction again. tsz = t | size << 8 */
+static u64 jh_shift(CPU *c, u64 v, u64 n, u64 tsz) { return shiftop(c, (int) (tsz & 255), v, (unsigned) n, (int) (tsz >> 8)); }
 static u64 jh_pdep(u64 src, u64 mask) { return bmi_pdep(src, mask); }
 static u64 jh_pext(u64 src, u64 mask) { return bmi_pext(src, mask); }
 static u64 jh_ptf(CPU *c, u64 zf, u64 cf) { u64 *f = &RF(c); *f &= ~(u64)(CF_ | OF_ | AF_ | SF_ | PF_ | ZF_); if (zf) *f |= ZF_; if (cf) *f |= CF_; return cf ? 1 : 0; }   /* ptest: OF = SF = AF = PF = 0; returns CF for the host flags (LZ_CFX) */
@@ -1311,9 +1313,9 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
             if (j->at == OT_MEM) j_ea(j, &rb, &off);
             j_opld(9, j, 0, sz, rb, off);
             g_ld(10, RCX, 8, 0); a_andmask(10, 10, sf ? 6 : 5);
-            u32 *z = a_cbz_fwd(0, 10);
             a_shv(sf, j->t == 5 ? 1 : j->t == 7 ? 2 : 0, 11, 9, 10);
-            j_opst(11, j, sz, rb, off);                  /* the store may fault: the flags are written after it */
+            j_opst(11, j, sz, rb, off);                  /* also for a zero count: a 32-bit register destination is zero-extended. The store may fault: the flags are written after it */
+            u32 *z = a_cbz_fwd(0, 10);
             fl.kind = j->t == 5 ? LZ_SHR : j->t == 7 ? LZ_SAR : LZ_SHL; fl.sz = sz; fl_spill();
             jpatch19(z); fl.pend = 0; fl.nz = 0;         /* both paths: the flags are in memory */
             break;
@@ -1347,7 +1349,20 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
             fl.kind = LZ_CFX; fl.sz = sz; fl.nz = 1; fl.pend = 0;
             break;
         }
-        if (j->lva && (!(g_jopt & JOPT_SHFL) || j->cnt == 2 || !j->imm || j->t < 4 || sz < 4)) { fl_flush(j->lvb); j_fb(j); break; }   /* flags wanted: interpreter */
+        int viah = j->t == 2 || j->t == 3 || (sz < 4 && j->t >= 4 && (j->cnt == 2 || !(g_jopt & JOPT_INT)));
+        if (viah || (j->lva && (!(g_jopt & JOPT_SHFL) || j->cnt == 2 || !j->imm || j->t < 4 || sz < 4))) {
+            if (!(g_jopt & JOPT_HC)) { fl_flush(j->lvb); j_fb(j); break; }
+            fl_flush(1); fl.nz = 0;                      /* shiftop works on the flags in memory (rcl / rcr read CF, a zero count keeps them all) */
+            if (j->at == OT_MEM) j_ea(j, &rb, &off);
+            j_opld(0, j, 0, sz, rb, off);
+            a_mov(1, 0);
+            if (j->cnt == 2) g_ld(2, RCX, 8, 0); else a_movi(2, j->imm);
+            a_movi(3, (u64) j->t | (u64) sz << 8); a_mov(0, RCPU); j_callabs((void*) jh_shift);
+            a_mov(4, 0);
+            if (j->at == OT_MEM) j_ea(j, &rb, &off);
+            a_mov(0, 4); j_opst(0, j, sz, rb, off);
+            fl.nz = 0; fl.pend = 0; break;
+        }
         if (j->lva) {                                            /* shl/shr/sar by a non-zero immediate, flags wanted: keep them lazy (x9 = value, x10 = count, x11 = result) */
             fl_flush(j->lvb); fl.nz = 0;
             if (j->at == OT_MEM) j_ea(j, &rb, &off);
@@ -1586,6 +1601,15 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
             if (sz == 8) { a_mul(1, 2, 0, 1); a_mulh(0, 3, 0, 1); }
             else { a_mul(1, 2, 0, 1); a_lsr(1, 3, 2, 32); a_movw(2, 2); }
             g_st(2, vr, sz, 0); g_st(3, j->ar, sz, 0); break;
+        case VX_BEXTR:                                   /* bextr ar, r/m, vvvv: start = vvvv[7:0], length = vvvv[15:8]; (src >> start) & ((1 << length) - 1): 0 when start >= bits, no mask when length >= bits; the flags are those of "and" (CF = OF = 0) */
+            g_ld(0, vr, sz, 0); a_andmask(3, 0, 8); a_lsr(0, 4, 0, 8); a_andmask(4, 4, 8);        /* x3 = start, x4 = length */
+            a_shv(sf, 1, 2, 1, 3);                                                                 /* x2 = src >> (start modulo the width) */
+            a_addsubi_s(sf, 1, 31, 3, (u32) bits, 0); a_csel(sf, 2, 2, 31, 2);                     /* start >= bits (hs): x2 = 0 */
+            a_movn(sf, 3, 0, 0); a_shv(sf, 0, 3, 3, 4); a_log(sf, 0, 1, 3, 2, 3);                  /* x3 = x2 & ~(-1 << length) (the shift takes the count modulo the width) */
+            a_addsubi_s(sf, 1, 31, 4, (u32) bits, 0); a_csel(sf, 2, 2, 2, 3);                      /* length >= bits (hs): no mask, x2 stays */
+            g_st(2, j->ar, sz, 0);
+            if (j->lva) { a_mov(11, 2); a_log(sf, 3, 0, 31, 11, 11); fl.kind = LZ_LOGIC; fl.sz = sz; fl.nz = 1; fl.pend = 1; }   /* tst: the result is in x11 for the lazy flags, as after bsf */
+            break;
         default:                                         /* pdep / pext ar, vvvv, r/m (the mask) */
             g_ld(0, vr, sz, 0); j_callabs(k == VX_PDEP ? (void*) jh_pdep : (void*) jh_pext); g_st(0, j->ar, sz, 0); break;
         }
@@ -1593,12 +1617,14 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_BSWAP:
         g_ld(0, j->ar, sz, 0); a_rev(sf, 0, 0); g_st(0, j->ar, sz, 0); break;
     case JO_BSF: {
-        if (sz == 2 && j->sz2) { fl_flush(j->lvb); j_fb(j); break; }        /* 16-bit tzcnt/lzcnt: the interpreter */
         fl_flush(j->lvb); fl.nz = 0;                                         /* the compare below clobbers the host's flags; bsf defines ZF afresh */
         if (j->bt == OT_MEM) j_ea(j, &rb, &off);
         j_opld(0, j, 1, sz, rb, off);                                        /* x0 = source, zero-extended */
-        if (j->t == 0) { a_rbit(sf, 2, 0); a_clz(sf, 2, 2); }                /* bsf / tzcnt: clz(rbit(x)), the operand width for 0 */
-        else if (j->sz2) a_clz(sf, 2, 0);                                    /* lzcnt */
+        if (j->t == 0) {
+            if (sz == 2 && j->sz2) { a_movi(3, 0x10000); a_log(0, 1, 0, 3, 0, 3); a_rbit(0, 2, 3); a_clz(0, 2, 2); }       /* 16-bit tzcnt: ctz(x | 0x10000), 16 for 0 (the source sits zero-extended in a 32-bit register) */
+            else { a_rbit(sf, 2, 0); a_clz(sf, 2, 2); }                      /* bsf / tzcnt: clz(rbit(x)), the operand width for 0 */
+        }
+        else if (j->sz2) { a_clz(sf, 2, 0); if (sz == 2) a_addsubi_s(0, 1, 2, 2, 16, 0); }       /* lzcnt (16-bit: the 32-bit count minus 16, 16 for 0) */
         else { a_clz(sf, 2, 0); a_movi(3, (u64)(sz == 2 ? 31 : sz * 8 - 1)); a_addsub(sf, 1, 0, 2, 3, 2); }   /* bsr: width - 1 - clz (a 16-bit operand sits in a 32-bit register) */
         if (j->sz2) {
             g_st(2, j->ar, sz, 0);

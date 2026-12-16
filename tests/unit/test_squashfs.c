@@ -58,7 +58,7 @@ int main(void) {
     char T[] = "/tmp/sqtestXXXXXX"; if (!mkdtemp(T)) return 2;
     static const char *comps[] = { "none", "gzip", "xz", "xzbcj" }; static const int bss[] = { 4096, 131072 };
     for (int pad = 0; pad < 2; pad++) for (unsigned c = 0; c < 4; c++) for (unsigned b = 0; b < 2; b++) {
-        char cmd[1024], img[256], man[256], dir[256], lab[64];
+        char cmd[2048], img[256], man[256], dir[256], lab[64];
         snprintf(img, sizeof img, "%s/i.sqfs", T); snprintf(man, sizeof man, "%s/i.man", T); snprintf(dir, sizeof dir, "%s/out", T);
         snprintf(lab, sizeof lab, "%s/%d%s", comps[c], bss[b], pad ? "/pad" : "");
         snprintf(cmd, sizeof cmd, "rm -rf %s; mkdir %s; python3 tests/guests/mksquashfs_min.py %s --comp %s --bs %d %s > %s", dir, dir, img, comps[c], bss[b], pad ? "--pad" : "", man);

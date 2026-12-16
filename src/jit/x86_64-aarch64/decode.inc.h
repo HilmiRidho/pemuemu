@@ -3,8 +3,8 @@
 enum { OT_NONE, OT_REG, OT_MEM, OT_IMM };
 enum { JO_FB, JO_FBT, JO_NOP, JO_MOV, JO_MOVX, JO_LEA, JO_PUSH, JO_POP, JO_ALU, JO_NOT, JO_NEG, JO_SHIFT, JO_IMUL,
        JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_MOVFS, JO_MOVTS, JO_PUSHSR, JO_POPSR, JO_CX, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_VX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_FLAGOP, JO_PUSHA, JO_SMALL32, JO_JRCXZ, JO_IRET };
-/* JO_VEX kinds (JI.t): the BMI1 / BMI2 general-register instructions behind a C4 prefix. The ones that write flags come first. */
-enum { VX_ANDN, VX_BLSR, VX_BLSMSK, VX_BLSI, VX_BZHI, VX_SHLX, VX_SARX, VX_SHRX, VX_RORX, VX_MULX, VX_PDEP, VX_PEXT };
+/* JO_VEX kinds (JI.t): the BMI1 / BMI2 general-register instructions behind a C4 prefix. The ones that write flags come first (VX_BEXTR writes them too, but sits last so the numbers of the others stay). */
+enum { VX_ANDN, VX_BLSR, VX_BLSMSK, VX_BLSI, VX_BZHI, VX_SHLX, VX_SARX, VX_SHRX, VX_RORX, VX_MULX, VX_PDEP, VX_PEXT, VX_BEXTR };
 /* JO_VX kinds (JI.t): VEX-encoded (AVX / AVX2) vector instructions of map 0F, 128 and 256 bits wide. JI.hq = VEX.L, JI.hoff = vvvv (the first source), JI.ar = ModRM.reg,
  * JI.br / bt = ModRM.rm (register or memory). A 128-bit form clears the upper half of the destination (CPU.yh), a 256-bit one works on both halves (each is a NEON op). */
 enum { VXK_LOG, VXK_V3, VXK_FP, VXK_MOVLD, VXK_MOVST, VXK_ZUPPER, VXK_MSK, VXK_SMOV, VXK_SFP, VXK_FMA, VXK_MOVD, VXK_MOVDST, VXK_MOVQ, VXK_MOVQST, VXK_SCVTI, VXK_SCVTF, VXK_CVTT, VXK_COMIS, VXK_MXCSR,
@@ -545,7 +545,7 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
         jmodrm(&p, j, &m, op <= 0xC1 ? 1 : 0); if (BADM(m)) FB();
         int t = m.reg & 7;
         int rot16 = sz < 4 && t < 2 && (g_jopt & JOPT_ATOM);                    /* rol/ror r/m8|16, imm8: translated when the flags are dead */
-        if (t == 2 || t == 3 || (sz < 4 && !rot16 && (t < 4 || !(g_jopt & JOPT_INT)))) FB();
+        if ((t == 2 || t == 3 || (sz < 4 && !rot16 && (t < 4 || !(g_jopt & JOPT_INT)))) && !(g_jopt & JOPT_HC)) FB();
         j->op = JO_SHIFT; j->sz = (u8) sz; j->t = (u8) t; SETRM(m, 0);
         j->cnt = op <= 0xC1 ? 0 : op <= 0xD1 ? 1 : 2;
         if (j->cnt == 0) j->imm = (u8) *p++ & (sz == 8 ? 63 : 31); else if (j->cnt == 1) j->imm = 1;
@@ -554,7 +554,7 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
             /* rol/ror, a count in cl, a zero count: the flags are only partly written or not at all, so the old flags pass through. Neither fr nor fw:
              * they are live before the instruction exactly when they are live after it (as inc/dec). With a memory operand fr is kept, so that the
              * flags are in memory before an access that can fault. The interpreter fallback sees the merged flags because they are live then. */
-            if (j->at == OT_MEM) j->fr = 1;
+            if (j->at == OT_MEM || t == 2 || t == 3) j->fr = 1;      /* rcl / rcr read CF */
         } else j->fw = 1;
         break; }
     case 0xC2: if (m32 && p66) FB(); j->op = JO_RET; j->imm = (u16)(*p | p[1] << 8); p += 2; break;
@@ -575,8 +575,8 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
             const u8 *q = p; JI sv = *j;
             if (jdec_vx(j, &q, 0) && !(j->op == JO_VX && jvx_fp(j->t) && !(g_jopt & JOPT_FP))) { p = q; break; }
             *j = sv;
-        }                                                                                           /* three-byte VEX: BMI1 / BMI2 (map 0F38: andn F2, bls* F3, bzhi / pdep / pext F5, mulx F6, shlx / sarx / shrx F7; map 0F3A: rorx F0); bextr and the rest stay with the interpreter */
-        if (m32 || rex || p66 || pf3 || pf2 || lock || !(g_jopt & JOPT_MISC)) FB();                      /* (i386: BMI code is rare, and C4 may be les) */
+        }                                                                                           /* three-byte VEX: BMI1 / BMI2 (map 0F38: andn F2, bls* F3, bzhi / pdep / pext F5, mulx F6, bextr / shlx / sarx / shrx F7; map 0F3A: rorx F0); the rest stays with the interpreter */
+        if (rex || p66 || pf3 || pf2 || lock || !(g_jopt & JOPT_MISC) || (m32 && (p[0] & 0xC0) != 0xC0)) FB();      /* i386: C4 is a VEX prefix only when both top bits of the next byte are set, else it is les */
         u8 b1 = p[0], b2 = p[1], o3 = p[2]; int map = b1 & 31, pp = b2 & 3, vw = b2 >> 7, k = -1;
         if ((b2 & 4) || (map != 2 && map != 3)) FB();
         if (map == 3) { if (o3 == 0xF0 && pp == 3) k = VX_RORX; }
@@ -585,16 +585,17 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
         case 0xF3: if (pp == 0) { int e = (p[3] >> 3) & 7; if (e >= 1 && e <= 3) k = VX_BLSR + e - 1; } break;
         case 0xF5: k = pp == 0 ? VX_BZHI : pp == 2 ? VX_PEXT : pp == 3 ? VX_PDEP : -1; break;
         case 0xF6: if (pp == 3) k = VX_MULX; break;
-        case 0xF7: k = pp == 1 ? VX_SHLX : pp == 2 ? VX_SARX : pp == 3 ? VX_SHRX : -1; break;         /* pp 0 = bextr */
+        case 0xF7: k = pp == 0 ? VX_BEXTR : pp == 1 ? VX_SHLX : pp == 2 ? VX_SARX : VX_SHRX; break;
         }
         if (k < 0) FB();
         j->rex = (u8)(0x40 | vw << 3 | (~b1 >> 7 & 1) << 2 | (~b1 >> 6 & 1) << 1 | (~b1 >> 5 & 1));
         p += 3; jmodrm(&p, j, &m, map == 3); if (BADM(m)) FB();
-        j->op = JO_VEX; j->t = (u8) k; j->sz = vw ? 8 : 4; j->sz2 = (u8)((~b2 >> 3) & 15); SETRM(m, 1);
+        if (m32) { vw = 0; j->rex = 0x40; }                                                          /* i386: VEX.W, VEX.B and the top bit of vvvv are ignored */
+        j->op = JO_VEX; j->t = (u8) k; j->sz = vw ? 8 : 4; j->sz2 = (u8)((~b2 >> 3) & (m32 ? 7 : 15)); SETRM(m, 1);
         if (k >= VX_BLSR && k <= VX_BLSI) { j->at = OT_REG; j->ar = j->sz2; }                         /* destination = vvvv, source = r/m */
         else { j->at = OT_REG; j->ar = (u8) m.reg; }
         if (k == VX_RORX) j->imm = *p++ & (vw ? 63 : 31);
-        if (k <= VX_BZHI) j->fw = 1;
+        if (k <= VX_BZHI || k == VX_BEXTR) j->fw = 1;
         break; }
     case 0x8C: {                                                                                           /* mov r/m16, Sreg: constant selectors (same table as the interpreter); Wine's syscall dispatcher stores cs / ss this way */
         static const u16 sel[6] = { 0 /*es*/, 0x33 /*cs*/, 0x2b /*ss*/, 0 /*ds*/, 0 /*fs*/, 0 /*gs*/ };
@@ -619,7 +620,7 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
     case 0x8F:                                                                                             /* pop r/m64 (Wine's syscall dispatcher saves the return address and RFLAGS into its frame this way) */
         if (lock || p66) FB();
         jmodrm(&p, j, &m, 0); if (BADM(m) || (m.reg & 7)) FB();
-        if (m.ismem && j->base == RSP) FB();                                                               /* the address is formed with rsp already moved up by 8: interpreter */
+        if (m.ismem && j->base == RSP) j->disp += slot;                                                    /* the address is formed with rsp already moved up; the translated code computes it before the move */
         j->op = JO_POP; j->sz = slot; SETRM(m, 0); break;
     case 0x9E: case 0xF5:                                                                                  /* sahf / cmc: change some flags, keep the others */
         if (lock || !(g_jopt & JOPT_MISC)) FB();

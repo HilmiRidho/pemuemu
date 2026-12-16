@@ -24,7 +24,8 @@ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_EMBED -c tests/oracle/aarch64/oracle.c -
 $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
 $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
 rc=0
-for g in i386:-O0:-static:a i386:-O2:-static:a i386:-O2:-static-pie\ -fPIE:a i386_jit:-O0:-static: i386_legacy:-O2:-static:a i386_ldt:-O2:-static:a; do
+for g in i386:-O0:-static:a i386:-O2:-static:a i386:-O2:-static-pie\ -fPIE:a i386_jit:-O0:-static: i386_legacy:-O2:-static:a i386_ldt:-O2:-static:a i386_shiftx:-O2:-static:; do
+    if [ "${g%%:*}" = i386_shiftx ] && ! grep -qw bmi2 /proc/cpuinfo; then echo "jit_embed32 i386_shiftx: host lacks bmi2, skipping this guest"; continue; fi
     IFS=: read -r n o l arg <<EOF
 $g
 EOF
@@ -37,6 +38,9 @@ EOF
     if ( "$T/g_$id" $arg > "$T/nat-$id" 2>/dev/null ); then cmp -s "$exp" "$T/nat-$id" || echo "jit_embed32 $id: the expected file differs from a native run (not a failure of the JIT)"; fi
     if ! grep -q 'guest instructions translated' "$T/stats-$id"; then echo "jit_embed32 $id: the JIT translated nothing: FAILED"; rc=1; fi
     # i386_ldt does 0x66 ret / call / jmp on purpose: those are left to the interpreter by design, so the fallback check does not apply to it
+    if [ "$n" = i386_shiftx ] && grep 'interpreter fallbacks executed' "$T/stats-$id" | grep -E ' (c0|c1|d0|d1|d2|d3|8f|c4) x' > /dev/null; then
+        grep 'interpreter fallbacks executed' "$T/stats-$id"; echo "jit_embed32 $id: shifts / rotates / pop [esp+disp] / BMI still fall back: FAILED"; rc=1
+    fi
     if [ "$n" != i386_ldt ] && grep 'interpreter fallbacks executed' "$T/stats-$id" | grep -E ' (4[0-9a-f]|5[0-9a-f]|e8|c3|c8|c9|a[0-3]|e3|9f|f8|d7) x' > /dev/null; then
         grep 'interpreter fallbacks executed' "$T/stats-$id"; echo "jit_embed32 $id: inc / dec / push / pop / call / ret / leave / moffs / jecxz still fall back: FAILED"; rc=1
     fi

@@ -382,7 +382,7 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
         break; }
     case 0xC4: case 0xC5: {                                   /* VEX: BMI1 / BMI2 general-register forms (bmi.inc.h), the vector instructions in avx.inc.h */
         if (in.rex || in.p66 || in.rep || in.repne || in.lock) goto bad;      /* a legacy prefix or REX before a VEX prefix is #UD */
-        const u8 *ip0 = in.ip;
+        u8 *ip0 = in.ip;
         if (op == 0xC4) { u8 b2 = ip0[1], o3 = ip0[2]; int mp = ip0[0] & 31;
             if (!(b2 & 4) && ((mp == 2 && (o3 == 0xF2 || o3 == 0xF3 || o3 == 0xF5 || o3 == 0xF6 || o3 == 0xF7)) || (mp == 3 && o3 == 0xF0)) && vex_gpr(c, &in) == 0) break;
             in.ip = ip0; in.rex = 0; in.w = 0; }

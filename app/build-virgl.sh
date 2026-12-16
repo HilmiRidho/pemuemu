@@ -13,7 +13,7 @@
 #   VIRGL_URL    where to clone it from (default: github.com/Container-On-Android/virglrenderer, a third-party Android fork;
 #                upstream is gitlab.freedesktop.org/virgl/virglrenderer)
 #   EPOXY_SRC    libepoxy source tree (default: shallow clone of EPOXY_REF)
-#   EPOXY_REF    libepoxy tag (default: 1.5.10)
+#   EPOXY_REF    libepoxy branch, tag or commit id (default: the commit of 1.5.10)
 #   ANDROID_API  API level to compile for (default: 24 = minSdk of the app)
 set -e
 cd "$(dirname "$0")/.."
@@ -24,16 +24,23 @@ for t in meson ninja python3; do command -v "$t" >/dev/null || { echo "$t not fo
 API=${ANDROID_API:-24}
 VIRGL_REF=${VIRGL_REF:-main}
 VIRGL_URL=${VIRGL_URL:-https://github.com/Container-On-Android/virglrenderer.git}
-EPOXY_REF=${EPOXY_REF:-1.5.10}
+EPOXY_REF=${EPOXY_REF:-c84bc9459357a40e46e2fec0408d04fbdde2c973}   # the commit of libepoxy 1.5.10 (the tag is an annotated one)
 EPOXY_URL=${EPOXY_URL:-https://github.com/anholt/libepoxy.git}
 bin="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 W=$ROOT/build-virgl
 PREFIX=$W/prefix
 
-clone() {   # clone URL REF DIR
+clone() {   # clone URL REF DIR; REF is a branch, a tag or a full 40-digit commit id
     [ -d "$3/.git" ] && return 0
     rm -rf "$3"
-    git clone -q --depth 1 --branch "$2" "$1" "$3"
+    if printf %s "$2" | grep -Eq '^[0-9a-f]{40}$'; then
+        # a commit id is fetched by itself: `git clone --branch` on an annotated tag prints "refs/tags/X is not a commit!"
+        git init -q "$3" && git -C "$3" remote add origin "$1" &&
+        git -C "$3" -c advice.detachedHead=false fetch -q --depth 1 origin "$2" &&
+        git -C "$3" -c advice.detachedHead=false checkout -q FETCH_HEAD
+    else
+        git clone -q --depth 1 --branch "$2" "$1" "$3"
+    fi
 }
 mkdir -p "$W"
 # the copy kept in the repo (third_party/virglrenderer) is used when it is there; else upstream is cloned

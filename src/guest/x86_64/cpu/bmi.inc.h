@@ -27,6 +27,7 @@ static int vex_gpr(CPU*c, I*in) {
     int map = b1 & 31, pp = b2 & 3, vv = (~b2 >> 3) & 15, w = b2 >> 7;
     if ((b2 & 4) || (map != 2 && map != 3)) return -1;         /* VEX.L must be 0 (LZ); the other maps hold only vector instructions */
     in->ip += 3;
+    if (c->m32) { w = 0; vv &= 7; b1 |= 0xE0; }                 /* 32-bit code: VEX.W, VEX.B and the top bit of vvvv are ignored */
     in->rex = 0x40 | (w << 3) | ((~b1 >> 7 & 1) << 2) | ((~b1 >> 6 & 1) << 1) | (~b1 >> 5 & 1); in->w = w;
     int sz = w ? 8 : 4, bits = sz * 8; u64 mk = mskz(sz); M m; u64 src, r;
     if (map == 3) {

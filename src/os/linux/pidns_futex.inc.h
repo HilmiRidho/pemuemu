@@ -90,7 +90,14 @@ static long pns_lock_pi(u64 at, int op, const struct timespec *deadline, int vti
         u32 own = v & PFX_TID;
         if (own == (u32) vtid) return -EDEADLK;
         if (own && pns_owner_gone((int) own)) {
-            if (!(v & PFX_DIED) && !pns_robust_pending(at)) return -ESRCH;
+            if (!(v & PFX_DIED) && !pns_robust_pending(at)) {
+                /* the owner may have unlocked and exited since v was read: only a word that still names it is an error (the kernel re-reads too).
+                 * -ESRCH for a lock that was released makes glibc block the thread for ever */
+                u32 now;
+                if (!pns_word(at, &now)) return -EFAULT;
+                if (now != v) { v = now; continue; }
+                return -ESRCH;
+            }
             int r = pns_cas(at, &v, (u32) vtid | PFX_DIED | (v & PFX_WAITERS));
             if (r < 0) return -EFAULT;
             if (r) return 0;
