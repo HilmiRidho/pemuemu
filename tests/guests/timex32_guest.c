@@ -13,7 +13,9 @@ void _start(void) {
     t[0] = 0;
     long r = sc6(124, (long) t, 0, 0, 0, 0, 0);
     CHECK(r >= 0 && r <= 5, "adjtimex returns a clock state");
-    CHECK(t[9] > 1000000000 && t[10] >= 0 && t[10] < 1000000, "adjtimex: the time is plausible");
+    /* time.tv_usec holds NANOseconds when the host clock has STA_NANO (0x2000) set in status (chrony / ntpd do that), as the kernel documents. */
+    int sub_max = (t[5] & 0x2000) ? 1000000000 : 1000000;
+    CHECK(t[9] > 1000000000 && t[10] >= 0 && t[10] < sub_max, "adjtimex: the time is plausible");
     CHECK(t[11] > 0 && t[11] < 100000, "adjtimex: tick is set");
     CHECK(t[21] == 0 && t[31] == 0, "adjtimex: the padding words are zeroed, as the kernel does");
     int u[32]; for (int i = 0; i < 32; i++) u[i] = 0x55555555;
