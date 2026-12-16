@@ -17,10 +17,9 @@ Checked by `tests/integration/jit_embed32.sh` and, during development, on aarch6
 
 ## Syscalls
 
-- `ENOSYS` (logged): AIO (`io_setup`, ...), io_uring, `fanotify_*`, `vm86`, `set_robust_list`, `rseq`, 16-bit uid calls except `chown`.
+- `ENOSYS` (logged): AIO (`io_setup`, ...), io_uring, `vm86`, `set_robust_list`, `rseq`.
 - `EPERM`: everything refused for 64-bit guests (`src/proot/deny.inc.h`), `ptrace`, setting the clock.
-- `EINVAL`: `IPC_INFO`, `SEM_INFO`, `SHM_INFO`, `*_STAT`.
-- Translated (Linux 7.3.6): `modify_ldt` (see below), POSIX timers, message queues, `futex_*`, `*xattrat`, `mseal`, `fchmodat2`, `cachestat`, clock reading, `membarrier`, `mlock2`, pkeys, `sched_rr_get_interval`, `semtimedop_time64`, `name_to_handle_at`.
+- Translated (Linux 7.3.6): `modify_ldt` (see below), POSIX timers, message queues, `futex_*`, `*xattrat`, `mseal`, `fchmodat2`, `cachestat`, clock reading, `membarrier`, `mlock2`, pkeys, `sched_rr_get_interval`, `semtimedop_time64`, `name_to_handle_at`, 16-bit uid / gid calls, System V `*_INFO` / `*_STAT` / `*_STAT_ANY`, `fanotify_*`, `vmsplice`, `nice`, `pidfd_send_signal`.
 - Unlisted ABI-dependent `ioctl`: `ENOTTY`. ALSA is converted for `--audio`; a real card only gets device-info requests.
 
 ## Differences from Linux

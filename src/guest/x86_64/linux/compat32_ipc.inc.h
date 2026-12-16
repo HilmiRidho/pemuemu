@@ -1,6 +1,7 @@
 /* src/guest/x86_64/linux/compat32_ipc.inc.h - System V IPC of an i386 guest: ipc() and the direct calls (semget 393 ... msgctl 402). SPDX-License-Identifier: Apache-2.0
  * Included by compat32.inc.h.  Converted: the 64-bit ids of IPC_STAT / IPC_SET (semid64_ds, shmid64_ds, msqid64_ds: i386 has a 36-byte ipc64_perm and 4-byte times),
- * struct msgbuf (a 4-byte mtype) and the address of shmat, which must lie below 4 GiB.  IPC_INFO / SEM_INFO / SHM_INFO / *_STAT commands are not translated (EINVAL, logged). */
+ * the same structs of *_STAT / *_STAT_ANY, shminfo / shm_info (longs), struct msgbuf (a 4-byte mtype) and the address of shmat, which must lie below 4 GiB.
+ * seminfo and msginfo have no longs and are the same in both ABIs. */
 static void ipcperm_out(u8 *o, const u8 *s) {
     memcpy(o, s, 20); *(u16*)(o + 20) = (u16) *(const u32*)(s + 20); *(u16*)(o + 22) = 0; *(u16*)(o + 24) = *(const u16*)(s + 24); *(u16*)(o + 26) = 0;
 }
@@ -30,6 +31,24 @@ static long c32_ipcctl(CPU *c, int *noset, int kind, u32 id, u32 num, u32 cmd, u
         ipcset_in(k, PTR(arg), kind);
         return kind == 1 ? S(nr, SX(id), 0, 1, (uintptr_t) k, 0, 0) : S(nr, SX(id), 1, (uintptr_t) k, 0, 0, 0);
     }
+    int stat_ix = kind == 0 ? cmd == 13 || cmd == 15 : kind == 1 ? cmd == 18 || cmd == 20 : cmd == 11 || cmd == 13;   /* *_STAT, *_STAT_ANY: id is an index, the result an id */
+    if (stat_ix) {
+        memset(k, 0, sizeof k);
+        r = kind == 1 ? S(nr, SX(id), 0, cmd, (uintptr_t) k, 0, 0) : S(nr, SX(id), cmd, (uintptr_t) k, 0, 0, 0);
+        if (r >= 0) { u8 o[96]; shmstat_out(o, k, kind); memcpy(PTR(arg), o, kind == 0 ? 84 : kind == 1 ? 64 : 88); }
+        return r;
+    }
+    if (kind == 0 && (cmd == 3 || cmd == 14)) {                  /* IPC_INFO: struct shminfo64, SHM_INFO: struct shm_info */
+        u64 v[9]; memset(v, 0, sizeof v);
+        r = S(nr, SX(id), cmd, (uintptr_t) v, 0, 0, 0);
+        if (r < 0) return r;
+        u32u *o = PTR(arg);
+        if (cmd == 3) { if (v[0] > 0x7fffffff) v[0] = 0x7fffffff; for (int j = 0; j < 9; j++) o[j] = v[j] > 0xffffffffULL ? 0xffffffffu : (u32) v[j]; }   /* shmmax is cut to INT_MAX, as by Linux */
+        else { o[0] = (u32) v[0]; for (int j = 1; j < 6; j++) o[j] = (u32) v[j]; }
+        return r;
+    }
+    if (kind == 1 && (cmd == 3 || cmd == 19)) return S(nr, SX(id), 0, cmd, arg, 0, 0);    /* IPC_INFO, SEM_INFO */
+    if (kind == 2 && (cmd == 3 || cmd == 12)) return S(nr, SX(id), cmd, arg, 0, 0, 0);    /* IPC_INFO, MSG_INFO */
     if (kind == 0 && (cmd == 11 || cmd == 12)) return S(nr, SX(id), cmd, 0, 0, 0, 0);
     if (kind == 1 && (cmd == 11 || cmd == 12 || cmd == 13 || cmd == 14 || cmd == 15 || cmd == 16 || cmd == 17)) return S(nr, SX(id), SX(num), cmd, arg, 0, 0);
     log_ev("unsupported-syscall32", 117, "i386 System V IPC: control command %u of kind %d is not translated", cmd, kind);

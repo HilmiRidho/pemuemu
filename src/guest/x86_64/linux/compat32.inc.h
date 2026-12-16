@@ -219,7 +219,45 @@ static long c32_fcntl(CPU *c, int *noset, u32 fd, u32 cmd, u32 arg) {
     default: return -EINVAL;
     }
 }
-#define ID16(x) ((x) == 0xffffu ? 0xffffffffu : (x))
+/* the 16-bit uid / gid calls: an id argument is the low 16 bits of the register and 0xffff is -1; an id that does not fit comes back as the overflow id */
+#define ID16(x) ((u16) (x) == 0xffffu ? 0xffffffffu : (u32) (u16) (x))
+static u16 id16_out(u32 id) { return id > 0xffff ? 65534 : (u16) id; }
+static long c32_getid16(CPU *c, int *noset, u64 nr) {
+    long r = S(nr, 0, 0, 0, 0, 0, 0);
+    return r < 0 && r >= -4095 ? r : id16_out((u32) r);
+}
+static long c32_getresid16(CPU *c, int *noset, u64 nr, u32 a, u32 b, u32 d) {
+    u32 id[3]; long r = S(nr, (uintptr_t) &id[0], (uintptr_t) &id[1], (uintptr_t) &id[2], 0, 0, 0);
+    if (!r) { *(u16u*) PTR(a) = id16_out(id[0]); *(u16u*) PTR(b) = id16_out(id[1]); *(u16u*) PTR(d) = id16_out(id[2]); }
+    return r;
+}
+static long c32_getgroups16(CPU *c, int *noset, u32 size, u32 list) {
+    if ((s32) size < 0) return -EINVAL;
+    if (!size) return S(115, 0, 0, 0, 0, 0, 0);
+    if (size > 65536) size = 65536;
+    u32 *t = malloc((size_t) size * 4);
+    if (!t) return -ENOMEM;
+    long r = S(115, size, (uintptr_t) t, 0, 0, 0, 0);
+    for (long k = 0; k < r; k++) ((u16u*) PTR(list))[k] = id16_out(t[k]);
+    free(t); return r;
+}
+static long c32_setgroups16(CPU *c, int *noset, u32 size, u32 list) {
+    if (size > 65536) return -EINVAL;
+    u32 *t = malloc((size_t) size * 4 + 4);
+    if (!t) return -ENOMEM;
+    for (u32 k = 0; k < size; k++) t[k] = ID16(((const u16u*) PTR(list))[k]);
+    long r = S(116, size, (uintptr_t) t, 0, 0, 0, 0);
+    free(t); return r;
+}
+/* nice(inc): x86_64 has no such call, so it is getpriority + setpriority */
+static long c32_nice(CPU *c, int *noset, u32 inc) {
+    s32 i = (s32) inc; if (i < -40) i = -40; if (i > 40) i = 40;
+    long r = S(140, 0, 0, 0, 0, 0, 0);                    /* the raw call answers 20 - nice */
+    if (r < 0) return r;
+    s32 v = 20 - (s32) r + i; if (v < -20) v = -20; if (v > 19) v = 19;
+    r = S(141, 0, 0, SX(v), 0, 0, 0);
+    return r == -EACCES ? -EPERM : r;
+}
 
 static long compat32_gsys(CPU *c, int *noset) {
     u32 n = (u32) c->r[RAX], a = (u32) c->r[RBX], b = (u32) c->r[RCX], d = (u32) c->r[RDX], e = (u32) c->r[RSI], f = (u32) c->r[RDI], g = (u32) c->r[RBP];
@@ -242,6 +280,26 @@ static long compat32_gsys(CPU *c, int *noset) {
     case 15:  return S(90, a, b, 0, 0, 0, 0);                              /* chmod */
     case 19:  { r = S(8, SX(a), SX(b), d, 0, 0, 0); return r > 0x7fffffffL ? -EOVERFLOW : r; }   /* lseek */
     case 20:  return S(39, 0, 0, 0, 0, 0, 0);                              /* getpid */
+    case 23:  return S(105, ID16(a), 0, 0, 0, 0, 0);                       /* setuid, getuid, ... with 16-bit ids */
+    case 24:  return c32_getid16(c, noset, 102);
+    case 46:  return S(106, ID16(a), 0, 0, 0, 0, 0);
+    case 47:  return c32_getid16(c, noset, 104);
+    case 49:  return c32_getid16(c, noset, 107);
+    case 50:  return c32_getid16(c, noset, 108);
+    case 70:  return S(113, ID16(a), ID16(b), 0, 0, 0, 0);
+    case 71:  return S(114, ID16(a), ID16(b), 0, 0, 0, 0);
+    case 80:  return c32_getgroups16(c, noset, a, b);
+    case 81:  return c32_setgroups16(c, noset, a, b);
+    case 138: r = S(122, ID16(a), 0, 0, 0, 0, 0); return r < 0 && r >= -4095 ? r : id16_out((u32) r);
+    case 139: r = S(123, ID16(a), 0, 0, 0, 0, 0); return r < 0 && r >= -4095 ? r : id16_out((u32) r);
+    case 164: return S(117, ID16(a), ID16(b), ID16(d), 0, 0, 0);
+    case 165: return c32_getresid16(c, noset, 118, a, b, d);
+    case 170: return S(119, ID16(a), ID16(b), ID16(d), 0, 0, 0);
+    case 171: return c32_getresid16(c, noset, 120, a, b, d);
+    case 34:  return c32_nice(c, noset, a);
+    case 316: return iov32x(c, noset, 278, SX(a), b, d, e, 0);             /* vmsplice(fd, iov, nr, flags) */
+    case 338: return S(300, a, b, 0, 0, 0, 0);                             /* fanotify_init; the event structs are the same */
+    case 339: return S(301, SX(a), b, ((u64) e << 32) | d, SX(f), g, 0);   /* fanotify_mark: the u64 mask takes two registers */
     case 26:  return S(101, a, b, d, e, 0, 0);                             /* ptrace: refused by the deny table, EPERM, as for x86_64 guests */
     case 33:  return S(21, a, b, 0, 0, 0, 0);                              /* access */
     case 37:  return S(62, SX(a), b, 0, 0, 0, 0);                          /* kill */
@@ -551,8 +609,10 @@ static long compat32_gsys(CPU *c, int *noset) {
     case 447: return S(447, a, 0, 0, 0, 0, 0);                             /* memfd_secret(flags) */
     case 448: return S(448, SX(a), b, 0, 0, 0, 0);                         /* process_mrelease(pidfd, flags) */
     case 450: return S(450, a, b, d, e, 0, 0);                             /* set_mempolicy_home_node(start, len, home_node, flags) */
-    case 424: if (d) { log_noted = 1; return -ENOSYS; }                    /* pidfd_send_signal: a siginfo needs the i386 -> x86_64 conversion, not done; the usual NULL one is the plain call */
-              return S(424, SX(a), SX(b), 0, e, 0, 0);
+    case 424: {                                                            /* pidfd_send_signal(pidfd, sig, siginfo or NULL, flags) */
+        siginfo_t si;
+        if (d) siginfo_from32(&si, PTR(d));
+        return S(424, SX(a), SX(b), d ? (uintptr_t) &si : 0, e, 0, 0); }
     /* the ones deny.inc.h refuses for a 64-bit guest (EPERM), numbers only: a 32-bit guest meets the same answer instead of ENOSYS */
     case 428: case 429: case 430: case 431: case 432: case 433: case 438: case 440: case 442: case 443: case 444: case 445: case 446:
     case 457: case 458: case 460: case 467: case 470: case 472: return S(n, 0, 0, 0, 0, 0, 0);
