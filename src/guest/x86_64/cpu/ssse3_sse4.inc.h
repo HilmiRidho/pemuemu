@@ -5,8 +5,8 @@
  * 66 0F 3A DF) pclmulqdq (66 0F 3A 44) and the SHA extensions (NP 0F 38 C8-CD, NP 0F 3A CC); their helpers are in crypto.inc.h. The VEX-encoded BMI instructions (0F 38 / 0F 3A behind C4) are in bmi.inc.h. */
 static inline s16 sat16(s32 v) { return (s16)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }
 static inline u16 satu16(s32 v) { return (u16)(v > 65535 ? 65535 : v < 0 ? 0 : v); }
-static inline float rnd_f(float v, int md) { switch (md & 3) { case 0: return nearbyintf(v); case 1: return floorf(v); case 2: return ceilf(v); default: return truncf(v); } }
-static inline double rnd_d(double v, int md) { switch (md & 3) { case 0: return nearbyint(v); case 1: return floor(v); case 2: return ceil(v); default: return trunc(v); } }
+static inline float rnd_f(float v, int md) { if (v != v) return v + v; /* a signalling NaN comes back quiet, as on x86 */ switch (md & 3) { case 0: return nearbyintf(v); case 1: return floorf(v); case 2: return ceilf(v); default: return truncf(v); } }
+static inline double rnd_d(double v, int md) { if (v != v) return v + v; /* a signalling NaN comes back quiet, as on x86 */ switch (md & 3) { case 0: return nearbyint(v); case 1: return floor(v); case 2: return ceil(v); default: return trunc(v); } }
 
 /* PCMP{E,I}STR{I,M} (SDM vol. 2B "Intel SSE4.2 string and text instructions"). a = first operand (xmm1, its length is la),
  * b = second operand (xmm2/m128, length lb). Returns IntRes2 and sets CF/ZF/SF/OF. */

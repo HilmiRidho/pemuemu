@@ -423,9 +423,11 @@ static int jit_init(void) {
         jpin_map[8 + i] = (g_jopt & JOPT_PIN16) && !g_j32 ? (s8) jpin_ext[i] : -1;     /* i386 has no r8..r15: nothing to save around a helper call or at a block exit */
     }
 #ifdef PEMU_JIT_EMBED
+    g_jcrc = !!(g_jopt & JOPT_FPN);
     g_jacq = !(g_jopt & JOPT_ACQ) ? 0 : getenv("PEMU_JIT_LDAPR") ? 2 : 1;      /* the interpreter of tests/oracle/aarch64/ executes ldar/stlr, and ldapr (PEMU_EMBED only) */
     g_jrcpc = !!(g_jopt & JOPT_RCPC);                             /* the interpreter of tests/oracle/aarch64/ executes ldapur/stlur (and aborts on a misaligned one) */
 #else
+    g_jcrc = (g_jopt & JOPT_FPN) && (getauxval(AT_HWCAP) & (1ul << 7));          /* HWCAP_CRC32 */
     g_jacq = !(g_jopt & JOPT_ACQ) ? 0 : (getauxval(AT_HWCAP) & (1ul << 15)) ? 2 : 1;   /* HWCAP_LRCPC: FEAT_LRCPC (ldapr) */
     g_jrcpc = (g_jopt & JOPT_RCPC) && (getauxval(AT_HWCAP) & (1ul << 26));      /* HWCAP_ILRCPC: FEAT_LRCPC2 (ldapur/stlur) */
 #endif

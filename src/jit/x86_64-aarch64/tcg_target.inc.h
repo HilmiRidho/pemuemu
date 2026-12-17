@@ -111,6 +111,7 @@ static volatile int g_jstop;
 static volatile u32 g_jgen;
 static int g_jacq;                                             /* JOPT_ACQ is on and the host has no FEAT_LRCPC2: 1 = ldar/stlr, 2 = ldapr/stlr (HWCAP_LRCPC) for aligned integer accesses */
 static int g_jrcpc;                                            /* JOPT_RCPC is on and the host has FEAT_LRCPC2 (HWCAP_ILRCPC) */
+static int g_jcrc;                                             /* JOPT_FPN is on and the host has FEAT_CRC32 (HWCAP_CRC32): crc32 is translated */
 static int g_j32;                                              /* the guest is an i386 process (docs/COMPAT32.md): 32-bit decoding, 4-byte stack slots, 32-bit address wrap; set once before jit_init() */
 static int g_jmt;                                              /* the guest has more than one thread: translated code carries x86 memory-ordering barriers */
 static u32 *jt_start; static u64 jt_pc;                        /* block being translated (visible to its own chained exits only) */
@@ -149,7 +150,8 @@ static unsigned long long jst_fused, jst_xdead;                  /* statistics: 
 #define JOPT_X87  262144u               /* fldcw m16 / fnstcw m16: inline halfword load / store of the control word instead of the x87 helper; fld st(i), fxch, fst / fstp st(i), fld1, fldz inline (JO_HCI fast path) */
 #define JOPT_SSEN 524288u               /* legacy SSE integer / shuffle / blend / min-max forms as NEON (JO_SSEN) instead of a C helper call */
 #define JOPT_MISC 2048u                 /* bt/bts/btr/btc, popcnt, tzcnt/lzcnt with live flags, 8/16-bit shl/shr/sar by immediate with live flags, xchg r,r, cld/std, movlps/movhps/movlpd/movhpd/movlhps/movhlps, pshufb */
-static unsigned g_jopt = JOPT_MISC | JOPT_SHFL | JOPT_FP | JOPT_PIN | JOPT_SB | JOPT_RSB | JOPT_FCMP | JOPT_DIV | JOPT_CC | JOPT_INT | JOPT_ATOM | JOPT_RCPC | JOPT_SSE4 | JOPT_ARITH | JOPT_FUSE | JOPT_PIN16 | JOPT_ACQ | JOPT_HC | JOPT_X87 | JOPT_SSEN;   /* PEMU_JIT_OPT=<mask> overrides (0 = none): handy to bisect a misbehaving guest */
+#define JOPT_FPN  1048576u              /* float <-> int conversions, round*, dpps / dppd and crc32 as AArch64 instructions instead of a C helper call */
+static unsigned g_jopt = JOPT_FPN | JOPT_MISC | JOPT_SHFL | JOPT_FP | JOPT_PIN | JOPT_SB | JOPT_RSB | JOPT_FCMP | JOPT_DIV | JOPT_CC | JOPT_INT | JOPT_ATOM | JOPT_RCPC | JOPT_SSE4 | JOPT_ARITH | JOPT_FUSE | JOPT_PIN16 | JOPT_ACQ | JOPT_HC | JOPT_X87 | JOPT_SSEN;   /* PEMU_JIT_OPT=<mask> overrides (0 = none): handy to bisect a misbehaving guest */
 /* Register pinning: guest registers live in host registers while translated code runs, so an access is one register
  * operand and they survive chained block-to-block branches. The CPU struct is only written back when translated code is
  * left (jepi), around an interpreter fallback (j_pin_spill / j_pin_fill), around every C helper call for the

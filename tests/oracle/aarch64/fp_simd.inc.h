@@ -51,6 +51,8 @@ static int fp_insn(CPU*c, u32 i) {
     if ((i & 0xFF207C00) == 0x1E204000) {                      /* 1-source */
         int op = (i >> 15) & 0x3f;
         double v = fget(c, rn, type);
+        if (op >= 8 && op <= 15 && isnan(v)) {                 /* FRINT*: a NaN keeps its payload and comes back quiet */
+            u64 b = type ? c->v[rn][0] | 1ULL << 51 : (c->v[rn][0] & M32) | 1ULL << 22; c->v[rd][0] = b; c->v[rd][1] = 0; return 0; }
         switch (op) {
         case 0: fput(c, rd, type, v); if (type == 1) { u64 t = c->v[rn][0]; c->v[rd][0] = t; } else { u64 t = c->v[rn][0] & M32; c->v[rd][0] = t; } return 0;
         case 1: fput(c, rd, type, fabs(v)); return 0;
@@ -161,6 +163,29 @@ static int simd_insn(CPU*c, u32 i) {
 #undef DONE
     }
     int rd = i & 31, rn = (i >> 5) & 31, rm = (i >> 16) & 31, q = (i >> 30) & 1;
+    /* JOPT_FPN: FRINT[NPMZ] / FCVT[NZ]S (vector .4S / .2D) and FADDP (.4S / .2D) */
+    if (q && ((i & 0xFF3FEC00) == 0x4E218800)) {               /* bit 23: toward +inf / zero, bit 12: down / zero */
+        int dbl = (i >> 22) & 1, md = (int)((i >> 23) & 1) << 1 | (int)((i >> 12) & 1); u8 o[16];
+        for (int k = 0; k < (dbl ? 2 : 4); k++) {
+            if (dbl) { double x; memcpy(&x, (u8*) c->v[rn] + 8 * k, 8); x = x != x ? x + x : md == 0 ? nearbyint(x) : md == 1 ? floor(x) : md == 2 ? ceil(x) : trunc(x); memcpy(o + 8 * k, &x, 8); }
+            else { float x; memcpy(&x, (u8*) c->v[rn] + 4 * k, 4); x = x != x ? x + x : md == 0 ? nearbyintf(x) : md == 1 ? floorf(x) : md == 2 ? ceilf(x) : truncf(x); memcpy(o + 4 * k, &x, 4); }
+        }
+        memcpy(c->v[rd], o, 16); return 1;
+    }
+    if (q && ((i & 0xFFBFFC00) == 0x4E21A800 || (i & 0xFFBFFC00) == 0x4EA1B800)) {      /* FCVTNS / FCVTZS */
+        int dbl = (i >> 22) & 1, tz = (i & 0xFFBFFC00) == 0x4EA1B800; u8 o[16];
+        for (int k = 0; k < (dbl ? 2 : 4); k++) {
+            double x; if (dbl) memcpy(&x, (u8*) c->v[rn] + 8 * k, 8); else { float y; memcpy(&y, (u8*) c->v[rn] + 4 * k, 4); x = y; }
+            u64 r = fcvt_int(x, dbl, 0, tz ? 3 : 0); memcpy(o + (dbl ? 8 : 4) * k, &r, dbl ? 8 : 4);
+        }
+        memcpy(c->v[rd], o, 16); return 1;
+    }
+    if (q && (i & 0xFFA0FC00) == 0x6E20D400) {                 /* FADDP: pairs of Vn, then pairs of Vm */
+        u8 cat[32], o[16]; memcpy(cat, c->v[rn], 16); memcpy(cat + 16, c->v[rm], 16);
+        if ((i >> 22) & 1) for (int k = 0; k < 2; k++) { double a, b; memcpy(&a, cat + 16 * k, 8); memcpy(&b, cat + 16 * k + 8, 8); a += b; memcpy(o + 8 * k, &a, 8); }
+        else for (int k = 0; k < 4; k++) { float a, b; memcpy(&a, cat + 8 * k, 4); memcpy(&b, cat + 8 * k + 4, 4); a += b; memcpy(o + 4 * k, &a, 4); }
+        memcpy(c->v[rd], o, 16); return 1;
+    }
     if ((i & 0xFFFFFC00) == 0x4E21D800) {                      /* SCVTF Vd.4S, Vn.4S (vector, integer): cvtdq2ps of the x86-64 JIT */
         u32 o[4]; for (int k = 0; k < 4; k++) { float f = (float) (s32) ((u32 *) c->v[rn])[k]; memcpy(&o[k], &f, 4); }
         memcpy(c->v[rd], o, 16); return 1;

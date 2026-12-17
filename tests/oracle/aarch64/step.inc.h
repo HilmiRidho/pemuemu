@@ -161,6 +161,10 @@ static void step(CPU*c) {
             case 9: r = shiftv(a, 1, (int) b, sf); break;
             case 10: r = shiftv(a, 2, (int) b, sf); break;
             case 11: r = shiftv(a, 3, (int) b, sf); break;
+            case 20: case 21: case 22: case 23: {             /* CRC32C{B,H,W,X} */
+                int nb = 1 << (op - 20); u64 v = X(rm); u32 crc = (u32) a;
+                for (int k = 0; k < nb; k++) { crc ^= (u8)(v >> (8 * k)); for (int j = 0; j < 8; j++) crc = (crc >> 1) ^ (0x82F63B78u & (0u - (crc & 1))); }
+                r = crc; break; }
             default: undef(c, i); r = 0; }
             SET(rd, r & msk(sf));
         } else if ((i & 0x5FE00000) == 0x5AC00000) {          /* 1-source */

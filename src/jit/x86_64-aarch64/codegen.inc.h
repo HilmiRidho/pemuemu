@@ -843,6 +843,47 @@ static void j_alu_fused(const JI *j) {
  * The source is loaded first, so a faulting load leaves every register as it was. */
 static void q_2(u32 enc, int vd, int vn) { E(enc | (u32) vn << 5 | (u32) vd); }
 static void q_3(u32 enc, int vd, int vn, int vm) { E(enc | (u32) vm << 16 | (u32) vn << 5 | (u32) vd); }
+/* ------------------------------------------------------------ float -> int, round*, dpps (JOPT_FPN).
+ * AArch64 fcvt*s saturates and turns a NaN into 0; x86 gives the "integer indefinite" (the most negative value) for a NaN and for both kinds of overflow.
+ * Negative overflow already saturates to it, so only "NaN or >= 2^31 (2^63)" has to be patched. Conversions that round use nearest-even, as the interpreter does. */
+static void q_dupx(int sz, int vd, u64 v) { a_movi(0, v); E((sz == 8 ? 0x4E080C00u : 0x4E040C00u) | 0u << 5 | (u32) vd); }   /* dup vd.2d|4s, x0|w0 */
+static void q_ps2dq(int vd, int vs, int tr, int vm, int vt) {             /* vd = int32[4](vs); vm, vt scratch; vd may equal vs */
+    q_dupx(4, vt, 0x4F000000u); q_3(0x6EA0E400u, vm, vt, vs);             /* fcmgt: 2^31 > x (false for a NaN) */
+    q_2(tr ? 0x4EA1B800u : 0x4E21A800u, vd, vs);                          /* fcvtzs / fcvtns .4s */
+    q_dupx(4, vt, 0x80000000u); q_3(0x6E601C00u, vm, vd, vt); q_log(1, vd, vm, vm);        /* bsl */
+}
+static void q_pd2dq(int vd, int vs, int tr, int hi, int vm, int vt) {     /* two doubles -> two int32 in the low (hi = 0, upper half zeroed) or high half of vd; vs is clobbered */
+    q_2(tr ? 0x4EE19800u : 0x4E618800u, vs, vs);                          /* frintz / frintn .2d: round first, the limit is checked on the rounded value */
+    q_dupx(8, vt, 0x41E0000000000000ULL); q_3(0x6EE0E400u, vm, vt, vs);   /* 2^31 > x */
+    q_2(0x4EE1B800u, vs, vs);                                             /* fcvtzs .2d */
+    q_dupx(8, vt, 0xFFFFFFFF80000000ULL); q_3(0x6E601C00u, vm, vs, vt);
+    q_2(hi ? 0x4EA14800u : 0x0EA14800u, vd, vm);                          /* sqxtn(2): a result below INT32_MIN saturates to it */
+}
+static void vx_lane0(int sz, int vd, int vs) { if (sz == 8) q_ins2d(vd, 0, vs, 0); else q_ins4s(vd, 0, vs, 0); }       /* vd.lane0 = vs.lane0 */
+static void q_frint(int sz, int imm, int vd, int vs) {                    /* sz: 0 ps, 1 pd, 2 ss, 3 sd; imm: the round* immediate (bit 2: MXCSR.RC) */
+    static const u32 op[4][4] = { /* nearest, down, up, truncate */
+        { 0x4E218800u, 0x4E219800u, 0x4EA18800u, 0x4EA19800u }, { 0x4E618800u, 0x4E619800u, 0x4EE18800u, 0x4EE19800u },
+        { 0x1E244000u, 0x1E254000u, 0x1E24C000u, 0x1E25C000u }, { 0x1E644000u, 0x1E654000u, 0x1E64C000u, 0x1E65C000u } };
+    if (!(imm & 4)) { q_2(op[sz][imm & 3], vd, vs); return; }
+    a_ldst_u(2, 1, 0, RCPU, OFF_MXCSR);
+    u32 *odd = a_tbnz_fwd(13, 0), *up = a_tbnz_fwd(14, 0), *end[3];
+    q_2(op[sz][0], vd, vs); end[0] = a_b_fwd();
+    jpatch14(up); q_2(op[sz][2], vd, vs); end[1] = a_b_fwd();
+    jpatch14(odd); u32 *tz = a_tbnz_fwd(14, 0);
+    q_2(op[sz][1], vd, vs); end[2] = a_b_fwd();
+    jpatch14(tz); q_2(op[sz][3], vd, vs);
+    for (int i = 0; i < 3; i++) jpatch26(end[i]);
+}
+static void q_lanemask(int pd, unsigned bits, int vd, int vm) {           /* zero the lanes of vd whose bit is clear; vm scratch */
+    unsigned all = pd ? 3u : 15u; if ((bits & all) == all) return;
+    u64 lo, hi;
+    if (pd) { lo = (bits & 1) ? ~0ULL : 0; hi = (bits & 2) ? ~0ULL : 0; }
+    else { lo = ((bits & 1) ? 0xFFFFFFFFULL : 0) | ((bits & 2) ? 0xFFFFFFFF00000000ULL : 0); hi = ((bits & 4) ? 0xFFFFFFFFULL : 0) | ((bits & 8) ? 0xFFFFFFFF00000000ULL : 0); }
+    a_movi(0, lo); a_movi(1, hi);
+    E(0x4E081C00u | 0u << 5 | (u32) vm); E(0x4E181C00u | 1u << 5 | (u32) vm);     /* ins vm.d[0], x0; ins vm.d[1], x1 */
+    q_log(2, vd, vd, vm);
+}
+
 static void jg_ssen(const JI *j) {
     int rb, off, k = j->t, sz = j->sz;
     fl_flush(j->lvb);                                        /* a memory access or the shift count compare */
@@ -857,6 +898,19 @@ static void jg_ssen(const JI *j) {
         g_ld(0, j->br, sz == 3 ? 8 : 4, j->rex);
         q_ldc(0, OFF_X(j->ar));
         E(0x4E001C00u | (u32)((i << (sz + 1)) | 1 << sz) << 16 | 0u << 5 | 0u);
+        q_stc(0, OFF_X(j->ar)); return;
+    }
+    if (k == SN_CRC32) {                                     /* crc32c{b,h,w,x}: the x86 instruction is CRC-32C too. The source is read first (it may fault) */
+        if (j->bt == OT_MEM) j_ea(j, &rb, &off); else rb = off = 0;
+        j_opld(1, j, 1, sz, rb, off);
+        g_ld(0, j->ar, 4, j->rex);
+        E((sz == 8 ? 0x9AC05C00u : 0x1AC05000u | (u32)(sz == 1 ? 0 : sz == 2 ? 1 : 2) << 10) | 1u << 16 | 0u << 5 | 0u);
+        g_st(0, j->ar, 4, j->rex); return;
+    }
+    if (k == SN_ROUND && sz >= 2) {                          /* roundss / roundsd: element 0 only, the rest of the destination stays */
+        if (j->bt == OT_MEM) { j_ea(j, &rb, &off); f_ldm(sz == 2 ? 4 : 8, 1, rb, off); } else q_ldc(1, OFF_X(j->br));
+        q_ldc(0, OFF_X(j->ar));
+        q_frint(sz, (int) j->imm, 2, 1); vx_lane0(sz == 2 ? 4 : 8, 0, 2);
         q_stc(0, OFF_X(j->ar)); return;
     }
     if (j->bt == OT_MEM) {
@@ -921,6 +975,17 @@ static void jg_ssen(const JI *j) {
         if (sz & 1) q_3(gt, 2, 0, 1); else q_3(gt, 2, 1, 0);
         q_3(0x6E601C00u, 2, 0, 1); res = 2; break; }         /* bsl v2, v0, v1 */
     case SN_CVTDQ2PD: q_2(0x0F20A400u, 0, 1); q_2(0x4E61D800u, 0, 0); break;                  /* sxtl .2d, scvtf .2d (exact) */
+    case SN_CVT2DQ: q_ps2dq(0, 1, sz, 2, 3); break;
+    case SN_PD2DQ: q_pd2dq(0, 1, sz, 0, 2, 3); break;
+    case SN_ROUND: q_frint(sz, (int) j->imm, 0, 1); break;
+    case SN_DPP: {                                           /* dpps (sz 0) / dppd: multiply, keep the lanes of imm[7:4], add pairwise, store into the lanes of imm[3:0] */
+        u32 b = sz ? 1u << 22 : 0u;
+        q_3(0x6E20DC00u | b, 0, 0, 1);                       /* fmul (no fused multiply-add: x86 rounds the products) */
+        q_lanemask(sz, (unsigned) j->imm >> 4, 0, 3);
+        q_3(0x6E20D400u | b, 0, 0, 0);                       /* faddp: (p0 + p1, p2 + p3, ...) */
+        if (!sz) q_3(0x6E20D400u, 0, 0, 0);
+        q_lanemask(sz, (unsigned) j->imm, 0, 3);
+        break; }
     }
     q_stc(res, OFF_X(j->ar));
 }
@@ -941,7 +1006,6 @@ static void vx_ldrm(const JI *j, int L, int vl, int vh) {                       
 static void vx_lds(const JI *j, int sz, int v) {                                  /* the rm operand of a scalar instruction: sz bytes, the rest of v zero */
     if (j->bt == OT_MEM) { int rb, off; fl_flush(j->lvb); j_ea(j, &rb, &off); f_ldm(sz, v, rb, off); } else f_ldc(sz, v, OFF_X(j->br));
 }
-static void vx_lane0(int sz, int vd, int vs) { if (sz == 8) q_ins2d(vd, 0, vs, 0); else q_ins4s(vd, 0, vs, 0); }       /* vd.lane0 = vs.lane0 */
 static void vx_cmp(int pred, int dbl, int vd, int va, int vb, int vt) {           /* vd = mask of (va pred vb); va, vb stay; the 32 predicates of vcmpps (without the exception differences) */
     u32 s = dbl ? 1u << 22 : 0;
 #define VXC(base, d, n, m) E((base) | s | (u32)(m) << 16 | (u32)(n) << 5 | (u32)(d))
@@ -1024,6 +1088,24 @@ static void jg_vx(const JI *j) {
         }
         if (L) a_logsh(1, 0, 0, 2, 0, 16);
         g_st(0, j->ar, 4, 0); return;
+    case VXK_CVT2DQ:                                                             /* sz 0: from floats, sz 1: from doubles (always an xmm result); sz2: truncate */
+        vx_ldrm(j, L, 1, 3);
+        if (j->sz) {
+            q_pd2dq(4, 1, j->sz2, 0, 2, 5); if (L) q_pd2dq(4, 3, j->sz2, 1, 2, 5);
+            vx_res(d, 0, 4, 4);
+        } else {
+            q_ps2dq(4, 1, j->sz2, 2, 5); if (L) q_ps2dq(6, 3, j->sz2, 2, 5);
+            vx_res(d, L, 4, 6);
+        }
+        return;
+    case VXK_ROUND:                                                              /* sz: 0 ps, 1 pd, 2 ss, 3 sd */
+        if (j->sz >= 2) {
+            vx_lds(j, j->sz == 2 ? 4 : 8, 1); q_ldc(3, OFF_X(s1));
+            q_frint(j->sz, (int) j->imm, 2, 1); vx_lane0(j->sz == 2 ? 4 : 8, 3, 2); q_stc(3, OFF_X(d)); vx_hz(d); return;
+        }
+        vx_ldrm(j, L, 1, 3);
+        q_frint(j->sz, (int) j->imm, 4, 1); if (L) q_frint(j->sz, (int) j->imm, 6, 3);
+        vx_res(d, L, 4, 6); return;
     case VXK_LOG: case VXK_V3: case VXK_FP: case VXK_PMM: case VXK_PACK: case VXK_PSHUFB: case VXK_ALIGNR:
         vx_ldrm(j, L, 1, 3); vx_ldreg(s1, L, 0, 2);
         vx_op3(j, 4, 0, 1, 5); if (L) vx_op3(j, 6, 2, 3, 7);
@@ -1968,14 +2050,25 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         q_log(2, 1, 1, 2);                               /* and v1, v1, v2 */
         E(0x4E010000u);                                  /* tbl v0.16b, {v0.16b}, v1.16b */
         q_stc(0, OFF_X(j->ar)); break;
-    case JO_CVTTF2SI:                                    /* the flags are not touched; the helper call clobbers x9-x11 and the host flags, so they are flushed first (as for an interpreter fallback) */
+    case JO_CVTTF2SI: {                                  /* cvt(t)ss2si / cvt(t)sd2si: j->t = 1 rounds to nearest. The guest flags are not touched; the host flags are */
+        const int d = j->sz2 == 8, q = j->sz == 8;
         fl_flush(j->lvb);
         if (j->bt == OT_MEM) { j_ea(j, &rb, &off); f_ldm(j->sz2, 1, rb, off); } else f_ldc(j->sz2, 1, OFF_X(j->br));
-        f_tox(j->sz2, 0, 1);                             /* x0 = the raw bits (w0 for a float) */
-        a_movi(1, (u64)((j->sz2 == 8 ? 1 : 0) | (j->sz == 8 ? 2 : 0)));
-        j_callabs((void*) jh_cvttf);
         fl.nz = 0;
-        g_st(0, j->ar, j->sz, 0); break;                 /* a 32-bit result is zero-extended by the helper */
+        if (!(g_jopt & JOPT_FPN)) {
+            f_tox(j->sz2, 0, 1);                         /* x0 = the raw bits (w0 for a float) */
+            a_movi(1, (u64)(d | q << 1));
+            j_callabs((void*) jh_cvttf);
+        } else {
+            if (j->t) q_2(d ? 0x1E644000u : 0x1E244000u, 1, 1);                          /* frintn */
+            a_movi(1, q ? (d ? 0x43E0000000000000ULL : 0x5F000000u) : (d ? 0x41E0000000000000ULL : 0x4F000000u));
+            E((d ? 0x9E670000u : 0x1E270000u) | 1u << 5 | 2u);                           /* fmov d2, x1 / s2, w1: the limit */
+            E((q ? 0x9E380000u : 0x1E380000u) | (d ? 1u << 22 : 0u) | 1u << 5 | 0u);     /* fcvtzs x0|w0, d1|s1 */
+            a_movi(1, q ? 0x8000000000000000ULL : 0x80000000ULL);
+            f_cmp(j->sz2, 1, 2);
+            a_csel(q, 5 /* pl: >= or unordered */, 0, 1, 0);
+        }
+        g_st(0, j->ar, j->sz, 0); break; }               /* a 32-bit result is zero-extended */
     case JO_XABS:                                        /* pabsb/w/d: smax(x, 0 - x). The most negative value maps to itself, like pabs; only encodings that q_v3/q_log already use */
         if (j->bt == OT_MEM) { fl_flush(j->lvb); j_ea(j, &rb, &off); q_ldm(1, rb, off); } else q_ldc(1, OFF_X(j->br));
         q_log(0, 3, 3, 3);                               /* eor v3, v3, v3: zero */
