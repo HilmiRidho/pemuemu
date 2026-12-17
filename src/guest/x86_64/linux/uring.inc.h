@@ -17,12 +17,12 @@
  *     thread (both in uring_async.inc.h).
  *   - Links (IO_LINK / IO_HARDLINK), IO_DRAIN, CQE_SKIP_SUCCESS, LINK_TIMEOUT, multishot accept / recv / read / poll / timeout, ASYNC_CANCEL, timeouts with a completion
  *     count, provided buffers (legacy and ring), registered files and buffers, direct descriptors (file_index), eventfd, personalities, restrictions, probe,
- *     registered ring fds, NAPI registration (the settings and the static ids are kept and answered; no busy polling happens), EXT_ARG waits, SQE128 / CQE32, SQE_MIXED (NOP128 and URING_CMD128 take two entries), NO_MMAP, REGISTERED_FD_ONLY (with NO_MMAP: setup returns a registered ring index, no fd), R_DISABLED, CQ overflow list (IORING_FEAT_NODROP) are implemented, as are SQPOLL, URING_CMD
+ *     registered ring fds, NAPI registration (the settings and the static ids are kept and answered; no busy polling happens), EXT_ARG waits, SQE128 / CQE32, SQE_MIXED (NOP128 and URING_CMD128 take two entries), SQ_REWIND, NO_MMAP, REGISTERED_FD_ONLY (with NO_MMAP: setup returns a registered ring index, no fd), R_DISABLED, CQ overflow list (IORING_FEAT_NODROP) are implemented, as are SQPOLL, URING_CMD
  *     on sockets, WAITID, FUTEX_WAIT / WAKE / WAITV, per-ring BPF filters and ring resizing (the last four in uring_ext.inc.h).
  *
  * Not implemented (answered like a kernel without the feature, and left out of IORING_REGISTER_PROBE so a program falls back):
  *   - zero-copy receive (RECV_ZC, zcrx: it takes a hardware receive queue of a network card), URING_CMD on files other than sockets (NVMe passthrough) and
- *     SOCKET_URING_OP_TX_TIMESTAMP, CQE_MIXED / SQ_REWIND,
+ *     SOCKET_URING_OP_TX_TIMESTAMP, CQE_MIXED,
  *     memory regions, task-wide (fd -1) restrictions and BPF filters, a BPF payload for CONNECT.
  *   - Polling the ring fd with poll / epoll (a memfd is always readable).  After fork() the child keeps the ring but not the requests in flight; registered
  *     resources are per process.  A process that only received the ring fd (SCM_RIGHTS) can map the rings, not enter them.
@@ -63,7 +63,7 @@
 #define UR_SETUP_SQE_MIXED (1u << 19)
 #define UR_SETUP_SQ_REWIND (1u << 20)
 #define UR_SETUP_ALL ((1u << 21) - 1)
-#define UR_SETUP_UNSUPPORTED (UR_SETUP_CQE_MIXED | UR_SETUP_SQ_REWIND)
+#define UR_SETUP_UNSUPPORTED (UR_SETUP_CQE_MIXED)
 
 #define UR_FEAT_SINGLE_MMAP (1u << 0)
 #define UR_FEAT_NODROP (1u << 1)
@@ -723,6 +723,7 @@ static long ur_setup(u32 entries, u8 *pp) {
     if ((flags & UR_SETUP_SQ_AFF) && !(flags & UR_SETUP_SQPOLL)) return -EINVAL;
     if ((flags & UR_SETUP_SQPOLL) && (flags & (UR_SETUP_COOP_TASKRUN | UR_SETUP_TASKRUN_FLAG | UR_SETUP_DEFER_TASKRUN))) return -EINVAL;
     if (flags & UR_SETUP_UNSUPPORTED) return -EINVAL;
+    if ((flags & UR_SETUP_SQ_REWIND) && ((flags & UR_SETUP_SQPOLL) || !(flags & UR_SETUP_NO_SQARRAY))) return -EINVAL;   /* SQ_REWIND: no SQ array, no SQPOLL (io_uring_sanitise_params) */
     if ((flags & UR_SETUP_SQE128) && (flags & UR_SETUP_SQE_MIXED)) return -EINVAL;      /* 64-byte SQEs on a 128-byte ring make no sense (io_uring_validate_setup_flags) */
     if ((flags & UR_SETUP_REGISTERED_FD_ONLY) && !(flags & UR_SETUP_NO_MMAP)) return -EINVAL;      /* no fd to mmap: the program brings the memory */
     if ((flags & UR_SETUP_DEFER_TASKRUN) && !(flags & UR_SETUP_SINGLE_ISSUER)) return -EINVAL;
@@ -1508,7 +1509,8 @@ static long ur_prep(struct ur *r, struct ur_req *q) {
 }
 
 static long ur_submit(struct ur *r, u32 nr) {
-    u32 head = r->sq_head, tail = ur_ld(r, UR_RING_TAIL_SQ), entries = tail - head;
+    int rew = !!(r->flags & UR_SETUP_SQ_REWIND);                 /* SQ_REWIND: head and tail are ignored, the SQEs are read from index 0 on every call */
+    u32 head = rew ? 0 : r->sq_head, tail = ur_ld(r, UR_RING_TAIL_SQ), entries = rew ? r->sq_entries : tail - head;
     if (entries > r->sq_entries) entries = r->sq_entries;
     if (nr < entries) entries = nr;
     if (!entries) return 0;
@@ -1571,7 +1573,8 @@ static long ur_submit(struct ur *r, u32 nr) {
     } while (--left);
     if (chead) ur_enqueue(r, chead);                          /* a chain that the batch ends in the middle of runs as it is */
     if (left) ret -= left;
-    r->sq_head = head; ur_st(r, UR_RING_HEAD_SQ, head);
+    if (rew) r->sq_head = 0;                                     /* (the ring's head word stays 0) */
+    else { r->sq_head = head; ur_st(r, UR_RING_HEAD_SQ, head); }
     r->insubmit = 0;
     if (r->hold) ur_release(r);
     ur_reap_dead(r);
