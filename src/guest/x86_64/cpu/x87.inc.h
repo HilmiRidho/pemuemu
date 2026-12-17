@@ -286,7 +286,10 @@ static long double x_rdir(int rc, long double s, long double e, int sc, int bits
         long double m = ldexpl(ms, k), fl = floorl(m);
         frac = m != fl;
         if (frac) { lo = fl; hi = fl + 1; }
-        else { lo = me < 0 ? fl - 1 : fl; hi = me > 0 ? fl + 1 : fl; frac = me != 0; }
+        else {                                                          /* s is on the grid: the exact value is a sliver above or below it */
+            long double dn = 1;                                          /* unit below s: below a power of two the spacing is half as wide (not in the denormal range, where it is uniform) */
+            if (me < 0 && fl == ldexpl(1.0L, bits - 1) && (!clamp || sp - 1 >= -16381 - bits)) dn = 0.5L;
+            lo = me < 0 ? fl - dn : fl; hi = me > 0 ? fl + 1 : fl; frac = me != 0; }
     }
     *inex = frac;
     int upm = rc == 2 ? !sg : rc == 1 ? sg : 0;                         /* round the magnitude up? */
@@ -409,17 +412,19 @@ static long double x_arith(CPU*c, int k, long double a, long double b) {
         else { p1 = fa / fb; e1 = fmal(-p1, fb, fa); up1 = (e1 > 0) != (fb < 0); sc = ea - eb; }
         long double t = ldexpl(p1, sc + 16382);                              /* p1 * 2^sc in units of the smallest normal number */
         int tiny = fabsl(t) < 1 || (fabsl(t) == 1 && e1 != 0 && (up1 != 0) != (p1 > 0));
-        int pcb = x_pcbits(c);
+        int pcb = x_pcbits(c), tinyA = 0;                                    /* tinyA: tiny after rounding to the precision control with an unbounded exponent (masked UE) */
         {                                                                    /* one rounding of the exact value onto the final grid: the CPU's denormal grid depends on the precision control */
             long double ee = (k == 1 || e1 == 0) ? e1 : (((e1 > 0) == (fb > 0)) ? 1.0L : -1.0L);
             int ix, rr; s = x_rdir(rc, p1, ee, sc, pcb, &ix, &rr, 1); inex = ix; ru = rr;
             { int ex, e0; frexpl(p1, &e0); long double sa = 0; if (e0 + sc > 16300 && !(c->fcw & X_OE)) { sa = x_rdir(rc, p1, ee, sc - 24576, pcb, &ix, &rr, 0); frexpl(sa, &ex); } else ex = -100000;
               if (ex + 24576 > 16384) { c->fsw = (u16)((c->fsw & ~X_C1) | (rr ? X_C1 : 0)); x_exc(c, fl | X_OE | (ix ? X_PE : 0)); return sa; } }       /* unmasked OE */
+            tinyA = tiny;
+            if (tiny) { int ix2, rr2; long double sn = x_rdir(rc, p1, ee, sc + 24576, pcb, &ix2, &rr2, 0); if (fabsl(sn) >= 0x1p8194L) tinyA = 0; }   /* rounds up to 2^-16382: not tiny */
             if (tiny && !(c->fcw & X_UE)) { long double sb = x_rdir(rc, p1, ee, sc + 24576, pcb, &ix, &rr, 0);
               c->fsw = (u16)((c->fsw & ~X_C1) | (rr ? X_C1 : 0)); x_exc(c, fl | X_UE | (ix ? X_PE : 0)); return sb; }                                           /* unmasked UE */
         }
         if (isinf(s)) { fl |= X_OE | X_PE; ru = 1; if (x_noinf(rc, signbit(s))) { s = x_maxfin(pcb, signbit(s)); ru = 0; } }
-        else if (inex) { fl |= X_PE; if (tiny) fl |= X_UE; }
+        else if (inex) { fl |= X_PE; if (tinyA) fl |= X_UE; }
         c->fsw = (u16)((c->fsw & ~X_C1) | (ru ? X_C1 : 0)); x_exc(c, fl);
         return s;
     }
@@ -444,7 +449,7 @@ static long double x_arith(CPU*c, int k, long double a, long double b) {
         fl |= X_OE | X_PE; ru = 1;
         if (x_noinf(rc, signbit(r))) { r = x_maxfin(pcb, signbit(r)); ru = 0; }
     }
-    else if (inex) { fl |= X_PE; if (x_den(r)) fl |= X_UE; }
+    else if (inex) { fl |= X_PE; if (x_den(r) || r == 0) fl |= X_UE; }          /* r == 0: a tiny exact value that rounded to zero */
     c->fsw = (u16)((c->fsw & ~X_C1) | (ru ? X_C1 : 0)); x_exc(c, fl);
     return r;
 }
@@ -743,10 +748,15 @@ static int x87m(CPU*c, u8 op, const M*pm) {
         switch (op) {
         case 0xD8: case 0xDC: case 0xDA: case 0xDE: {
             u16 o = x_begin(c);
-            if (op == 0xD8) { float f; memcpy(&f, (void*) ea, 4); v = x_from_f(c, f); }
-            else if (op == 0xDC) { double d; memcpy(&d, (void*) ea, 8); v = x_from_d(c, d); }
+            u16 de0 = c->fsw & X_DE; int msn = 0, mnan = 0;                 /* the memory operand is a signalling / any NaN: it is not a denormal operand, and the NaN selection must see it unquieted */
+            if (op == 0xD8) { float f; memcpy(&f, (void*) ea, 4); u32 b; memcpy(&b, &f, 4); mnan = (b & 0x7fffffff) > 0x7f800000; msn = mnan && !(b & 0x400000); v = x_from_f(c, f); }
+            else if (op == 0xDC) { double d; memcpy(&d, (void*) ea, 8); u64 b; memcpy(&b, &d, 8); mnan = (b & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL; msn = mnan && !(b & 0x8000000000000ULL); v = x_from_d(c, d); }
             else if (op == 0xDA) { s64 iv = (s32) mrd(ea, 4); v = XL_ON ? xl_from_s64(iv) : (long double) iv; }
             else { s64 iv = (s16) mrd(ea, 2); v = XL_ON ? xl_from_s64(iv) : (long double) iv; }
+            if (op == 0xD8 || op == 0xDC) {
+                if (msn) { u8 o80[10]; ld_to80(v, o80); *(u64u*) o80 &= ~0x4000000000000000ULL; v = ld_from80(o80); }
+                if ((mnan || isnan(SR(0))) && r != 2 && r != 3) c->fsw = (u16)((c->fsw & ~X_DE) | de0);
+            }
             if (r == 2 || r == 3) { x_cc(c, SR(0), v, 1); if (x_end(c, o)) return 0; if (r == 3) xpop(c); }
             else { long double q = xop(c, r, SR(0), v); if (x_end(c, o)) return 0; ST(0) = q; }
             return 0; }
