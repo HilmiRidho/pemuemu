@@ -30,7 +30,7 @@ static int jflags_dead(u64 ip, const JI *ji, int n) {
         if (t.fr) return 0;
         if (t.fw) return 1;
         if (t.op == JO_JMP) { ip = t.target; continue; }
-        if (t.op >= JO_JMP || t.op == JO_FBT) return 0;
+        if (jop_ends(t.op) || t.op == JO_FBT) return 0;
         ip += t.len;
     }
     return 0;

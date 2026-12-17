@@ -14,6 +14,8 @@
 # ssen: legacy SSE integer / shuffle / blend / min-max forms translated to NEON (tests/guests/jit_ssen_gen.py, needs python3).
 # fldcw / fnstcw m16 in every addressing form, with the effect on rounding and precision and a faulting access (tests/guests/jit_fcw.c).
 # x87 (tests/guests/jit_x87.c): fld / fild / fst / fist / fcom / fcomi on values around every format boundary, in every rounding control.
+# x87arith (tests/guests/jit_x87arith.c): fadd / fmul / fsub / fsubr (D8 / DC / DE register forms, D8 / DC memory forms), fchs, fabs on ties, sticky bits, cancellation, denormals, NaN, infinity, overflow, underflow, an empty register, every precision / rounding control; encodings the SDM has no value for are marked '~'.
+# pcmpstr / pcmpstrvex (tests/guests/jit_pcmpstr.c): pcmpistri / pcmpistrm / pcmpestri / pcmpestrm for every imm8 (256 values), implicit and explicit lengths (positive, negative, INT_MIN, 64-bit with REX.W), register and memory operands; pcmpstrvex is the VEX build (needs an AVX host).
 # Each guest is run natively, under the interpreter (-nojit) and under the AArch64 JIT, whose generated code is executed by the interpreter of tests/oracle/aarch64/ (-DPEMU_JIT_EMBED,
 # see tests/oracle/aarch64/embed_hook.inc.h). Interpreter and JIT must agree on every line; the native run only on the lines without a leading '~' (flags that the SDM calls undefined).
 # x86_64 host with gcc and a static libc.  usage: tests/integration/jit_embed.sh [BUILD_DIR]
@@ -29,9 +31,10 @@ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
 $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
 rc=0
 export PEMU_X87_LEAN=1          # the bit-level x87 paths on (an aarch64 host runs them by default, an x86_64 host has them off): the x87 guest must give the FPU's results through them
-for g in xsave avx avx2 sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87 x87move shiftx ssen fpn; do
-    case $g in xsave) f=tests/guests/jit_xsave.c; fl=-mavx ;; avx) f=tests/guests/jit_avx.c; fl=-mavx2 ;; avx2) f=tests/guests/jit_avx2.c; fl="-mavx2 -mfma" ;; mmxcvt) f=tests/guests/mmx_cvt.c; fl= ;; sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg|bmi) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; shiftx) f=tests/guests/jit_shiftx.c; fl="-mno-red-zone -DFULL" ;; crypto) f=tests/guests/jit_$g.c; fl="-maes -mpclmul -msse4.2" ;; sha) f=tests/guests/jit_$g.c; fl="-msha -msse4.2" ;; fpn) f=tests/guests/jit_$g.c; fl=-mavx ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
+for g in xsave avx avx2 sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87 x87move x87arith pcmpstr pcmpstrvex shiftx ssen fpn; do
+    case $g in xsave) f=tests/guests/jit_xsave.c; fl=-mavx ;; avx) f=tests/guests/jit_avx.c; fl=-mavx2 ;; avx2) f=tests/guests/jit_avx2.c; fl="-mavx2 -mfma" ;; mmxcvt) f=tests/guests/mmx_cvt.c; fl= ;; sse4_*|vec|pmul|pfp|shuf) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg|bmi) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; shiftx) f=tests/guests/jit_shiftx.c; fl="-mno-red-zone -DFULL" ;; crypto) f=tests/guests/jit_$g.c; fl="-maes -mpclmul -msse4.2" ;; pcmpstr) f=tests/guests/jit_pcmpstr.c; fl="-msse4.2 -mno-red-zone" ;; pcmpstrvex) f=tests/guests/jit_pcmpstr.c; fl="-mavx -DVEX -mno-red-zone" ;; sha) f=tests/guests/jit_$g.c; fl="-msha -msse4.2" ;; fpn) f=tests/guests/jit_$g.c; fl=-mavx ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
     if [ $g = xsave ] && ! grep -qw avx /proc/cpuinfo; then echo "jit_embed xsave: host lacks avx, skipping"; continue; fi
+    if [ $g = pcmpstrvex ] && ! grep -qw avx /proc/cpuinfo; then echo "jit_embed pcmpstrvex: host lacks avx, skipping"; continue; fi
     if [ $g = fpn ] && ! grep -qw avx /proc/cpuinfo; then echo "jit_embed fpn: host lacks avx, skipping"; continue; fi
     if { [ $g = avx ] || [ $g = avx2 ]; } && ! grep -qw avx2 /proc/cpuinfo; then echo "jit_embed avx: host lacks avx2, skipping"; continue; fi
     if [ $g = shiftx ] && ! grep -qw bmi2 /proc/cpuinfo; then echo "jit_embed shiftx: host lacks bmi2, skipping"; continue; fi

@@ -995,6 +995,7 @@ static void jg_ssen(const JI *j) {
 static void vx_hz(int r) { c_st(31, OFF_YH(r)); c_st(31, OFF_YH(r) + 8); }
 static void vx_res(int d, int L, int vl, int vh) { q_stc(vl, OFF_X(d)); if (L) q_stc(vh, OFF_YH(d)); else vx_hz(d); }
 static void vx_ldreg(int r, int L, int vl, int vh) { q_ldc(vl, OFF_X(r)); if (L) q_ldc(vh, OFF_YH(r)); }
+#include "native.inc.h"          /* AES-NI / PCLMULQDQ / SHA / PCMP{E,I}STR{I,M} / x87 add, sub, mul as host code */
 static void vx_ea2(const JI *j, int L, int *rb, int *off, int *rb2, int *off2) {     /* address of a 16 or 32 byte operand: both halves */
     fl_flush(j->lvb); j_ea(j, rb, off); *rb2 = 0; *off2 = 0;
     if (L) { if (*off + 16 <= 255) { *rb2 = *rb; *off2 = *off + 16; } else { a_addi(0, 16, *rb, (u32)(*off + 16), 0); *rb2 = 16; *off2 = 0; } }
@@ -1301,8 +1302,8 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_HCI: {
         fl_flush(j->lvb);
         u64 pk = (u64) j->t | (u64) j->sz2 << 8 | (u64) j->rex << 16 | (u64) j->seg << 24 | (u64) j->hoff << 32 | (u64) j->imm << 40;
-        u32 *fxs[6]; int nfx = 0, fxd = 0; u32 *fxj = NULL;
-        if (j->fx) { nfx = j_fx87(j, fxs); fxj = a_b_fwd(); fxd = 1; for (int q = 0; q < nfx; q++) jpatch19(fxs[q]); }     /* inline; the helper below takes the cases that are not plain */
+        u32 *fxs[32]; int nfx = 0, fxd = 0; u32 *fxj = NULL;
+        if (j->fx) { nfx = j->fx >= 7 ? j_x87_arith(j, fxs) : j_fx87(j, fxs); fxj = a_b_fwd(); fxd = 1; for (int q = 0; q < nfx; q++) jpatch19(fxs[q]); }     /* inline; the helper below takes the cases that are not plain */
         a_mov(0, RCPU); a_movi(1, j->ip); a_movi(2, pk);
         if (j->hq) { a_movi(3, j->ip); c_st(3, OFF_RIP); j_pin_spill(); j_callraw((void*) jh_hci); j_pin_fill(); }
         else j_callabs((void*) jh_hci);
@@ -1663,6 +1664,8 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         if (m == 0) a_csel(sf, cc, 0, 1, 0); else if (m == 1) a_mov(0, 1);
         g_st(0, j->ar, sz, 0); break; }
     case JO_SSEN: jg_ssen(j); break;
+    case JO_CRY: j_crypto(j); break;                     /* AES-NI, PCLMULQDQ, SHA: native.inc.h */
+    case JO_PCS: j_pcmpstr(j); break;                    /* PCMP{E,I}STR{I,M}: native.inc.h */
     case JO_VX: jg_vx(j); break;                         /* AVX / AVX2 / FMA, see jdec_vx and jg_vx */
     case JO_XLD:
         if (j->bt == OT_MEM) { fl_flush(j->lvb); j_ea(j, &rb, &off); vm_ldm(j->mmx, 0, rb, off); } else vm_ldc(j->mmx, 0, j->br);

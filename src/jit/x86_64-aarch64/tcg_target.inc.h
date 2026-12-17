@@ -151,7 +151,8 @@ static unsigned long long jst_fused, jst_xdead;                  /* statistics: 
 #define JOPT_SSEN 524288u               /* legacy SSE integer / shuffle / blend / min-max forms as NEON (JO_SSEN) instead of a C helper call */
 #define JOPT_MISC 2048u                 /* bt/bts/btr/btc, popcnt, tzcnt/lzcnt with live flags, 8/16-bit shl/shr/sar by immediate with live flags, xchg r,r, cld/std, movlps/movhps/movlpd/movhpd/movlhps/movhlps, pshufb */
 #define JOPT_FPN  1048576u              /* float <-> int conversions, round*, dpps / dppd and crc32 as AArch64 instructions instead of a C helper call */
-static unsigned g_jopt = JOPT_FPN | JOPT_MISC | JOPT_SHFL | JOPT_FP | JOPT_PIN | JOPT_SB | JOPT_RSB | JOPT_FCMP | JOPT_DIV | JOPT_CC | JOPT_INT | JOPT_ATOM | JOPT_RCPC | JOPT_SSE4 | JOPT_ARITH | JOPT_FUSE | JOPT_PIN16 | JOPT_ACQ | JOPT_HC | JOPT_X87 | JOPT_SSEN;   /* PEMU_JIT_OPT=<mask> overrides (0 = none): handy to bisect a misbehaving guest */
+#define JOPT_NAT  2097152u              /* AES-NI, PCLMULQDQ, the SHA extensions and PCMP{E,I}STR{I,M} (legacy and VEX 128-bit forms) as AArch64 code (JO_CRY / JO_PCS, native.inc.h), and x87 fadd / fsub(r) / fmul(p) / fchs / fabs inline (JO_HCI fast path, needs JOPT_X87) instead of a C helper call */
+static unsigned g_jopt = JOPT_FPN | JOPT_MISC | JOPT_SHFL | JOPT_FP | JOPT_PIN | JOPT_SB | JOPT_RSB | JOPT_FCMP | JOPT_DIV | JOPT_CC | JOPT_INT | JOPT_ATOM | JOPT_RCPC | JOPT_SSE4 | JOPT_ARITH | JOPT_FUSE | JOPT_PIN16 | JOPT_ACQ | JOPT_HC | JOPT_X87 | JOPT_SSEN | JOPT_NAT;   /* PEMU_JIT_OPT=<mask> overrides (0 = none): handy to bisect a misbehaving guest */
 /* Register pinning: guest registers live in host registers while translated code runs, so an access is one register
  * operand and they survive chained block-to-block branches. The CPU struct is only written back when translated code is
  * left (jepi), around an interpreter fallback (j_pin_spill / j_pin_fill), around every C helper call for the

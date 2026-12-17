@@ -110,6 +110,8 @@ static int fp_insn(CPU*c, u32 i) {
     return -1;
 }
 static int simd_insn(CPU*c, u32 i) {
+    if (simd_extra_insn(c, i)) return 0;                        /* REV64, CMEQ #0, CMGE / CMHS, ADDV (simd_extra.inc.h) */
+    if (crypto_insn(c, i)) return 0;                            /* AES, PMULL, SHA-1, SHA-256 (crypto.inc.h) */
     {   /* the forms used by the legacy-SSE translations (JO_SSEN) */
         int rn_ = (i >> 5) & 31, rd_ = i & 31, rm_ = (i >> 16) & 31, q_ = (i >> 30) & 1, sz_ = (i >> 22) & 3, u_ = (i >> 29) & 1, es = 1 << sz_;
         u8 n[16], m[16], t[16] = {0}; memcpy(n, c->v[rn_], 16); memcpy(m, c->v[rm_], 16);

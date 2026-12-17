@@ -2,7 +2,9 @@
 /* ------------------------------------------------------------ decoder (static, no guest state) */
 enum { OT_NONE, OT_REG, OT_MEM, OT_IMM };
 enum { JO_FB, JO_FBT, JO_NOP, JO_MOV, JO_MOVX, JO_LEA, JO_PUSH, JO_POP, JO_ALU, JO_NOT, JO_NEG, JO_SHIFT, JO_IMUL,
-       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_MOVFS, JO_MOVTS, JO_PUSHSR, JO_POPSR, JO_CX, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_VX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_FLAGOP, JO_PUSHA, JO_SMALL32, JO_JRCXZ, JO_IRET, JO_SSEN };
+       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_MOVFS, JO_MOVTS, JO_PUSHSR, JO_POPSR, JO_CX, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_VX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_FLAGOP, JO_PUSHA, JO_SMALL32, JO_JRCXZ, JO_IRET, JO_SSEN, JO_CRY, JO_PCS };
+/* JO_CRY (AES-NI, PCLMULQDQ, SHA; JI.t = NK_*) and JO_PCS (PCMP{E,I}STR{I,M}; JI.t = the opcode 0x60..0x63) are translated by native.inc.h. */
+enum { NK_AESENC, NK_AESENCLAST, NK_AESDEC, NK_AESDECLAST, NK_AESIMC, NK_AESKEYGEN, NK_CLMUL, NK_SHA1RNDS4, NK_SHA1NEXTE, NK_SHA1MSG1, NK_SHA1MSG2, NK_SHA256RNDS2, NK_SHA256MSG1, NK_SHA256MSG2 };
 /* JO_VEX kinds (JI.t): the BMI1 / BMI2 general-register instructions behind a C4 prefix. The ones that write flags come first (VX_BEXTR writes them too, but sits last so the numbers of the others stay). */
 enum { VX_ANDN, VX_BLSR, VX_BLSMSK, VX_BLSI, VX_BZHI, VX_SHLX, VX_SARX, VX_SHRX, VX_RORX, VX_MULX, VX_PDEP, VX_PEXT, VX_BEXTR };
 /* JO_VX kinds (JI.t): VEX-encoded (AVX / AVX2) vector instructions of map 0F, 128 and 256 bits wide. JI.hq = VEX.L, JI.hoff = vvvv (the first source), JI.ar = ModRM.reg,
@@ -14,7 +16,7 @@ static int jvx_fp(int t) { return t == VXK_FP || t == VXK_SFP || t == VXK_FMA ||
 typedef struct {
     u64 ip, imm, target; s64 disp;
     u8 len, op, sz, sz2, t, fr, fw, at, bt, ar, br, rex, lva, lvb, scale, seg, sx, cnt, nost, incdec, mmx, lk, a32, hoff, hq;
-    u8 fx, fxi;                           /* JO_HCI, x87 register form with an inline fast path (jfx_kind): the kind, and i of st(i) */
+    u8 fx, fxi, hb;                       /* JO_HCI, x87 with an inline fast path (jfx_kind): the kind, i of st(i) (kinds 7 and 8: the whole modrm byte), and the opcode byte D8..DF (kinds 7..10) */
     u8 fn;                                /* fuse with an 8/16-bit cmp / test whose jcc reads only Z and C (e/ne/b/ae/be/a): zero-extended operands, no shift into the top bits (j_alu_fused) */
     u8 cb, cbr, pr;                       /* cb: test r, r / cmp r, 0 folded into the jcc behind it as cbz / cbnz (cb on both; cbr = the host register on the jcc, bit 7 = 64-bit); pr: push / pop pair done by one stp / ldp (1 = does the work, 2 = emits nothing) */
     u8 dt, dn, fuse;                      /* dt / dn: the flags are dead at the taken / fall-through exit (see jflags_dead); fuse: flag producer whose only reader is the next jcc (j_alu_fused) */
@@ -26,9 +28,12 @@ static inline s32 rd32s(const u8*p) { s32 v; memcpy(&v, p, 4); return v; }
 static inline s16 rd16s(const u8*p) { s16 v; memcpy(&v, p, 2); return v; }
 /* JI.cnt on jcc/call/calli/nop: the superblock continues after this instruction (jcc: on the fall-through path, side exit when taken;
  * call/calli: after the callee returns, through the return stack buffer; nop: a followed backward jmp that must poll for signals) */
+/* ops that end a block: the control transfers. JO_FLAGOP, JO_PUSHA, JO_SMALL32 and everything from JO_SSEN on come after JO_JMP in the enum but run on to the next instruction:
+ * counting them as ends split every block at each legacy SSE instruction, cut the superblock short and made the flags look live at its end. */
+static inline int jop_ends(int op) { return (op >= JO_JMP && op <= JO_CALLI) || op == JO_JRCXZ || op == JO_IRET; }
 static inline int jterm(const JI*j) {
     if ((j->op == JO_JCC || j->op == JO_CALL || j->op == JO_CALLI) && j->cnt) return 0;
-    return j->op >= JO_JMP || j->op == JO_FBT;
+    return jop_ends(j->op) || j->op == JO_FBT;
 }
 
 static __thread s64 jd_adj;                                    /* guest address minus buffer address of the bytes being decoded (0 when they are read in place) */
@@ -211,11 +216,19 @@ static int jvx_needs(const u8 *q) {
     default: return 0;
     }
 }
-/* x87 register forms that only move values between the stack registers and so need no arithmetic: JO_HCI emits them inline (with the helper behind it for every case that is not plain:
- * a pending exception, an empty source, a full destination). 1 fld st(i), 2 fxch st(i), 3 fld1, 4 fldz, 5 fst st(i), 6 fstp st(i); 0 = none. op = the opcode byte, mb = the modrm byte. */
+/* x87 instructions that JO_HCI emits inline (with the helper behind it for every case that is not plain: a pending exception, an empty source, a full destination, an operand that is
+ * not a normal number ...). 1 fld st(i), 2 fxch st(i), 3 fld1, 4 fldz, 5 fst st(i), 6 fstp st(i) (moves between the stack registers), 7 fadd / fmul / fsub / fsubr register form,
+ * 8 the same with an m32 / m64 operand, 9 fchs, 10 fabs; 0 = none. op = the opcode byte, mb = the modrm byte. */
 static int jfx_kind(u8 op, u8 mb) {
     if (op == 0xD9) { if (mb >= 0xC0 && mb <= 0xC7) return 1; if (mb >= 0xC8 && mb <= 0xCF) return 2; if (mb == 0xE8) return 3; if (mb == 0xEE) return 4; }
     if (op == 0xDD) { if (mb >= 0xD0 && mb <= 0xD7) return 5; if (mb >= 0xD8 && mb <= 0xDF) return 6; }
+    if (g_jopt & JOPT_NAT) {                              /* arithmetic, native.inc.h (j_x87_arith): fadd / fmul / fsub / fsubr; the divides, fcom* and the integer forms stay with the helper */
+        int r = (mb >> 3) & 7, ar = r == 0 || r == 1 || r == 4 || r == 5;
+        if ((op == 0xD8 || op == 0xDC || op == 0xDE) && mb >= 0xC0 && ar) return 7;      /* D8: st0 = st0 op st(i); DC: st(i) = ...; DE: st(i) = ..., pop (DE D9 is fcompp: r = 3, not here) */
+        if ((op == 0xD8 || op == 0xDC) && mb < 0xC0 && ar) return 8;                      /* m32fp (D8) / m64fp (DC) operand */
+        if (op == 0xD9 && mb == 0xE0) return 9;                                           /* fchs */
+        if (op == 0xD9 && mb == 0xE1) return 10;                                          /* fabs */
+    }
     return 0;
 }
 /* does the instruction read or write a general register or memory (then the pinned registers must be in the CPU struct for the call)? m = the modrm byte */
@@ -263,6 +276,20 @@ static int jdec_vx(JI *j, const u8 **pq, int two) {
     else { u8 b1 = p[0], b2 = p[1]; p += 2; R = !(b1 & 0x80); X = !(b1 & 0x40); B = !(b1 & 0x20); map = b1 & 31; W = b2 >> 7; vv = (~b2 >> 3) & 15; L = (b2 >> 2) & 1; pp = b2 & 3; }
     if (map < 1 || map > 3) return 0;
     u8 o = *p++; int t = -1, sz = 0, sz2 = 0, nds = 1, nimm = 0, shape = 0, scalar = 0, special = 0;   /* shape 0: reg = dst, vvvv = src1, rm = src2; 1: rm = dst, reg = src; 2: vvvv = dst, rm = src (shifts by an immediate) */
+    if (pp == 1 && !L && (g_jopt & JOPT_NAT) && ((map == 2 && o >= 0xDB && o <= 0xDF) || (map == 3 && (o == 0x44 || o == 0xDF || (o >= 0x60 && o <= 0x63))))) {
+        /* VEX.128 AES-NI, PCLMULQDQ and PCMP{E,I}STR{I,M} (native.inc.h, hq = 1: bits 128-255 of the destination are cleared). vaesenc / vaesenclast / vaesdec / vaesdeclast / vpclmulqdq take vvvv as the first
+         * source; vaesimc, vaeskeygenassist and vpcmp?str? need vvvv = 1111 (read back as 0). The 256-bit forms (VAES, VPCLMULQDQ on ymm) stay with the helper. */
+        static const u8 aes[5] = { NK_AESIMC, NK_AESENC, NK_AESENCLAST, NK_AESDEC, NK_AESDECLAST };
+        int pcs = map == 3 && o >= 0x60 && o <= 0x63, nds_ = (map == 2 && o != 0xDB) || (map == 3 && o == 0x44);
+        if (!nds_ && vv != 0) return 0;
+        j->rex = (u8)(0x40 | R << 2 | X << 1 | B);
+        JM m; jmodrm(&p, j, &m, map == 3);
+        j->at = OT_REG; j->ar = (u8) m.reg; j->hoff = (u8)(nds_ ? vv : m.reg); j->bt = m.ismem ? OT_MEM : OT_REG; j->br = (u8) m.rm; j->hq = 1;
+        if (map == 3) j->imm = *p++;
+        if (pcs) { j->op = JO_PCS; j->t = o; j->sz = (u8)(W ? 8 : 4); j->fr = 0; j->fw = 1; }
+        else { j->op = JO_CRY; j->t = (u8)(map == 2 ? aes[o - 0xDB] : o == 0xDF ? NK_AESKEYGEN : NK_CLMUL); j->fr = j->fw = 0; }
+        *pq = p; return 1;
+    }
     if (map == 1) {
         if (pp <= 1) switch (o) {                                                              /* pp 0: ps, 1: pd / integer */
         case 0x54: case 0x55: case 0x56: case 0x57: t = VXK_LOG; sz = o == 0x57 ? 0 : o == 0x56 ? 1 : 2; sz2 = o == 0x55; if (o == 0x55) sz = 3; break;
@@ -480,6 +507,35 @@ static const u8 *jdec_ssen(JI *j, const u8 *op0, int p66, int pf3, int pf2, int 
     return p;
 }
 
+/* AES-NI, PCLMULQDQ, the SHA extensions and PCMP{E,I}STR{I,M}, legacy encodings (the VEX forms are in jdec_vx): JO_CRY / JO_PCS, see native.inc.h. JO_CRY: t = NK_*, ar = reg (the
+ * destination and, here, the first source: hoff = ar), br / bt = rm, imm = imm8. JO_PCS: t = the opcode (0x60 pcmpestrm, 61 pcmpestri, 62 pcmpistrm, 63 pcmpistri), ar = reg, br / bt = rm,
+ * imm = imm8, sz = 8 with REX.W (64-bit lengths in rax / rdx). op0 = the 0F byte. Returns the end of the instruction, or NULL when it is not handled here (j is then unchanged). */
+static const u8 *jdec_nat(JI *j, const u8 *op0, int p66, int pf3, int pf2, int w) {
+    if (op0[0] != 0x0F || pf3 || pf2) return NULL;
+    const u8 *p = op0 + 1; u8 o = *p++;
+    if (o != 0x38 && o != 0x3A) return NULL;
+    const int map = o == 0x38 ? 2 : 3; o = *p++;
+    int k = -1, nimm = 0, pcs = 0;
+    if (p66) {
+        static const u8 aes[5] = { NK_AESIMC, NK_AESENC, NK_AESENCLAST, NK_AESDEC, NK_AESDECLAST };          /* 66 0F 38 DB..DF */
+        if (map == 2 && o >= 0xDB && o <= 0xDF) k = aes[o - 0xDB];
+        else if (map == 3 && o == 0xDF) { k = NK_AESKEYGEN; nimm = 1; }
+        else if (map == 3 && o == 0x44) { k = NK_CLMUL; nimm = 1; }
+        else if (map == 3 && o >= 0x60 && o <= 0x63) { pcs = 1; nimm = 1; }
+    } else {                                                                                                  /* the SHA extensions have no prefix: 66 makes them #UD */
+        static const u8 sha[6] = { NK_SHA1NEXTE, NK_SHA1MSG1, NK_SHA1MSG2, NK_SHA256RNDS2, NK_SHA256MSG1, NK_SHA256MSG2 };   /* 0F 38 C8..CD */
+        if (map == 2 && o >= 0xC8 && o <= 0xCD) k = sha[o - 0xC8];
+        else if (map == 3 && o == 0xCC) { k = NK_SHA1RNDS4; nimm = 1; }
+    }
+    if (k < 0 && !pcs) return NULL;
+    JM m; jmodrm(&p, j, &m, nimm);
+    j->at = OT_REG; j->ar = (u8) m.reg; j->hoff = (u8) m.reg; j->bt = m.ismem ? OT_MEM : OT_REG; j->br = (u8) m.rm; j->hq = 0;
+    if (nimm) j->imm = *p++;
+    if (pcs) { j->op = JO_PCS; j->t = o; j->sz = (u8)(w ? 8 : 4); j->fr = 0; j->fw = 1; }       /* all six flags are written, none is read */
+    else { j->op = JO_CRY; j->t = (u8) k; j->fr = j->fw = 0; }
+    return p;
+}
+
 /* Decode one instruction. Returns 0 if its length is unknown (the translator ends the block before it). */
 static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
     memset(j, 0, sizeof *j);
@@ -502,11 +558,15 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
 #define FB() do { int nt_, tm_; const u8 *e_ = jfb_end(op0, p66, w, &nt_, &tm_); if (!e_ || e_ - s > 15) return 0; \
                   j->len = (u8)(e_ - s); j->op = tm_ ? JO_FBT : JO_FB; j->fr = j->fw = !nt_; \
                   if (j->op == JO_FB && (g_jopt & JOPT_SSEN) && !lock && !a32 && jdec_ssen(j, op0, p66, pf3, pf2, w) == e_) return 1; \
+                  if (j->op == JO_FB && (g_jopt & JOPT_NAT) && !lock && !a32 && jdec_nat(j, op0, p66, pf3, pf2, w) == e_) return 1; \
                   if (j->op == JO_FB && (g_jopt & JOPT_HC)) { int cl_ = jhc_class(op0); if (cl_ == 5 && (p66 || pf3 || pf2 || lock || rex)) cl_ = -1; if (cl_ >= 0) {       /* a class entry of the interpreter: JO_HCI */ \
                       j->op = JO_HCI; j->t = (u8) cl_; j->sz2 = (u8)(p66 | pf3 << 1 | pf2 << 2 | a32 << 3 | lock << 4); \
                       j->hoff = (u8)(op0 - s) + (cl_ == 5 || cl_ == 3 ? 1 : cl_ == 1 || cl_ == 2 ? 3 : 2); j->imm = op0[cl_ == 5 || cl_ == 3 ? 0 : cl_ == 1 || cl_ == 2 ? 2 : 1]; \
                       j->hq = (u8) (cl_ == 5 ? jvx_needs(op0) : jhc_needs(op0, cl_, s + j->hoff)); \
-                      if (cl_ == 3 && (g_jopt & JOPT_X87)) { j->fx = (u8) jfx_kind(op0[0], s[j->hoff]); j->fxi = s[j->hoff] & 7; } } } \
+                      if (cl_ == 3 && (g_jopt & JOPT_X87)) { j->fx = (u8) jfx_kind(op0[0], s[j->hoff]); j->fxi = s[j->hoff] & 7; \
+                          if (j->fx) j->fr = j->fw = 0;                          /* none of them touches EFLAGS (fcomi / fcmov are not among them) */ \
+                          if (j->fx >= 7) { j->fxi = s[j->hoff]; j->hb = op0[0]; } \
+                          if (j->fx == 8) { if (lock || a32) j->fx = 0; else { const u8 *q_ = s + j->hoff; JM m_; jmodrm(&q_, j, &m_, 0); j->bt = OT_MEM; } } } } } \
                   return 1; } while (0)
 #define BADM(m) (lock || (a32 && (m).ismem))
 #define BADA(m) ((a32 && (m).ismem) || !(g_jopt & JOPT_ATOM))        /* like BADM, but a lock prefix is accepted (the caller checks it) */

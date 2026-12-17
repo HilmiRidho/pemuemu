@@ -5,6 +5,8 @@
 #include "helpers.inc.h"
 #include "mem.inc.h"
 #include "load_store.inc.h"
+#include "crypto.inc.h"
+#include "simd_extra.inc.h"
 #include "fp_simd.inc.h"
 #include "step.inc.h"
 #include "embed_hook.inc.h"
