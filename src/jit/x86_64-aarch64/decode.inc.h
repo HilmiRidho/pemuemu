@@ -441,7 +441,7 @@ static int jdec_vx(JI *j, const u8 **pq, int two) {
 /* Legacy (non-VEX) SSE instructions that have an exact NEON sequence. JO_SSEN: t = SN_* kind, sz = lane size / variant, ar = destination, br = source
  * (bt = OT_MEM: a memory source), imm = the immediate. Only the low 128 bits of the destination are written: the upper half of the ymm register is kept. */
 enum { SN_PMADDWD, SN_PMADDUBSW, SN_PSADBW, SN_PMULH, SN_PMULHRSW, SN_PMULDQ, SN_PACKSS, SN_PHADD, SN_PHADDSW, SN_PSIGN, SN_SHIFT, SN_DUP, SN_PSHUFW,
-       SN_BLEND, SN_BLENDV, SN_PMINMAX, SN_CVTDQ2PD, SN_PINSR, SN_PEXTR, SN_CVT2DQ, SN_PD2DQ, SN_ROUND, SN_DPP, SN_CRC32 };
+       SN_BLEND, SN_BLENDV, SN_PMINMAX, SN_CVTDQ2PD, SN_PINSR, SN_PEXTR, SN_CVT2DQ, SN_PD2DQ, SN_ROUND, SN_DPP, SN_CRC32, SN_MOVMSK, SN_CMPP, SN_HFP, SN_INSERTPS };
 /* op0 = the 0F byte. Returns the end of the instruction, or NULL when it is not handled here (j is then unchanged). */
 static const u8 *jdec_ssen(JI *j, const u8 *op0, int p66, int pf3, int pf2, int w) {
     if (op0[0] != 0x0F) return NULL;
@@ -455,6 +455,10 @@ static const u8 *jdec_ssen(JI *j, const u8 *op0, int p66, int pf3, int pf2, int 
     else if (g_jcrc && map == 2 && pf2 && !pf3 && (o == 0xF0 || o == 0xF1)) { k = SN_CRC32; sz = o == 0xF0 ? 1 : w ? 8 : p66 ? 2 : 4; }
     else if (fpn && map == 3 && only66 && o >= 0x08 && o <= 0x0B) { k = SN_ROUND; sz = o - 0x08; nimm = 1; }
     else if (fpn && map == 3 && only66 && (o == 0x40 || o == 0x41)) { k = SN_DPP; sz = o - 0x40; nimm = 1; }
+    else if (map == 1 && o == 0x50 && !pf2 && !pf3) { k = SN_MOVMSK; sz = p66; greg = 1; }                 /* movmskps / movmskpd */
+    else if (map == 1 && o == 0xC2 && !pf2 && !pf3) { k = SN_CMPP; sz = p66; nimm = 1; }                  /* cmpps / cmppd (cmpss / cmpsd are not handled here) */
+    else if (map == 1 && (o == 0x7C || o == 0x7D || o == 0xD0) && p66 != pf2 && !pf3) { k = SN_HFP; sz = (o == 0x7C ? 0 : o == 0x7D ? 1 : 2) | (p66 ? 4 : 0); }   /* hadd / hsub / addsub ps (F2) pd (66) */
+    else if (fpn && map == 3 && only66 && o == 0x21) { k = SN_INSERTPS; nimm = 1; }
     else if (map == 1) {
         if (o == 0x12 && pf2 && !p66 && !pf3) { k = SN_DUP; sz = 0; }                    /* movddup */
         else if (o == 0x12 && pf3 && !p66 && !pf2) { k = SN_DUP; sz = 1; }               /* movsldup */

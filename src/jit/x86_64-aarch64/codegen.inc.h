@@ -884,6 +884,7 @@ static void q_lanemask(int pd, unsigned bits, int vd, int vm) {           /* zer
     q_log(2, vd, vd, vm);
 }
 
+static void vx_cmp(int pred, int dbl, int vd, int va, int vb, int vt);
 static void jg_ssen(const JI *j) {
     int rb, off, k = j->t, sz = j->sz;
     fl_flush(j->lvb);                                        /* a memory access or the shift count compare */
@@ -892,6 +893,15 @@ static void jg_ssen(const JI *j) {
         q_ldc(1, OFF_X(j->br));
         E((sz == 3 ? 0x4E003C00u : 0x0E003C00u) | (u32)((i << (sz + 1)) | 1 << sz) << 16 | 1u << 5 | 0u);
         g_st(0, j->ar, sz == 3 ? 8 : 4, j->rex); return;
+    }
+    if (k == SN_MOVMSK) {                                    /* the sign bits of the lanes, gathered into a general register */
+        q_ldc(0, OFF_X(j->br));
+        q_shi(2, sz ? 64 : 32, 1, 0, sz ? 63 : 31);          /* ushr: 0 / 1 per lane */
+        if (!sz) E(0x6F001400u | 97u << 16 | 1u << 5 | 1u);  /* usra v1.2d, v1.2d, #31 */
+        E(0x0E013C00u | 1u << 5 | 0u);                       /* umov w0, v1.b[0] */
+        E(0x0E113C00u | 1u << 5 | 1u);                       /* umov w1, v1.b[8] */
+        a_logsh(1, 0, 0, 1, 0, sz ? 1 : 2);                  /* orr x0, x0, x1, lsl #1|#2 */
+        g_st(0, j->ar, 4, 0); return;
     }
     if (k == SN_PINSR) {                                     /* ins v0.<b|h|s|d>[i], w0 */
         int i = (int)(j->imm & ((16 >> sz) - 1));
@@ -915,7 +925,7 @@ static void jg_ssen(const JI *j) {
     }
     if (j->bt == OT_MEM) {
         j_ea(j, &rb, &off);
-        if ((k == SN_DUP && sz == 0) || k == SN_CVTDQ2PD) f_ldm(8, 1, rb, off); else q_ldm(1, rb, off);     /* movddup and cvtdq2pd read 8 bytes */
+        if (k == SN_INSERTPS) f_ldm(4, 1, rb, off); else if ((k == SN_DUP && sz == 0) || k == SN_CVTDQ2PD) f_ldm(8, 1, rb, off); else q_ldm(1, rb, off);     /* movddup and cvtdq2pd read 8 bytes */
     } else q_ldc(1, OFF_X(j->br));
     q_ldc(0, OFF_X(j->ar));
     int res = 0;
@@ -974,6 +984,20 @@ static void jg_ssen(const JI *j) {
         u32 gt = (sz & 2) ? 0x6EE0E400u : 0x6EA0E400u;       /* fcmgt .2d / .4s */
         if (sz & 1) q_3(gt, 2, 0, 1); else q_3(gt, 2, 1, 0);
         q_3(0x6E601C00u, 2, 0, 1); res = 2; break; }         /* bsl v2, v0, v1 */
+    case SN_CMPP: vx_cmp((int)(j->imm & 7), sz, 2, 0, 1, 3); res = 2; break;                 /* legacy form: predicates 0..7 */
+    case SN_HFP: {
+        int pd = sz >> 2, op = sz & 3; u32 s = pd ? 1u << 22 : 0;
+        if (op == 0) q_3(0x6E20D400u | s, 0, 0, 1);                                          /* faddp */
+        else if (op == 1) { q_3(pd ? 0x4EC01800u : 0x4E801800u, 2, 0, 1); q_3(pd ? 0x4EC05800u : 0x4E805800u, 3, 0, 1); q_3(0x4EA0D400u | s, 0, 2, 3); }   /* uzp1 - uzp2 */
+        else {                                                                               /* even lanes subtract, odd lanes add */
+            q_3(0x4EA0D400u | s, 2, 0, 1); q_3(0x4E20D400u | s, 0, 0, 1);
+            if (pd) q_ins2d(0, 0, 2, 0); else { q_ins4s(0, 0, 2, 0); q_ins4s(0, 2, 2, 2); }
+        }
+        break; }
+    case SN_INSERTPS: {
+        int imm = (int) j->imm;
+        q_ins4s(0, (imm >> 4) & 3, 1, j->bt == OT_MEM ? 0 : (imm >> 6) & 3);
+        q_lanemask(0, ~(unsigned) imm & 15, 0, 2); break; }
     case SN_CVTDQ2PD: q_2(0x0F20A400u, 0, 1); q_2(0x4E61D800u, 0, 0); break;                  /* sxtl .2d, scvtf .2d (exact) */
     case SN_CVT2DQ: q_ps2dq(0, 1, sz, 2, 3); break;
     case SN_PD2DQ: q_pd2dq(0, 1, sz, 0, 2, 3); break;
