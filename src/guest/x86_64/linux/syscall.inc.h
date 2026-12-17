@@ -302,9 +302,49 @@ static long fileattr_sys(CPU *c, u64 n, u64 dfd, u64 path, u64 uattr, u64 usize,
     memset(tail, 0, (size_t) usize); memcpy(tail, &fa, 24);                           /* a larger user struct is zero-filled behind the 24 bytes */
     return guest_copy(1, (void*) uattr, tail, (size_t) usize) < 0 ? -EFAULT : 0;
 }
+/* TCGETS2 / TCSETS2 / TCSETSW2 / TCSETSF2 (struct termios2, 44 bytes): glibc 2.42+ (Debian forky, Ubuntu 25.10 / 26.04) uses TCGETS2 in tcgetattr() and isatty().
+ * Android's SELinux ioctl allowlist refuses these commands (EACCES), so bash saw "stdin is not a terminal": no prompt, no line editing.  The host is asked first
+ * (a real serial port with a custom rate works then); on EACCES / ENOTTY-style refusal the call is done with the old TCGETS / TCSETS (struct termios, 36 bytes).
+ * Those cannot carry the speed fields, so a custom rate (CBAUD == BOTHER) is remembered per terminal (st_dev, st_ino) and given back by the next TCGETS2; the standard
+ * rates come from the CBAUD bits in both directions. */
+#define T2_BOTHER 0x1000u
+#define T2_CBAUD  0x100fu
+static struct { u64 dev, ino; u32 is, os; } t2_shadow[16]; static unsigned t2_next; static volatile int t2_denied;
+static const unsigned t2_bcode[] = { 0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400 };
+static const unsigned t2_bhigh[] = { 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000, 2000000, 2500000, 3000000, 3500000, 4000000 };
+static int t2_key(u64 fd, u64 *dev, u64 *ino) { struct stat st; if (hs(HOP_fstat, (long) fd, (long) &st, 0, 0, 0, 0) < 0) return 0; *dev = (u64) st.st_dev; *ino = (u64) st.st_ino; return 1; }
+static long termios2_sys(CPU *c, u64 fd, u32 cmd, u64 arg) {
+    u32 t[11]; long r; u64 dev = 0, ino = 0; int hk;
+    if (!t2_denied) {                                                  /* the host may know termios2 (a real serial line, a desktop Linux host) */
+        r = hs(HOP_ioctl, (long) fd, (long) cmd, (long) arg, 0, 0, 0);
+        if (r != -EACCES && r != -EPERM) return r;
+        t2_denied = 1;                                                 /* refused by policy, not by the terminal: translate from now on */
+    }
+    hk = t2_key(fd, &dev, &ino);
+    if (cmd == 0x802c542au) {                                           /* TCGETS2 */
+        memset(t, 0, sizeof t);
+        if ((r = gsub(c, 16, fd, 0x5401, (u64) (uintptr_t) t, 0)) < 0) return r;
+        u32 b = t[2] & T2_CBAUD, is = 0, os = 0;
+        if (b == T2_BOTHER) {
+            if (hk) for (unsigned i = 0; i < 16; i++) if (t2_shadow[i].ino == ino && t2_shadow[i].dev == dev && (t2_shadow[i].is || t2_shadow[i].os)) { is = t2_shadow[i].is; os = t2_shadow[i].os; break; }
+        } else if (b < 0x1000) is = os = t2_bcode[b];
+        else if (b >= 0x1001 && b <= 0x100f) is = os = t2_bhigh[b - 0x1001];
+        t[9] = is; t[10] = os;                                         /* c_ispeed, c_ospeed (t[0..8] are the 36 bytes of termios) */
+        return guest_copy(1, (void*) arg, t, 44) < 0 ? -EFAULT : 0;
+    }
+    if (guest_copy(0, (void*) arg, t, 44) < 0) return -EFAULT;       /* TCSETS2 family: 0x402c542b / c / d  ->  TCSETS / TCSETSW / TCSETSF */
+    r = gsub(c, 16, fd, 0x5402 + (cmd - 0x402c542bu), (u64) (uintptr_t) t, 0);
+    if (r == 0 && hk && (t[2] & T2_CBAUD) == T2_BOTHER) {              /* remember the custom rate: the old call kept BOTHER in c_cflag but not the numbers */
+        unsigned i = 0; for (; i < 16; i++) if (t2_shadow[i].ino == ino && t2_shadow[i].dev == dev) break;
+        if (i == 16) i = t2_next++ % 16;
+        t2_shadow[i].dev = dev; t2_shadow[i].ino = ino; t2_shadow[i].is = t[9]; t2_shadow[i].os = t[10];
+    }
+    return r;
+}
 static long gsys_raw(CPU*c, int*noset) {
     u64 n = c->r[RAX], a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], a3 = c->r[10], a4 = c->r[8], a5 = c->r[9];
     long r, nr;
+    if (n == 16 && ((u32) a1 == 0x802c542au || ((u32) a1 >= 0x402c542bu && (u32) a1 <= 0x402c542du))) return termios2_sys(c, a0, (u32) a1, a2);   /* termios2 ioctls (see above) */
     if (n == 468 || n == 469) return fileattr_sys(c, n, a0, a1, a2, a3, a4);                              /* file_getattr / file_setattr: via FS_IOC_FSGETXATTR */
     if (n == 292 && ((a2 & ~02000000ULL) || (u32) a0 == (u32) a1)) return -EINVAL;                     /* dup3: only O_CLOEXEC, and two different fds */
     if ((n == 2 || n == 257 || n == 437) && open7(c, n, a0, a1, a2, a3, &r)) return r;                    /* the open flags of Linux 7.x (open7.inc.h) */
