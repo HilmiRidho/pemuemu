@@ -40,6 +40,13 @@ static void a_movia(int rd, u64 v) {                      /* a guest ADDRESS: ad
 static void a_movi(int rd, u64 v) {                       /* any 64-bit constant, 1-4 instructions, never touches the flags */
     int nz = 0, nzn = 0, first = 1;
     for (int h = 0; h < 4; h++) { nz += ((v >> (16 * h)) & 0xffff) != 0; nzn += ((~v >> (16 * h)) & 0xffff) != 0; }
+    if (nz > 1 && nzn > 1) {                             /* movz/movn + movk needs 2+ instructions: look for a single one */
+        if (!(v >> 32)) {                                 /* 32-bit value (zero-extends): movn wd, e.g. 0xfffffff8 = mov r32, -8 */
+            if ((v >> 16) == 0xffff) { a_movn(0, rd, (u32) ~v & 0xffff, 0); return; }
+            if ((v & 0xffff) == 0xffff) { a_movn(0, rd, (u32) ~(v >> 16) & 0xffff, 1); return; }
+            if (a_logimm(0, 1, rd, 31, v)) return;        /* orr wd, wzr, #mask */
+        } else if (a_logimm(1, 1, rd, 31, v)) return;     /* orr xd, xzr, #mask */
+    }
     if (nzn < nz) {
         for (int h = 0; h < 4; h++) {
             u32 ch = (u32)(v >> (16 * h)) & 0xffff;

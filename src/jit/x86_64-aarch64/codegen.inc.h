@@ -1287,19 +1287,20 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_SHD: {
         int memf = j->at == OT_MEM, nb = (int) j->imm;
         if (j->cnt != 2 && !nb) break;                   /* a zero count changes nothing */
-        if (!memf && sz == 4 && !j->lva) {               /* 32-bit register shld / shrd and nobody reads the flags: no helper (libgcc's 64-bit shifts, hashes) */
-            int d = j_preg(j, 0, 4), s2 = j_preg(j, 1, 4), cr = j->cnt == 2 ? pin(RCX) : 0;
+        if (!memf && (sz == 4 || sz == 8) && !j->lva) {               /* 32/64-bit register shld / shrd and nobody reads the flags: no helper (libgcc's 64-bit shifts, hashes) */
+            int sf = sz == 8, d = j_preg(j, 0, sz), s2 = j_preg(j, 1, sz), cr = j->cnt == 2 ? pin(RCX) : 0;
             if (d >= 0 && s2 >= 0 && cr >= 0) {
                 fl_flush(j->lvb); fl.nz = 0;
-                if (j->cnt != 2) E(0x13800000u | (u32) (j->t ? d : s2) << 16 | (u32) (j->t ? nb : 32 - nb) << 10 | (u32) (j->t ? s2 : d) << 5 | (u32) d);   /* extr wd, wn, wm, #lsb: shld d,s,n = (d:s) >> (32-n); shrd d,s,n = (s:d) >> n */
+                u32 w = sf ? 0x80000000u : 0;            /* the sf bit of the data-processing instructions below */
+                if (j->cnt != 2) a_extr(sf, d, j->t ? s2 : d, j->t ? d : s2, j->t ? nb : sz * 8 - nb);   /* shld d,s,n = (d:s) >> (bits-n); shrd d,s,n = (s:d) >> n */
                 else {
-                    E(0x12001000u | (u32) cr << 5 | 0u);                                   /* and w0, wcl, #31 */
+                    E((sf ? 0x12001400u : 0x12001000u) | (u32) cr << 5 | 0u);              /* and w0, wcl, #31 / #63 */
                     E(0x4B000000u | 0u << 16 | 31u << 5 | 1u);                             /* neg w1, w0 */
-                    E((j->t ? 0x1AC02400u : 0x1AC02000u) | 0u << 16 | (u32) d << 5 | 2u); /* shld: lslv w2, wd, w0; shrd: lsrv w2, wd, w0 */
-                    E((j->t ? 0x1AC02000u : 0x1AC02400u) | 1u << 16 | (u32) s2 << 5 | 1u);/* shld: lsrv w1, ws, w1; shrd: lslv w1, ws, w1 */
-                    E(0x2A000000u | 1u << 16 | 2u << 5 | 2u);                              /* orr w2, w2, w1 */
+                    E(w | (j->t ? 0x1AC02400u : 0x1AC02000u) | 0u << 16 | (u32) d << 5 | 2u); /* shld: lslv w2, wd, w0; shrd: lsrv w2, wd, w0 */
+                    E(w | (j->t ? 0x1AC02000u : 0x1AC02400u) | 1u << 16 | (u32) s2 << 5 | 1u);/* shld: lsrv w1, ws, w1; shrd: lslv w1, ws, w1 */
+                    E(w | 0x2A000000u | 1u << 16 | 2u << 5 | 2u);                              /* orr w2, w2, w1 */
                     E(0x7100001Fu);                                                        /* cmp w0, #0 */
-                    E(0x1A800000u | (u32) d << 16 | 1u << 12 | 2u << 5 | (u32) d);         /* csel wd, w2, wd, ne: a count of 0 mod 32 leaves wd alone */
+                    E(w | 0x1A800000u | (u32) d << 16 | 1u << 12 | 2u << 5 | (u32) d);         /* csel wd, w2, wd, ne: a count of 0 (mod 32 / 64) leaves wd alone */
                 }
                 break;
             }
