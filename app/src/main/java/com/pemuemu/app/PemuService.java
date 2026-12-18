@@ -24,7 +24,7 @@ import java.util.ArrayList;
 /**
  * Owns the pemu terminal session. Runs as a foreground service (notification + wake lock)
  * so the session stays alive when the app is closed or in the background.
- * MainActivity only attaches to this session through {@link #listener}.
+ * The activities attach to this session through {@link TerminalPane}.
  */
 public class PemuService extends Service {
 
@@ -32,8 +32,13 @@ public class PemuService extends Service {
     private static final String CHANNEL_ID = "pemuemu_session";
     private static final int NOTIF_ID = 1;
 
-    /** Activity currently showing the session (null when the app is closed). */
-    static volatile MainActivity listener;
+    /** Panes showing the session: the terminal Activity and/or the X screen's Activity. The last one started is the active one. */
+    private static final java.util.concurrent.CopyOnWriteArrayList<TerminalPane> panes = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    static void addPane(TerminalPane p) { panes.remove(p); panes.add(p); }
+    static void removePane(TerminalPane p) { panes.remove(p); }
+    /** The pane the user is (most recently) looking at, null if none. */
+    static TerminalPane activePane() { return panes.isEmpty() ? null : panes.get(panes.size() - 1); }
     static TerminalSession session;
     /** pid of the shell (session/process group leader), set by setTerminalShellPid. */
     static volatile int shellPid = -1;
@@ -156,29 +161,27 @@ public class PemuService extends Service {
     /** Session client: forwards events to the visible activity, if any. */
     private static final TerminalSessionClient CLIENT = new TerminalSessionClient() {
         public void onTextChanged(TerminalSession s) {
-            MainActivity a = listener;
-            if (a != null) a.onScreenChanged();
+            for (TerminalPane a : panes) a.onScreenChanged();
         }
         public void onTitleChanged(TerminalSession s) {
             // the `x11` command of bashrc sets the title "pemuemu-x11-<number>"
             String t = s.getTitle();
-            MainActivity a = listener;
+            TerminalPane a = activePane();
             if (t != null && t.startsWith("pemuemu-x11-") && a != null) a.startX11();
         }
         public void onSessionFinished(TerminalSession s) {
             if (session != null && s != session) return;   // old session; a new one already exists
             session = null;
             shellPid = -1;
-            MainActivity a = listener;
-            if (a != null) a.onSessionEnded();
+            for (TerminalPane a : panes) a.onSessionEnded();
             if (appContext != null) appContext.stopService(new Intent(appContext, PemuService.class));
         }
         public void onCopyTextToClipboard(TerminalSession s, String text) {
-            MainActivity a = listener;
+            TerminalPane a = activePane();
             if (a != null) a.copyToClipboard(text);
         }
         public void onPasteTextFromClipboard(TerminalSession s) {
-            MainActivity a = listener;
+            TerminalPane a = activePane();
             if (a != null) a.pasteFromClipboard();
         }
         public void onBell(TerminalSession s) { }

@@ -6,6 +6,7 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.os.Build.VERSION_CODES;
 import android.os.Bundle;
@@ -47,6 +48,8 @@ public class MainActivity extends Activity {
     protected ICmdEntryInterface service;         // the X server, as long as it is alive
     private View stub, noServerSignal;
     private LorieView lorieView;
+    private SplitLayout split;
+    private BottomPane pane;
     private boolean externalKeyboardConnected;
     private boolean surfacePending;
     private long lastWatchdogRun;
@@ -84,6 +87,8 @@ public class MainActivity extends Activity {
             getWindow().setAttributes(a);
         }
 
+        setUpSplit();
+
         stub = findViewById(R.id.stub);
         noServerSignal = findViewById(R.id.no_server_signal);
         findViewById(R.id.exit_button).setOnClickListener(v -> finish());
@@ -119,8 +124,46 @@ public class MainActivity extends Activity {
         tryConnect();
     }
 
+    /** X screen on top, the host app's pane (terminal) below, a handle in between to resize both. */
+    private void setUpSplit() {
+        split = findViewById(R.id.split);
+        BottomPane.Factory factory = LorieApp.bottomPane;
+        SharedPreferences prefs = getSharedPreferences("x11split", MODE_PRIVATE);
+        if (factory == null) {                 // no pane: the X screen fills the window as before
+            findViewById(R.id.splitHandle).setVisibility(View.GONE);
+            findViewById(R.id.bottomPane).setVisibility(View.GONE);
+            return;
+        }
+        split.setBottomFraction(prefs.getFloat("bottom", 0.4f));
+        pane = factory.create(this);
+        ((android.view.ViewGroup) findViewById(R.id.bottomPane)).addView(pane.getView(),
+                new android.view.ViewGroup.LayoutParams(-1, -1));
+        split.setListener(new SplitLayout.Listener() {
+            @Override public void onDragging(boolean dragging) {
+                // While dragging the picture is only scaled; the X screen gets its new size once, on release.
+                if (lorieView != null) lorieView.freezeDimensions(dragging);
+            }
+            @Override public void onFractionChanged(float f) {
+                prefs.edit().putFloat("bottom", f).apply();
+            }
+        });
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        if (pane != null) pane.onStart();
+    }
+
+    @Override
+    protected void onStop() {
+        if (pane != null) pane.onStop();
+        super.onStop();
+    }
+
     @Override
     protected void onDestroy() {
+        if (pane != null) pane.onDestroy();
         handler.removeCallbacks(watchdog);
         handler.removeCallbacks(connectRetry);
         if (mInputHandler != null)

@@ -15,6 +15,9 @@ import android.util.Log;
 public class LorieApp extends Application {
     static final String ACTION_STOP = "com.termux.x11.ACTION_STOP";
 
+    /** Set by the host app: makes the view shown below the X screen (null: the X screen fills the window). */
+    public static volatile BottomPane.Factory bottomPane;
+
     /** Binder of a server that announced itself before the Activity was there. Main thread only. */
     IBinder pendingConnection;
 

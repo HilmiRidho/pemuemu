@@ -14,7 +14,7 @@
             android:theme="@style/LorieAppTheme"
             android:launchMode="singleInstance"
             android:resizeableActivity="true"
-            android:windowSoftInputMode="stateHidden|adjustNothing"
+            android:windowSoftInputMode="stateHidden|adjustResize"
             android:configChanges="fontScale|orientation|screenSize|keyboard|keyboardHidden|layoutDirection|locale|mcc|mnc|navigation|screenLayout|touchscreen|uiMode|smallestScreenSize|density"
             android:exported="false" />
 
