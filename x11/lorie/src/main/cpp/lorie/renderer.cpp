@@ -1054,8 +1054,8 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
                 int x1 = (int) ceilf((float) renderViewportX + ((float) rects[i].x + (float) rects[i].width - sourceLeft) * sx);
                 int y0 = (int) floorf((float) renderViewportY + ((float) rects[i].y - sourceTop) * sy);
                 int y1 = (int) ceilf((float) renderViewportY + ((float) rects[i].y + (float) rects[i].height - sourceTop) * sy);
-                x0 = std::max(x0, 0); y0 = std::max(y0, 0);
-                x1 = std::min(x1, surfaceW); y1 = std::min(y1, surfaceH);
+                x0 = (std::max)(x0, 0); y0 = (std::max)(y0, 0); // parenthesised: xserver misc.h defines min/max macros
+                x1 = (std::min)(x1, surfaceW); y1 = (std::min)(y1, surfaceH);
                 if (x1 <= x0 || y1 <= y0)
                     continue;
                 glScissor(x0, surfaceH - y1, x1 - x0, y1 - y0);
