@@ -17,13 +17,13 @@
  *     thread (both in uring_async.inc.h).
  *   - Links (IO_LINK / IO_HARDLINK), IO_DRAIN, CQE_SKIP_SUCCESS, LINK_TIMEOUT, multishot accept / recv / read / poll / timeout, ASYNC_CANCEL, timeouts with a completion
  *     count, provided buffers (legacy and ring), registered files and buffers, direct descriptors (file_index), eventfd, personalities, restrictions, probe,
- *     registered ring fds, NAPI registration (the settings and the static ids are kept and answered; no busy polling happens), EXT_ARG waits, SQE128 / CQE32, SQE_MIXED (NOP128 and URING_CMD128 take two entries), SQ_REWIND, NO_MMAP, REGISTERED_FD_ONLY (with NO_MMAP: setup returns a registered ring index, no fd), R_DISABLED, CQ overflow list (IORING_FEAT_NODROP) are implemented, as are SQPOLL, URING_CMD
+ *     registered ring fds, NAPI registration (the settings and the static ids are kept and answered; no busy polling happens), EXT_ARG waits, SQE128 / CQE32, SQE_MIXED (NOP128 and URING_CMD128 take two entries), CQE_MIXED (a 32-byte CQE takes two slots, a filler CQE before the wrap), SQ_REWIND, MEM_REGION (registered wait arguments, IORING_ENTER_EXT_ARG_REG), RW_ATTR (the PI attribute is validated; no file here has integrity metadata, so it answers EINVAL like a plain file), NO_MMAP, REGISTERED_FD_ONLY (with NO_MMAP: setup returns a registered ring index, no fd), R_DISABLED, CQ overflow list (IORING_FEAT_NODROP) are implemented, as are SQPOLL, URING_CMD
  *     on sockets, WAITID, FUTEX_WAIT / WAKE / WAITV, per-ring BPF filters and ring resizing (the last four in uring_ext.inc.h).
  *
  * Not implemented (answered like a kernel without the feature, and left out of IORING_REGISTER_PROBE so a program falls back):
  *   - zero-copy receive (RECV_ZC, zcrx: it takes a hardware receive queue of a network card), URING_CMD on files other than sockets (NVMe passthrough) and
- *     SOCKET_URING_OP_TX_TIMESTAMP, CQE_MIXED,
- *     memory regions, task-wide (fd -1) restrictions and BPF filters, a BPF payload for CONNECT.
+ *     SOCKET_URING_OP_TX_TIMESTAMP, RECVSEND_BUNDLE (IORING_FEAT bit 14: several provided buffers in one send / recv),
+ *     task-wide (fd -1) restrictions and BPF filters, a BPF payload for CONNECT.
  *   - Polling the ring fd with poll / epoll (a memfd is always readable).  After fork() the child keeps the ring but not the requests in flight; registered
  *     resources are per process.  A process that only received the ring fd (SCM_RIGHTS) can map the rings, not enter them.
  *
@@ -38,6 +38,7 @@
 #define UR_OFF_PBUF_RING 0x80000000ULL
 #define UR_OFF_PBUF_SHIFT 16
 #define UR_OFF_MMAP_MASK 0xf8000000ULL
+#define UR_MAP_OFF_PARAM_REGION 0x20000000ULL        /* IORING_MAP_OFF_PARAM_REGION: the region of IORING_REGISTER_MEM_REGION */
 #define UR_MAX_ENTRIES 32768u
 #define UR_MAX_CQ_ENTRIES 65536u
 
@@ -63,7 +64,7 @@
 #define UR_SETUP_SQE_MIXED (1u << 19)
 #define UR_SETUP_SQ_REWIND (1u << 20)
 #define UR_SETUP_ALL ((1u << 21) - 1)
-#define UR_SETUP_UNSUPPORTED (UR_SETUP_CQE_MIXED)
+#define UR_SETUP_UNSUPPORTED 0u
 
 #define UR_FEAT_SINGLE_MMAP (1u << 0)
 #define UR_FEAT_NODROP (1u << 1)
@@ -80,11 +81,12 @@
 #define UR_FEAT_LINKED_FILE (1u << 12)
 #define UR_FEAT_REG_REG_RING (1u << 13)
 #define UR_FEAT_MIN_TIMEOUT (1u << 15)
+#define UR_FEAT_RW_ATTR (1u << 16)
 #define UR_FEAT_NO_IOWAIT (1u << 17)
-/* IORING_FEAT_* this emulation reports: setup, and IORING_REGISTER_QUERY.  Not implemented: RECVSEND_BUNDLE (bit 14), RW_ATTR (bit 16) */
+/* IORING_FEAT_* this emulation reports: setup, and IORING_REGISTER_QUERY.  Not implemented: RECVSEND_BUNDLE (bit 14) */
 #define UR_FEATURES (UR_FEAT_SINGLE_MMAP | UR_FEAT_NODROP | UR_FEAT_SUBMIT_STABLE | UR_FEAT_RW_CUR_POS | UR_FEAT_CUR_PERSONALITY | UR_FEAT_FAST_POLL | UR_FEAT_POLL_32BITS \
              | UR_FEAT_SQPOLL_NONFIXED | UR_FEAT_EXT_ARG | UR_FEAT_NATIVE_WORKERS | UR_FEAT_RSRC_TAGS | UR_FEAT_CQE_SKIP | UR_FEAT_LINKED_FILE | UR_FEAT_REG_REG_RING \
-             | UR_FEAT_MIN_TIMEOUT | UR_FEAT_NO_IOWAIT)
+             | UR_FEAT_MIN_TIMEOUT | UR_FEAT_RW_ATTR | UR_FEAT_NO_IOWAIT)
 
 #define UR_ENTER_GETEVENTS (1u << 0)
 #define UR_ENTER_SQ_WAKEUP (1u << 1)
@@ -110,6 +112,8 @@
 #define UR_CQE_F_MORE (1u << 1)
 #define UR_CQE_F_SOCK_NONEMPTY (1u << 2)
 #define UR_CQE_F_NOTIF (1u << 3)
+#define UR_CQE_F_SKIP (1u << 5)                       /* the program ignores this CQE (the filler before a 32-byte CQE that would wrap) */
+#define UR_CQE_F_32 (1u << 15)                        /* CQE_MIXED: a 32-byte CQE, it takes two slots */
 #define UR_CQE_BUFFER_SHIFT 16
 
 #define UR_SQ_NEED_WAKEUP (1u << 0)
@@ -304,6 +308,7 @@ struct ur_req {
     u32 svc;                                          /* POLL_ADD multishot: the io_uring_enter generation that last posted for it */
     struct ur_job *job;                               /* URS_WORK: the worker (uring_async.inc.h) */
     u64 how[8];                                       /* OPENAT2: struct open_how as it was at submission (ur_prep_how) */
+    u8 big;                                           /* its CQE is a 32-byte one (NOP with CQE32): IORING_CQE_F_32 on a CQE_MIXED ring */
     u64 cx1, cx2;                                     /* NOP with IORING_NOP_CQE32: the two extra words of the 32-byte CQE */
     u8 sqe[128];
 };
@@ -356,6 +361,8 @@ struct ur {
     u8 insubmit, in_rel;
     u32 iowq[2];                                      /* IORING_REGISTER_IOWQ_MAX_WORKERS: bounded / unbounded (remembered only: a worker is made per blocking operation, UR_MAXJOBS) */
     struct ur_pbm *pbm;                               /* rings of provided buffers that pemu allocated for the program */
+    u8 *rg_mem; u64 rg_size; int rg_fd, rg_set, rg_own;  /* IORING_REGISTER_MEM_REGION: the region (the program's memory, or a memfd pemu made: rg_own); registered wait arguments when rg_wait */
+    int rg_wait;
     u64 map_base;                                     /* where the current rings start in the memfd (IORING_REGISTER_RESIZE_RINGS appends new ones) */
     s64 sq_idle, sq_idle_dl;                          /* SQPOLL: sq_thread_idle in ns, when the ring counts as idle */
     u8 foreign;                                       /* SQPOLL ring inherited by fork(): the parent's thread consumes its SQ */
@@ -422,14 +429,33 @@ static void ur_cqe_write(struct ur *r, u32 tail, u64 ud, s32 res, u32 fl, u64 x1
     *(u64*) e = ud; *(s32*) (e + 8) = res; *(u32*) (e + 12) = fl;
     if (r->cqe_size > 16) { memset(e + 16, 0, r->cqe_size - 16); *(u64*) (e + 16) = x1; *(u64*) (e + 24) = x2; }
 }
+/* One CQE into the CQ if there is room (io_get_cqe / io_cqe_cache_refill).  CQE_MIXED: a 32-byte CQE (F_32) takes two contiguous slots; where only the last
+ * slot of the ring is left, a filler CQE (F_SKIP) goes there first and the big one starts at slot 0. */
+static int ur_try_post(struct ur *r, u64 ud, s32 res, u32 fl, u64 x1, u64 x2) {
+    u32 head = ur_ld(r, UR_RING_HEAD_CQ), tail = *ur_w(r, UR_RING_TAIL_CQ);
+    if (!(r->flags & UR_SETUP_CQE_MIXED) || !(fl & UR_CQE_F_32)) {
+        if (tail - head >= r->cq_entries) return 0;
+        ur_cqe_write(r, tail, ud, res, fl, x1, x2); ur_st(r, UR_RING_TAIL_CQ, tail + 1);
+        return 1;
+    }
+    if ((tail & r->cq_mask) + 1 == r->cq_entries) {
+        if (tail - head >= r->cq_entries) return 0;
+        ur_cqe_write(r, tail, 0, 0, UR_CQE_F_SKIP, 0, 0); tail++; ur_st(r, UR_RING_TAIL_CQ, tail);
+    }
+    if (r->cq_entries - (tail - head) < 2) return 0;
+    ur_cqe_write(r, tail, ud, res, fl, x1, x2);
+    u8 *e = r->rings + UR_RING_CQES + (size_t) ((tail + 1) & r->cq_mask) * 16;
+    *(u64*) e = x1; *(u64*) (e + 8) = x2;
+    ur_st(r, UR_RING_TAIL_CQ, tail + 2);
+    return 1;
+}
 static void ur_flush_ovf(struct ur *r) {                  /* what did not fit goes in as the program makes room, in order */
     if (!r->ovf) return;
-    u32 head = ur_ld(r, UR_RING_HEAD_CQ), tail = *ur_w(r, UR_RING_TAIL_CQ);
-    while (r->ovf && tail - head < r->cq_entries) {
-        struct ur_ovf *o = r->ovf; r->ovf = o->next; if (!r->ovf) r->ovf_tail = NULL;
-        ur_cqe_write(r, tail++, o->ud, o->res, o->fl, o->x1, o->x2); free(o);
+    while (r->ovf) {
+        struct ur_ovf *o = r->ovf;
+        if (!ur_try_post(r, o->ud, o->res, o->fl, o->x1, o->x2)) break;
+        r->ovf = o->next; if (!r->ovf) r->ovf_tail = NULL; free(o);
     }
-    ur_st(r, UR_RING_TAIL_CQ, tail);
     if (!r->ovf) __atomic_and_fetch(ur_w(r, UR_RING_SQ_FLAGS), ~UR_SQ_CQ_OVERFLOW, __ATOMIC_RELEASE);
 }
 /* wake whoever sleeps in io_uring_enter on this ring (another guest thread): something changed that its poll set or its CQ count does not know yet */
@@ -439,8 +465,7 @@ static void ur_poke(struct ur *r) {
 static void ur_put(struct ur *r, u64 ud, s32 res, u32 fl) {
     u64 x1 = r->px1, x2 = r->px2; r->px1 = r->px2 = 0;
     ur_flush_ovf(r);
-    u32 head = ur_ld(r, UR_RING_HEAD_CQ), tail = *ur_w(r, UR_RING_TAIL_CQ);
-    if (!r->ovf && tail - head < r->cq_entries) { ur_cqe_write(r, tail, ud, res, fl, x1, x2); ur_st(r, UR_RING_TAIL_CQ, tail + 1); }
+    if (!r->ovf && ur_try_post(r, ud, res, fl, x1, x2)) { }
     else {                                                  /* IORING_FEAT_NODROP: keep it, tell the program to enter the ring */
         struct ur_ovf *o = malloc(sizeof *o);
         if (!o) { __atomic_add_fetch(ur_w(r, UR_RING_CQ_OVERFLOW), 1, __ATOMIC_RELAXED); return; }
@@ -634,6 +659,7 @@ static void ur_destroy(struct ur *r) {
     ur_files_free(r);
     free(r->bufs); r->bufs = NULL; r->nbufs = 0;
     ur_bgs_free(r);
+    if (r->rg_own) { hs(HOP_munmap, (long) r->rg_mem, (long) r->rg_size, 0, 0, 0, 0); hs(HOP_close, r->rg_fd, 0, 0, 0, 0, 0); }
     while (r->pbm) { struct ur_pbm *m = r->pbm; r->pbm = m->next; if (m->mem) hs(HOP_munmap, (long) m->mem, (long) m->len, 0, 0, 0, 0); hs(HOP_close, m->fd, 0, 0, 0, 0, 0); free(m); }
     if (r->evfd >= 0) { ur_close_fd(r, r->evfd); r->evfd = -1; }
     ur_wake_close(&r->wk);
@@ -724,6 +750,7 @@ static long ur_setup(u32 entries, u8 *pp) {
     if ((flags & UR_SETUP_SQPOLL) && (flags & (UR_SETUP_COOP_TASKRUN | UR_SETUP_TASKRUN_FLAG | UR_SETUP_DEFER_TASKRUN))) return -EINVAL;
     if (flags & UR_SETUP_UNSUPPORTED) return -EINVAL;
     if ((flags & UR_SETUP_SQ_REWIND) && ((flags & UR_SETUP_SQPOLL) || !(flags & UR_SETUP_NO_SQARRAY))) return -EINVAL;   /* SQ_REWIND: no SQ array, no SQPOLL (io_uring_sanitise_params) */
+    if ((flags & UR_SETUP_CQE32) && (flags & UR_SETUP_CQE_MIXED)) return -EINVAL;      /* 16-byte CQEs cannot be posted on a CQE32 ring */
     if ((flags & UR_SETUP_SQE128) && (flags & UR_SETUP_SQE_MIXED)) return -EINVAL;      /* 64-byte SQEs on a 128-byte ring make no sense (io_uring_validate_setup_flags) */
     if ((flags & UR_SETUP_REGISTERED_FD_ONLY) && !(flags & UR_SETUP_NO_MMAP)) return -EINVAL;      /* no fd to mmap: the program brings the memory */
     if ((flags & UR_SETUP_DEFER_TASKRUN) && !(flags & UR_SETUP_SINGLE_ISSUER)) return -EINVAL;
@@ -739,6 +766,7 @@ static long ur_setup(u32 entries, u8 *pp) {
         cqn = ur_pow2(cqn);
         if (cqn < sqn) return -EINVAL;
     } else cqn = sqn * 2;
+    if ((flags & UR_SETUP_CQE_MIXED) && cqn < 2) return -EOVERFLOW;                  /* a 32-byte CQE takes two entries (rings_size) */
     struct ur_layout l = ur_layout(flags, sqn, cqn);
     u32 sqe_sz = l.sqe_sz, cqe_sz = l.cqe_sz;
     size_t arr_off = l.arr_off, rings_len = l.rings_len, sqes_len = l.sqes_len, total = rings_len + sqes_len;
@@ -843,6 +871,7 @@ static int ur_mmap(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *res) {
     u64 o = a5;
     if (o == UR_OFF_SQ_RING || o == UR_OFF_CQ_RING) { off = 0; lim = r->rings_len; }
     else if (o == UR_OFF_SQES) { off = r->sqes_off; lim = r->sqes_len; }
+    else if (o == UR_MAP_OFF_PARAM_REGION && r->rg_own) { fd = r->rg_fd; off = 0; lim = r->rg_size; }
     else if ((o & UR_OFF_MMAP_MASK) == UR_OFF_PBUF_RING) {
         u16 bgid = (u16) ((o & ~UR_OFF_MMAP_MASK) >> UR_OFF_PBUF_SHIFT);
         struct ur_pbm *m = r->pbm; while (m && m->bgid != bgid) m = m->next;
@@ -851,7 +880,7 @@ static int ur_mmap(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *res) {
     } else { *res = -EINVAL; return 1; }
     if (!a1 || ur_pg((size_t) a1) > lim) { *res = -EINVAL; return 1; }
     if (r->flags & UR_SETUP_NO_MMAP) { *res = -EINVAL; return 1; }        /* the program owns that memory */
-    if ((o & UR_OFF_MMAP_MASK) != UR_OFF_PBUF_RING) off += r->map_base;
+    if ((o & UR_OFF_MMAP_MASK) != UR_OFF_PBUF_RING && o != UR_MAP_OFF_PARAM_REGION) off += r->map_base;
     *res = hs(HOP_mmap, (long) a0, (long) a1, (long) a2, (long) (a3 & ~0x40UL), fd, (long) off);
     return 1;
 }
@@ -965,7 +994,7 @@ static struct ur_req *ur_complete(struct ur *r, struct ur_req *q, s32 res, u32 f
     int fail = res < 0 || q->fs;
     struct ur_req *l = q->lto; q->lto = NULL;
     r->px1 = q->cx1; r->px2 = q->cx2;
-    if (!(QFL(q) & UR_SQE_CQE_SKIP_SUCCESS) || fail) ur_put(r, QUD(q), res, fl);
+    if (!(QFL(q) & UR_SQE_CQE_SKIP_SUCCESS) || fail) ur_put(r, QUD(q), res, fl | ((q->big && (r->flags & UR_SETUP_CQE_MIXED)) ? UR_CQE_F_32 : 0));
     r->px1 = r->px2 = 0;
     r->ncompl++;
     if (l) {                                                   /* it did not fire: cancelled, and the program is told */
@@ -1122,7 +1151,7 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
     switch (op) {
     case UR_OP_NOP: case UR_OP_NOP128: {                             /* Linux 7.3 io_uring/nop.c: INJECT_RESULT, FILE, FIXED_FILE, FIXED_BUFFER, TW, CQE32 */
         s32 nr = (xf & UR_NOP_INJECT_RESULT) ? (s32) len : 0;
-        if (xf & UR_NOP_CQE32) { q->cx1 = off; q->cx2 = addr; }
+        if (xf & UR_NOP_CQE32) { q->cx1 = off; q->cx2 = addr; q->big = 1; }
         if (xf & UR_NOP_FILE) {
             s32 nfd = QFD(q);
             if (xf & UR_NOP_FIXED_FILE) { if ((u32) nfd >= r->nfiles || r->files[nfd] < 0) RET(-EBADF); }
@@ -1135,6 +1164,7 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
     /* ---- reads and writes */
     case UR_OP_READV: case UR_OP_WRITEV: case UR_OP_READ: case UR_OP_WRITE: case UR_OP_READ_FIXED: case UR_OP_WRITE_FIXED: case UR_OP_READ_MULTISHOT:
     case UR_OP_READV_FIXED: case UR_OP_WRITEV_FIXED: {
+        if (*(u64*) (q->sqe + 56)) RET(-EINVAL);                /* a PI attribute needs FMODE_HAS_METADATA (a block device with integrity data): no file here has it */
         int isw = op == UR_OP_WRITEV || op == UR_OP_WRITE || op == UR_OP_WRITE_FIXED || op == UR_OP_WRITEV_FIXED;
         int vec = op == UR_OP_READV || op == UR_OP_WRITEV || op == UR_OP_READV_FIXED || op == UR_OP_WRITEV_FIXED, multi = op == UR_OP_READ_MULTISHOT;
         int sel = !isw && (QFL(q) & UR_SQE_BUFFER_SELECT);
@@ -1459,6 +1489,7 @@ static int ur_op_ok(u32 op) {
 
 /* ================================================================ submission, waiting, io_uring_enter ================================================================ */
 static long ur_prep_how(struct ur_req *q);
+static long ur_gin(void *dst, u64 src, size_t n);
 static long ur_prep(struct ur *r, struct ur_req *q) {
     u8 op = QOP(q), fl = QFL(q);
     if (op >= UR_OP_LAST) return -EINVAL;
@@ -1470,6 +1501,18 @@ static long ur_prep(struct ur *r, struct ur_req *q) {
     if (!ur_op_ok(op)) return -EOPNOTSUPP;
     u16 pers = QPERS(q);
     if (pers && (pers > 255 || !(r->pers_bits[pers >> 5] >> (pers & 31) & 1))) return -EINVAL;
+    if (op == UR_OP_READV || op == UR_OP_WRITEV || op == UR_OP_READ || op == UR_OP_WRITE || op == UR_OP_READ_FIXED || op == UR_OP_WRITE_FIXED ||
+        op == UR_OP_READ_MULTISHOT || op == UR_OP_READV_FIXED || op == UR_OP_WRITEV_FIXED) {                 /* __io_prep_rw: sqe->attr_type_mask / attr_ptr */
+        u64 am = *(u64*) (q->sqe + 56);
+        if (am) {
+            struct { u16 flags, app_tag; u32 len; u64 addr, seed, rsvd; } pi;
+            if (am != 1 /* IORING_RW_ATTR_FLAG_PI: the only attribute */) return -EINVAL;
+            long pe = ur_gin(&pi, QADDR3(q), sizeof pi);
+            if (pe) return pe;
+            if (pi.rsvd) return -EINVAL;
+            if (pi.len && pi.addr + pi.len < pi.addr) return -EFAULT;
+        }
+    }
     if ((fl & UR_SQE_BUFFER_SELECT) && op != UR_OP_READ && op != UR_OP_RECV && op != UR_OP_READ_MULTISHOT) return -EOPNOTSUPP;
     if (op == UR_OP_READ_MULTISHOT && !(fl & UR_SQE_BUFFER_SELECT)) return -EINVAL;
     switch (op) {
@@ -1626,8 +1669,15 @@ static void ur_pump(struct ur *r) { for (int k = 0; k < 64 && ur_pass(r); k++) ;
 /* ---- wait until `min` CQEs are there (GETEVENTS) */
 static long ur_wait(struct ur *r, u32 min, u32 flags, u64 argp, u64 argsz) {
     u64 sigp = 0; s64 user_dl = -1;
-    if (flags & UR_ENTER_EXT_ARG_REG) return -EINVAL;
-    if (flags & UR_ENTER_EXT_ARG) {
+    if ((flags & UR_ENTER_EXT_ARG_REG) && (flags & UR_ENTER_EXT_ARG)) {                  /* registered wait arguments (io_get_ext_arg_reg): argp is an offset into the region */
+        if (argsz != 64) return -EINVAL;                                                 /* sizeof(struct io_uring_reg_wait) */
+        if (argp % sizeof(long) || argp + 64 < argp || argp + 64 > (r->rg_wait ? r->rg_size : 0)) return -EFAULT;
+        u8 *w = r->rg_mem + argp;
+        if (*(u32*) (w + 20) & ~1u) return -EINVAL;                                      /* flags: only IORING_REG_WAIT_TS */
+        u64 sm = *(u64*) (w + 24); u32 sz = *(u32*) (w + 32);
+        if (sm) { if (sz != 8) return -EINVAL; sigp = sm; }
+        if (*(u32*) (w + 20) & 1) { s64 ns = ur_ts_ns((u64) w); if (ns < 0) return -EINVAL; user_dl = ur_deadline(r, ns, (flags & UR_ENTER_ABS_TIMER) ? UR_TIMEOUT_ABS : 0); }
+    } else if (flags & UR_ENTER_EXT_ARG) {
         if (argsz != 24) return -EINVAL;
         if (!argp) return -EFAULT;
         u64 sm = *(u64*) argp; u32 sz = *(u32*) (argp + 8); u64 ts = *(u64*) (argp + 16);
@@ -1918,7 +1968,7 @@ static long ur_resize(struct ur *r, u64 arg, u32 nr) {
     long e = ur_gin(p, arg, sizeof p); if (e < 0) return e;
     u32 pfl = *(u32*) (p + 8);
     if (pfl & ~(UR_SETUP_CQSIZE | UR_SETUP_CLAMP)) return -EINVAL;
-    u32 flags = pfl | (r->flags & (UR_SETUP_SQE128 | UR_SETUP_SQE_MIXED | UR_SETUP_CQE32 | UR_SETUP_NO_SQARRAY));
+    u32 flags = pfl | (r->flags & (UR_SETUP_SQE128 | UR_SETUP_SQE_MIXED | UR_SETUP_CQE32 | UR_SETUP_CQE_MIXED | UR_SETUP_NO_SQARRAY));
     u32 sqn = *(u32*) p, cqn = *(u32*) (p + 4);
     if (!sqn) return -EINVAL;
     if (sqn > UR_MAX_ENTRIES) { if (!(flags & UR_SETUP_CLAMP)) return -EINVAL; sqn = UR_MAX_ENTRIES; }
@@ -1959,8 +2009,17 @@ static long ur_resize(struct ur *r, u64 arg, u32 nr) {
         }
         memcpy(nsqes + (size_t) dst * l.sqe_sz, r->sqes + (size_t) src * r->sqe_size, r->sqe_size);
     }
-    for (u32 i = cqh; i != cqt; i++)
+    int big_tail = 0;                                             /* CQE_MIXED: the slot being copied is the second half of a 32-byte CQE */
+    for (u32 i = cqh; i != cqt; i++) {
+        if (flags & UR_SETUP_CQE_MIXED) {
+            if (big_tail) big_tail = 0;
+            else if (*(u32*) (r->rings + UR_RING_CQES + (size_t) (i & r->cq_mask) * 16 + 12) & UR_CQE_F_32) {
+                if ((i & (cqn - 1)) == cqn - 1) { hs(HOP_munmap, m, (long) total, 0, 0, 0, 0); return -EOVERFLOW; }   /* it would wrap in the smaller ring */
+                big_tail = 1;
+            }
+        }
         memcpy(nrings + UR_RING_CQES + (size_t) (i & (cqn - 1)) * l.cqe_sz, r->rings + UR_RING_CQES + (size_t) (i & r->cq_mask) * r->cqe_size, r->cqe_size);
+    }
     UR_NW(UR_RING_HEAD_SQ) = sqh; UR_NW(UR_RING_TAIL_SQ) = sqt; UR_NW(UR_RING_HEAD_CQ) = cqh; UR_NW(UR_RING_TAIL_CQ) = cqt;
     UR_NW(UR_RING_SQ_MASK) = sqn - 1; UR_NW(UR_RING_CQ_MASK) = cqn - 1; UR_NW(UR_RING_SQ_ENTRIES) = sqn; UR_NW(UR_RING_CQ_ENTRIES) = cqn;
     UR_NW(UR_RING_SQ_DROPPED) = ur_ld(r, UR_RING_SQ_DROPPED); UR_NW(UR_RING_CQ_FLAGS) = ur_ld(r, UR_RING_CQ_FLAGS); UR_NW(UR_RING_CQ_OVERFLOW) = ur_ld(r, UR_RING_CQ_OVERFLOW);
@@ -2228,8 +2287,39 @@ static long ur_register_op(struct ur *r, u32 op, u64 arg, u32 nr) {
         if (c[1] || c[2] || c[3]) return -EINVAL;
         if (c[0] != 1 && c[0] != 7) return -EINVAL;                   /* CLOCK_MONOTONIC, CLOCK_BOOTTIME */
         r->clock = (int) c[0]; return 0; }
+    case UR_REG_MEM_REGION: {                                         /* io_register_mem_region + io_create_region */
+        u64 reg[4], rd[8]; if (!arg || nr != 1) return -EINVAL;
+        if (r->rg_set) return -EBUSY;
+        if ((e = ur_gin(reg, arg, sizeof reg)) < 0) return e;
+        if ((e = ur_gin(rd, reg[0], sizeof rd)) < 0) return e;
+        if (reg[2] || reg[3] || (reg[1] & ~1ULL)) return -EINVAL;
+        if ((reg[1] & 1) && (!(r->flags & UR_SETUP_R_DISABLED) || r->enabled)) return -EINVAL;   /* wait arguments only while the ring is disabled */
+        u64 uaddr = rd[0], size = rd[1]; u32 rfl = (u32) rd[2], rid = (u32) (rd[2] >> 32);
+        if (rd[4] || rd[5] || rd[6] || rd[7]) return -EINVAL;
+        if (rfl & ~1u) return -EINVAL;
+        if ((rfl & 1) != !!uaddr) return -EFAULT;                      /* user_addr IFF it is a user memory region */
+        if (!size || rd[3] || rid) return -EINVAL;                    /* mmap_offset, id */
+        if ((size >> 12) > 0x7fffffffULL) return -E2BIG;
+        if ((uaddr | size) & (UR_PAGE - 1)) return -EINVAL;
+        if (uaddr + size < uaddr) return -EOVERFLOW;
+        u8 *mem; int own = 0, mfd = -1;
+        if (rfl & 1) {                                                 /* the program's pages: they must be mapped */
+            u8 b; if (ur_gin(&b, uaddr, 1) < 0 || ur_gin(&b, uaddr + size - 1, 1) < 0) return -EFAULT;
+            mem = (u8*) uaddr;
+        } else {
+            long m0 = hs(HOP_memfd_create, (long) "io_uring_region", 1 /* MFD_CLOEXEC */, 0, 0, 0, 0);
+            if (m0 < 0) return m0;
+            if ((e = hs(HOP_ftruncate, m0, (long) size, 0, 0, 0, 0)) < 0) { hs(HOP_close, m0, 0, 0, 0, 0, 0); return e; }
+            long mm = hs(HOP_mmap, 0, (long) size, PROT_READ | PROT_WRITE, MAP_SHARED, m0, 0);
+            if (mm < 0 && mm > -4096) { hs(HOP_close, m0, 0, 0, 0, 0, 0); return mm; }
+            mem = (u8*) mm; mfd = ur_hfd((int) m0); own = 1;
+            rd[3] = UR_MAP_OFF_PARAM_REGION;                           /* what the program passes to mmap() */
+        }
+        if ((e = ur_gout(reg[0], rd, sizeof rd)) < 0) { if (own) { hs(HOP_munmap, (long) mem, (long) size, 0, 0, 0, 0); hs(HOP_close, mfd, 0, 0, 0, 0, 0); } return e; }
+        r->rg_mem = mem; r->rg_size = size; r->rg_fd = mfd; r->rg_own = own; r->rg_set = 1; r->rg_wait = (int) (reg[1] & 1);
+        return 0; }
     }
-    return -EINVAL;                                                   /* CLONE_BUFFERS, MEM_REGION (registered wait arguments) and SEND_MSG_RING (blind only): not available on a ring here */
+    return -EINVAL;                                                   /* CLONE_BUFFERS and SEND_MSG_RING (blind only): not available on a ring here */
 }
 
 static long ur_register(u64 fd, u64 opcode, u64 arg, u64 nr) {

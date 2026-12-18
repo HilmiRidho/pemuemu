@@ -19,11 +19,12 @@ static int mk(struct rg *r, u32 flags) {
   return 0;
 }
 /* one SQE through the ring, fields as the kernel's struct io_uring_sqe: returns cqe.res (-1000: enter failed, -2000: wrong user_data) */
+static u64 g_a3, g_am;                                            /* sqe->attr_ptr / attr_type_mask for the next op() */
 static i64 op(struct rg *r, u32 opc, s32 fd, u64 off, u64 addr, u32 len, u32 xf, u16 prio, u32 fidx) {
   u32 t = *r->sqt; unsigned char *s = r->sqes + (u64) (t & r->sqmask) * 64;
   for (int i = 0; i < 64; i++) s[i] = 0;
   s[0] = (unsigned char) opc; *(u16 *) (s + 2) = prio; *(s32 *) (s + 4) = fd; *(u64 *) (s + 8) = off; *(u64 *) (s + 16) = addr; *(u32 *) (s + 24) = len; *(u32 *) (s + 28) = xf;
-  *(u64 *) (s + 32) = 0xC0DE; *(u32 *) (s + 44) = fidx;
+  *(u64 *) (s + 32) = 0xC0DE; *(u32 *) (s + 44) = fidx; *(u64 *) (s + 48) = g_a3; *(u64 *) (s + 56) = g_am; g_a3 = g_am = 0;
   r->arr[t & r->sqmask] = t & r->sqmask; __atomic_store_n(r->sqt, t + 1, __ATOMIC_RELEASE);
   if (sc(426, r->fd, 1, 1, 1 /* IORING_ENTER_GETEVENTS */, 0, 0) < 0) return -1000;
   u32 h = *r->cqh; unsigned char *c = r->m + r->cqes + (u64) (h & r->cqmask) * r->cqsz;
@@ -53,6 +54,13 @@ __attribute__((noreturn, force_align_arg_pointer)) void _start(void){
   kv("accept slot + SOCK_CLOEXEC", op(&b, OP_ACCEPT, (s32) ls, 0, 0, 0, 02000000, 0, 1));
   kv("accept multishot + fixed slot", op(&b, OP_ACCEPT, (s32) ls, 0, 0, 0, 0, 1, 1));
   kv("accept bad fd", op(&b, OP_ACCEPT, 999, 0, 0, 0, 0, 4, 0));
+  i64 nf = sc(2, (i64) "/dev/null", 0, 0, 0, 0, 0);               /* a readable file with no integrity metadata */
+  struct { u16 flags, tag; u32 len; u64 addr, seed, rsvd; } pa = { 0, 0, 0, 0, 0, 0 };   /* struct io_uring_attr_pi */
+  g_am = 2; g_a3 = (u64) &pa;  kv("read attr, unknown type", op(&b, 22 /* READ */, (s32) nf, 0, 0, 1, 0, 0, 0));
+  g_am = 1; g_a3 = 0;          kv("read attr, null pointer", op(&b, 22, (s32) nf, 0, 0, 1, 0, 0, 0));
+  pa.rsvd = 1; g_am = 1; g_a3 = (u64) &pa; kv("read attr, rsvd set", op(&b, 22, (s32) nf, 0, 0, 1, 0, 0, 0));
+  pa.rsvd = 0; g_am = 1; g_a3 = (u64) &pa; kv("read attr, PI on a plain file", op(&b, 22, (s32) nf, 0, 0, 1, 0, 0, 0));
+  g_am = 1; g_a3 = (u64) &pa;  kv("write attr, PI on a plain file", op(&b, 23 /* WRITE */, (s32) nf, 0, 0, 1, 0, 0, 0));
   sc(231, 0, 0, 0, 0, 0, 0);
   for (;;) ;
 }

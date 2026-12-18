@@ -1,0 +1,14 @@
+cqe32 + mixed=-22
+setup=0
+cq tail=4
+plain w0=1 w1=0
+big w0=2 w1=140737488355333
+big extra w0=4369 w1=8738
+plain w0=3 w1=0
+p4 w0=4 w1=0
+p5 w0=5 w1=0
+p6 w0=6 w1=0
+cq tail after filler=10
+filler w0=0 w1=137438953472
+big w0=9 w1=140737488355328
+big extra w0=43690 w1=48059

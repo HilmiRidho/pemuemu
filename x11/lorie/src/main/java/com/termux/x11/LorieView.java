@@ -484,10 +484,17 @@ public class LorieView extends FrameLayout implements InputStub {
             mCallback.inputTransformChanged(p.x, p.y, getInputTransform());
     }
 
+    /** What the X server was last told, so updateViewport() (also run while the keyboard slides in) does not resend the same size. */
+    private int sentWidth = -1, sentHeight = -1, sentFramerate = -1;
+    private String sentName;
+
     private void sendWindowChange() {
         int framerate = (int) (getDisplay() != null ? getDisplay().getRefreshRate() : 30);
         String name = getDisplay() == null || getDisplay().getDisplayId() == Display.DEFAULT_DISPLAY ? "builtin" : "external";
 
+        if (p.x == sentWidth && p.y == sentHeight && framerate == sentFramerate && name.equals(sentName))
+            return;
+        sentWidth = p.x; sentHeight = p.y; sentFramerate = framerate; sentName = name;
         sendWindowChange(mNativeContext, p.x, p.y, framerate, name);
     }
 
@@ -520,7 +527,10 @@ public class LorieView extends FrameLayout implements InputStub {
         return p.x == 0 || p.y == 0 ? null : new Rational(p.x, p.y);
     }
 
-    /** Height of the picture the soft keyboard covers instead of the picture being shrunk for it. */
+    /**
+     * Height of the bottom of this view the soft keyboard covers. The X screen keeps its size and the picture keeps its scale:
+     * the picture is centered above the keyboard and, if it is taller than what is left, its bottom is cut (the renderer pans to the cursor).
+     */
     public void setObscuredBottom(int height) {
         if (obscuredBottom == height)
             return;
@@ -760,7 +770,10 @@ public class LorieView extends FrameLayout implements InputStub {
     @FastNative private native void sendSync(long ptr, int serial);
 
     // Public API stays free of the native pointer; it's threaded through to an overload below.
-    public void connect(int fd) { connect(mNativeContext, fd); }
+    public void connect(int fd) {
+        sentWidth = -1;      // a new connection has not been told the size yet
+        connect(mNativeContext, fd);
+    }
     @FastNative private static native void connect(long ptr, int fd);
 
     public boolean connected() { return connected(mNativeContext); }
