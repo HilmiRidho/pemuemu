@@ -6,7 +6,6 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
-import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.os.Build.VERSION_CODES;
 import android.os.Bundle;
@@ -46,9 +45,8 @@ public class MainActivity extends Activity {
 
     public TouchInputHandler mInputHandler;       // also read by LorieView
     protected ICmdEntryInterface service;         // the X server, as long as it is alive
-    private View stub, noServerSignal;
+    private View noServerSignal;
     private LorieView lorieView;
-    private SplitLayout split;
     private BottomPane pane;
     private boolean externalKeyboardConnected;
     private boolean surfacePending;
@@ -87,9 +85,8 @@ public class MainActivity extends Activity {
             getWindow().setAttributes(a);
         }
 
-        setUpSplit();
+        setUpPane();
 
-        stub = findViewById(R.id.stub);
         noServerSignal = findViewById(R.id.no_server_signal);
 
         lorieView = findViewById(R.id.lorieView);
@@ -99,6 +96,10 @@ public class MainActivity extends Activity {
         lorieView.setOnKeyListener((v, k, e) -> mInputHandler.sendKeyEvent(e));
 
         lorieParent.setOnTouchListener((v, e) -> {
+            // A touch that starts outside every X window (the transparent part) is not ours: returning false hands it
+            // (and the rest of its gesture) to the terminal below.
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN && !lorieView.isXWindowAt(e.getX(), e.getY()))
+                return false;
             // Avoid batched MotionEvent objects and reduce latency.
             if (e.getAction() == MotionEvent.ACTION_DOWN)
                 lorieParent.requestUnbufferedDispatch(e);
@@ -123,30 +124,14 @@ public class MainActivity extends Activity {
         tryConnect();
     }
 
-    /** X screen on top, the host app's pane (terminal) below, a handle in between to resize both. */
-    private void setUpSplit() {
-        split = findViewById(R.id.split);
+    /** The host app's pane (terminal) fills the window; the X screen is drawn above it. */
+    private void setUpPane() {
         BottomPane.Factory factory = LorieApp.bottomPane;
-        SharedPreferences prefs = getSharedPreferences("x11split", MODE_PRIVATE);
-        if (factory == null) {                 // no pane: the X screen fills the window as before
-            findViewById(R.id.splitHandle).setVisibility(View.GONE);
-            findViewById(R.id.bottomPane).setVisibility(View.GONE);
+        if (factory == null)
             return;
-        }
-        split.setBottomFraction(prefs.getFloat("bottom", 0.4f));
         pane = factory.create(this);
         ((android.view.ViewGroup) findViewById(R.id.bottomPane)).addView(pane.getView(),
                 new android.view.ViewGroup.LayoutParams(-1, -1));
-        split.setListener(new SplitLayout.Listener() {
-            @Override public void onDragging(boolean dragging) {
-                // While dragging the picture is only scaled; the X screen gets its new size once, on release.
-                if (lorieView != null) lorieView.freezeDimensions(dragging);
-            }
-            @Override public void onFractionChanged(float f) {
-                prefs.edit().putFloat("bottom", f).apply();
-            }
-        });
-        split.setCollapsed(true);              // until the X server is connected the terminal has the screen
     }
 
     @Override
@@ -297,8 +282,6 @@ public class MainActivity extends Activity {
             if (!connected)
                 setCapturingEnabled(false);
 
-            if (split != null) split.setCollapsed(!connected);
-            stub.setVisibility(connected ? View.INVISIBLE : View.VISIBLE);
             noServerSignal.setVisibility(View.GONE);
             lorieView.setVisibility(connected ? View.VISIBLE : View.INVISIBLE);
 

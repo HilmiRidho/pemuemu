@@ -23,6 +23,7 @@
 #include <android/hardware_buffer_jni.h>
 #include <android/log.h>
 #include <media/NdkImageReader.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <sys/syscall.h>
@@ -250,9 +251,13 @@ bool Renderer::initGl() {
     log("Xlorie: Initialized EGL version %d.%d\n", major, minor);
     eglBindAPI(EGL_OPENGL_ES_API);
 
-    if (eglChooseConfig(egl_display, configAttribs, &cfg, 1, &numConfigs) != EGL_TRUE &&
-        (*alphaAttrib = 8) &&
-        eglChooseConfig(egl_display, configAttribs, &cfg, 1, &numConfigs) != EGL_TRUE)
+    // A config with alpha comes first: the screen is transparent outside the windows. Without one (no transparency) alpha 0 does.
+    bool haveConfig = eglChooseConfig(egl_display, configAttribs, &cfg, 1, &numConfigs) == EGL_TRUE && numConfigs > 0;
+    if (!haveConfig) {
+        *alphaAttrib = 0;
+        haveConfig = eglChooseConfig(egl_display, configAttribs, &cfg, 1, &numConfigs) == EGL_TRUE && numConfigs > 0;
+    }
+    if (!haveConfig)
         return printEglError("eglChooseConfig failed", __LINE__);
 
     ctx = eglCreateContext(egl_display, cfg, nullptr, ctxattribs);
@@ -1013,7 +1018,7 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
 
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, surfaceW, surfaceH);
-    glClearColor(0.f, 0.f, 0.f, 1.f);
+    glClearColor(0.f, 0.f, 0.f, 0.f);       // transparent: only the windows are drawn, see below
     glClear(GL_COLOR_BUFFER_BIT);
     glViewport(renderViewportX, surfaceH - renderViewportY - renderViewportH, renderViewportW, renderViewportH);
 
@@ -1031,11 +1036,44 @@ void Renderer::redrawLocked(bool* waitingForBuffers) {
         uploadDamagedRows(buffer);
         xfactor = (float) desc->width/(float) desc->stride;
     }
-    drawRegion(0, -1.f, -1.f, 1.f, 1.f,
-               sourceLeft / (float) desc->width * xfactor, sourceTop / (float) desc->height,
-               (sourceLeft + sourceWidth) / (float) desc->width * xfactor,
-               (sourceTop + sourceHeight) / (float) desc->height,
-               LorieBuffer_isRgba(buffer));
+    // Only the area of the X server's top-level windows is drawn (and made opaque), the rest stays transparent.
+    {
+        lorieWindowRect rects[LORIE_MAX_WINDOWS];
+        uint32_t count = lorieReadWindows(shared, rects);
+        bool everything = count > LORIE_MAX_WINDOWS;
+        const float sx = sourceWidth > 0.f ? (float) renderViewportW / sourceWidth : 1.f;
+        const float sy = sourceHeight > 0.f ? (float) renderViewportH / sourceHeight : 1.f;
+
+        glEnable(GL_SCISSOR_TEST);
+        for (uint32_t i = 0; everything ? i < 1 : i < count; i++) {
+            if (everything) {
+                glScissor(0, 0, surfaceW, surfaceH);
+            } else {
+                // source pixels -> surface pixels (rounded outwards), y counted from the bottom as GL wants it
+                int x0 = (int) floorf((float) renderViewportX + ((float) rects[i].x - sourceLeft) * sx);
+                int x1 = (int) ceilf((float) renderViewportX + ((float) rects[i].x + (float) rects[i].width - sourceLeft) * sx);
+                int y0 = (int) floorf((float) renderViewportY + ((float) rects[i].y - sourceTop) * sy);
+                int y1 = (int) ceilf((float) renderViewportY + ((float) rects[i].y + (float) rects[i].height - sourceTop) * sy);
+                x0 = std::max(x0, 0); y0 = std::max(y0, 0);
+                x1 = std::min(x1, surfaceW); y1 = std::min(y1, surfaceH);
+                if (x1 <= x0 || y1 <= y0)
+                    continue;
+                glScissor(x0, surfaceH - y1, x1 - x0, y1 - y0);
+            }
+            drawRegion(0, -1.f, -1.f, 1.f, 1.f,
+                       sourceLeft / (float) desc->width * xfactor, sourceTop / (float) desc->height,
+                       (sourceLeft + sourceWidth) / (float) desc->width * xfactor,
+                       (sourceTop + sourceHeight) / (float) desc->height,
+                       LorieBuffer_isRgba(buffer));
+            // the root window's alpha channel is not reliable: make what was drawn opaque
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+            glClearColor(0.f, 0.f, 0.f, 1.f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glClearColor(0.f, 0.f, 0.f, 0.f);
+        }
+        glDisable(GL_SCISSOR_TEST);
+    }
     // glTexSubImage2D reads the pixels before it returns, so an fd-backed root is free for the X server
     // right after the upload and there is nothing to wait for. Other buffers are read by the GPU directly.
     fence = desc->type == LORIEBUFFER_FD ? EGL_NO_SYNC_KHR : eglCreateSyncKHR(egl_display, EGL_SYNC_FENCE_KHR, nullptr);

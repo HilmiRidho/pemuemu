@@ -570,6 +570,18 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *vm, __unused void *reserved) {
                 env->SetIntArrayRegion(out, 0, 6, values);
                 return true;
             }},
+            // Is there a top-level window of the X server at this X screen point (or only the transparent root)?
+            {"hitTest", "(JII)Z", (void *) +[](__unused JNIEnv* env, __unused jobject thiz, jlong ptr, jint x, jint y) -> jboolean {
+                auto* r = (LorieViewResources*) ptr;
+                if (!r || r->destroyed || !r->state) return false;
+                lorieWindowRect rects[LORIE_MAX_WINDOWS];
+                uint32_t n = lorieReadWindows(r->state, rects);
+                if (n > LORIE_MAX_WINDOWS) return true;
+                for (uint32_t i = 0; i < n; i++)
+                    if (x >= rects[i].x && x < rects[i].x + (int) rects[i].width && y >= rects[i].y && y < rects[i].y + (int) rects[i].height)
+                        return true;
+                return false;
+            }},
     };
     vm->AttachCurrentThread(&env, nullptr);
     jclass cls = env->FindClass("com/termux/x11/LorieView");

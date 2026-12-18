@@ -558,6 +558,51 @@ static void lorieCollectDamage(void) {
     pvfb->state->drawRequested = TRUE;
 }
 
+// Publishes the mapped top-level windows (children of the root window) in the shared state, see lorie_shared_server_state.
+// Returns TRUE when the list changed.
+static Bool lorieUpdateWindowRects(void) {
+    lorieWindowRect rects[LORIE_MAX_WINDOWS];
+    uint32_t n = 0;
+    WindowPtr root = pScreenPtr ? pScreenPtr->root : NULL;
+    struct lorie_shared_server_state* s = pvfb->shared;
+
+    if (!root || !s)
+        return FALSE;
+
+    // the root's last child is the bottom-most window
+    for (WindowPtr w = root->lastChild; w; w = w->prevSib) {
+        if (!w->mapped || w->drawable.class == InputOnly)
+            continue;
+        if (n == LORIE_MAX_WINDOWS) {
+            n = LORIE_MAX_WINDOWS + 1;
+            break;
+        }
+        int bw = w->borderWidth;
+        int x1 = max(0, w->drawable.x - bw), y1 = max(0, w->drawable.y - bw);
+        int x2 = min((int) pScreenPtr->width, w->drawable.x + w->drawable.width + bw);
+        int y2 = min((int) pScreenPtr->height, w->drawable.y + w->drawable.height + bw);
+        if (x2 <= x1 || y2 <= y1)
+            continue;
+        rects[n].x = x1;
+        rects[n].y = y1;
+        rects[n].width = x2 - x1;
+        rects[n].height = y2 - y1;
+        n++;
+    }
+
+    uint32_t used = n > LORIE_MAX_WINDOWS ? 0 : n;
+    if (s->windows.count == n && memcmp((const void *) s->windows.rect, rects, used * sizeof(rects[0])) == 0)
+        return FALSE;
+
+    uint32_t seq = s->windows.seq;
+    __atomic_store_n(&s->windows.seq, seq + 1, __ATOMIC_RELAXED);       // odd: being written
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    memcpy((void *) s->windows.rect, rects, used * sizeof(rects[0]));
+    s->windows.count = n;
+    __atomic_store_n(&s->windows.seq, seq + 2, __ATOMIC_RELEASE);
+    return TRUE;
+}
+
 static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
     LoriePixmapPriv* priv;
     PixmapPtr root = pScreenPtr && pScreenPtr->root ? pScreenPtr->GetWindowPixmap(pScreenPtr->root) : NULL;
@@ -567,6 +612,8 @@ static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
     loriePerformVblanks();
 
     pvfb->state->waitForNextFrame = false;
+
+    Bool windowsChanged = lorieUpdateWindowRects();
 
     if (!lorieConnectionAlive(conn_fd) || !pvfb->state->surfaceAvailable)
         return TRUE;
@@ -578,6 +625,8 @@ static Bool lorieRedraw(__unused ClientPtr pClient, __unused void *closure) {
         return TRUE;
 
     lorieCollectDamage();
+    if (windowsChanged)
+        pvfb->state->drawRequested = TRUE;      // a window appeared, moved or went: the transparent area changes
 
     if (pvfb->state->drawRequested || pvfb->state->cursor.moved || pvfb->state->cursor.updated) {
         pvfb->state->rootWindowTextureID = LorieBuffer_description(priv->buffer)->id;

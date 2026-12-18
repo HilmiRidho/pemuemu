@@ -312,7 +312,8 @@ public class LorieView extends FrameLayout implements InputStub {
         }
 
         private void punchHole(Canvas canvas) {
-            if (hole.isEmpty())
+            // The surface is on top of the window (the terminal is below it): nothing to cut out of the window.
+            if (true || hole.isEmpty())
                 return;
 
             canvas.save();
@@ -326,11 +327,7 @@ public class LorieView extends FrameLayout implements InputStub {
 
         @Override
         public boolean gatherTransparentRegion(Region region) {
-            if (region != null && !hole.isEmpty()) {
-                getLocationInWindow(location);
-                region.op(location[0] + hole.left, location[1] + hole.top, location[0] + hole.right, location[1] + hole.bottom, Region.Op.UNION);
-            }
-            return true;
+            return super.gatherTransparentRegion(region);      // the surface is above the window: no transparent hole in it
         }
     }
 
@@ -377,8 +374,12 @@ public class LorieView extends FrameLayout implements InputStub {
     {
         pictureView.getHolder().addCallback(mSurfaceCallback);
         cursorView.getHolder().addCallback(mCursorSurfaceCallback);
+        // The X screen is drawn above the terminal and is transparent outside the X windows (the renderer draws only those).
+        // The cursor is added after the picture, so it stays above it.
+        pictureView.setZOrderOnTop(true);
+        pictureView.getHolder().setFormat(PixelFormat.TRANSLUCENT);
         cursorView.getHolder().setFormat(PixelFormat.TRANSLUCENT);
-        cursorView.setZOrderMediaOverlay(true);
+        cursorView.setZOrderOnTop(true);
         addView(pictureView, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         addView(cursorView, new LayoutParams(32, 32));
         clipboard = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
@@ -410,6 +411,17 @@ public class LorieView extends FrameLayout implements InputStub {
         nativeDestroy(mNativeContext);
         mNativeContext = 0;
     }
+
+    /** Is there a window of the X server (not just its transparent background) under this point of the view? */
+    public boolean isXWindowAt(float viewX, float viewY) {
+        if (mNativeContext == 0 || !connected() || inputViewport.width() <= 0 || inputViewport.height() <= 0)
+            return false;
+        float[] pt = {viewX, viewY};
+        getInputTransform().mapPoints(pt);        // view -> X screen pixels
+        return hitTest(mNativeContext, Math.round(pt[0]), Math.round(pt[1]));
+    }
+
+    @FastNative private native boolean hitTest(long ptr, int x, int y);
 
     public void setCallback(Callback callback) {
         mCallback = callback;

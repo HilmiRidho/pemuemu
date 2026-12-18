@@ -193,6 +193,10 @@ struct lorie_renderer_state {
     } cursor;
 };
 
+/* A top-level window (child of the root window) in X screen pixels */
+typedef struct { int16_t x, y; uint16_t width, height; } lorieWindowRect;
+#define LORIE_MAX_WINDOWS 64
+
 /* Shared with the activity, so it must have the same layout in 32- and 64-bit processes */
 struct lorie_shared_server_state {
     struct {
@@ -214,7 +218,35 @@ struct lorie_shared_server_state {
         float sourceLeft, sourceTop, sourceWidth, sourceHeight;
         volatile uint8_t reported; // EVENT_SHOWN_CHANGED is on its way
     } shown;
+
+    /*
+     * The mapped top-level windows, bottom to top. Written by the X server, read by the renderer (everything outside
+     * them is drawn transparent, the terminal below shows through) and by the activity (touches outside them go to the terminal).
+     * Seqlock: an odd `seq` means "being written". A count above LORIE_MAX_WINDOWS means "too many: the whole screen is opaque".
+     */
+    struct {
+        volatile uint32_t seq;
+        uint32_t count;
+        lorieWindowRect rect[LORIE_MAX_WINDOWS];
+    } windows;
 };
+
+/* Copies the window list; returns the count (LORIE_MAX_WINDOWS + 1 = treat the whole screen as one window). */
+static inline uint32_t lorieReadWindows(const struct lorie_shared_server_state* s, lorieWindowRect* out) {
+    for (int tries = 0; tries < 1000; tries++) {
+        uint32_t a = __atomic_load_n(&s->windows.seq, __ATOMIC_ACQUIRE);
+        if (a & 1)
+            continue;
+        uint32_t n = s->windows.count;
+        uint32_t used = n > LORIE_MAX_WINDOWS ? 0 : n;
+        for (uint32_t i = 0; i < used; i++)
+            out[i] = s->windows.rect[i];
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&s->windows.seq, __ATOMIC_RELAXED) == a)
+            return n;
+    }
+    return LORIE_MAX_WINDOWS + 1;       // the writer is stuck: show everything
+}
 
 #ifdef __cplusplus
 }
@@ -318,7 +350,7 @@ struct Renderer : lorie_renderer_state {
         EGL_RED_SIZE, 8,
         EGL_GREEN_SIZE, 8,
         EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, 0,
+        EGL_ALPHA_SIZE, 8,      // the screen is transparent outside the windows; initGl falls back to 0
         EGL_NONE
     };
 
