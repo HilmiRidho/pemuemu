@@ -2,7 +2,7 @@
 
 **Static and freestanding** i386 programs run; a 32-bit distribution does not yet. The mode follows the ELF class (`ELFCLASS32` + `EM_386`), also across `execve`.
 
-Tests: `tests/integration/i386.sh` (matches native output), `i386_legacy.sh`, `i386_ldt.sh` (LDT, `lar` / `lsl` / `verr` / `verw`, breakpoints, 16-bit branches) and `i386_libc.sh` (static glibc; needs `libc6-dev-i386`).
+Tests: `tests/integration/i386.sh` (matches native output), `i386_kernel73.sh` (the i386 numbers of Linux 7.3.6: `lsm_*`, privileged calls), `i386_aio.sh`, `i386_legacy.sh`, `i386_ldt.sh` (LDT, `lar` / `lsl` / `verr` / `verw`, breakpoints, 16-bit branches) and `i386_libc.sh` (static glibc; needs `libc6-dev-i386`).
 
 ## JIT (aarch64 hosts)
 
@@ -17,9 +17,9 @@ Checked by `tests/integration/jit_embed32.sh` and, during development, on aarch6
 
 ## Syscalls
 
-- `ENOSYS` (logged): AIO (`io_setup`, ...), io_uring, `vm86`, `set_robust_list`, `rseq`.
-- `EPERM`: everything refused for 64-bit guests (`src/proot/deny.inc.h`), `ptrace`, setting the clock.
-- Translated (Linux 7.3.6): `modify_ldt` (see below), POSIX timers, message queues, `futex_*`, `*xattrat`, `mseal`, `fchmodat2`, `cachestat`, clock reading, `membarrier`, `mlock2`, pkeys, `sched_rr_get_interval`, `semtimedop_time64`, `name_to_handle_at`, 16-bit uid / gid calls, System V `*_INFO` / `*_STAT` / `*_STAT_ANY`, `fanotify_*`, `vmsplice`, `nice`, `pidfd_send_signal`.
+- `ENOSYS` (logged): io_uring, `vm86`, `set_robust_list`, `rseq`.
+- `EPERM`: everything refused for 64-bit guests (`src/proot/deny.inc.h`), `ptrace`, setting the clock (`stime` too), and the calls a 64-bit guest meets as `EPERM` in `gsys()`: `pivot_root`, `acct`, `swapon` / `swapoff`, `reboot`, `iopl`, `ioperm`, `init_module` / `finit_module` / `delete_module`, `kexec_load`.
+- Translated (Linux 7.3.6): `modify_ldt` (see below), POSIX timers, message queues, `futex_*`, `*xattrat`, `mseal`, `fchmodat2`, `cachestat`, clock reading, `membarrier`, `mlock2`, pkeys, `sched_rr_get_interval`, `semtimedop_time64`, `name_to_handle_at`, 16-bit uid / gid calls, System V `*_INFO` / `*_STAT` / `*_STAT_ANY`, `fanotify_*`, `vmsplice`, `nice`, `pidfd_send_signal`, `lsm_get_self_attr`, `lsm_list_modules`, AIO (`io_setup`, `io_destroy`, `io_submit`, `io_getevents`, `io_cancel`, `io_pgetevents`, `io_pgetevents_time64`: the context is a readable guest page standing for the host's context id; `io_submit` answers `EINVAL` for `IOCB_CMD_PREADV` / `PWRITEV`, whose `iovec` array differs on i386).
 - Unlisted ABI-dependent `ioctl`: `ENOTTY`. ALSA is converted for `--audio`; a real card only gets device-info requests.
 
 ## Differences from Linux

@@ -1,0 +1,23 @@
+io_setup 0
+handle nonzero ok
+handle readable ok
+io_setup again -22
+open ok
+io_submit write 1
+io_getevents 1
+event data ok
+event obj is the guest iocb ok
+event res 9
+io_submit read x2 2
+io_getevents 2 2
+io_getevents empty 0
+read data ok
+io_pgetevents 0
+io_pgetevents sigset 0
+io_pgetevents null sigmask 0
+io_pgetevents_time64 sigset 0
+io_cancel done request 1
+io_destroy 0
+io_destroy again -22
+io_getevents destroyed -22
+io_submit destroyed -22

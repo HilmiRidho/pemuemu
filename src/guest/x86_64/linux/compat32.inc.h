@@ -132,6 +132,7 @@ struct ts32 { s32 sec, nsec; };
 #include "compat32_sock.inc.h"                             /* socketcall and the socket calls */
 #include "compat32_sys.inc.h"                              /* select, wait4, statfs, mremap, futex, ... */
 #include "compat32_ipc.inc.h"                              /* System V IPC */
+#include "compat32_aio.inc.h"                              /* AIO: io_setup, io_submit, ... */
 #include "compat32_snd.inc.h"                              /* ALSA ioctls of the --audio card */
 
 /* VFAT_IOCTL_READDIR_BOTH / _SHORT (Wine asks for the short name of a file on a FAT volume): the argument is two struct __fat_dirent,
@@ -660,6 +661,30 @@ static long compat32_gsys(CPU *c, int *noset) {
     case 451: return S(451, a, b, d, e, 0, 0);                             /* cachestat: u64 fields only, the same layout; the two pointers are low addresses */
     case 452: return S(452, SX(a), b, d, e, 0, 0);                         /* fchmodat2 */
     case 462: return S(462, a, b, d, 0, 0, 0);                             /* mseal: passed to the host like the 64-bit call (gsys) */
+    /* Linux 6.8+: lsm_get_self_attr(attr, struct lsm_ctx *, u32 *size, flags) and lsm_list_modules(u64 *ids, u32 *size, flags).  struct lsm_ctx is four u64 and a
+     * u8 array (32 bytes of header on i386 as well) and ids is a u64 array, so both calls have the 64-bit ABI; passed to the host like the 64-bit calls (ENOSYS there if the host has no LSM calls) */
+    case 245: return c32_io_setup(c, noset, a, b);
+    case 246: return c32_io_destroy(c, noset, a);
+    case 247: return c32_io_getevents(c, noset, a, b, d, e, f, 0, 0, 0);
+    case 248: return c32_io_submit(c, noset, a, b, d);
+    case 249: return c32_io_cancel(c, noset, a, b, d);
+    case 385: return c32_io_getevents(c, noset, a, b, d, e, f, 1, g, 0);   /* io_pgetevents (old_timespec32) */
+    case 416: return c32_io_getevents(c, noset, a, b, d, e, f, 1, g, 1);   /* io_pgetevents_time64 */
+    case 459: return S(459, a, b, d, e, 0, 0);
+    case 461: return S(461, a, b, d, 0, 0, 0);
+    /* the calls that gsys() refuses for a 64-bit guest (EPERM, never on the host; reboot keeps the PID-namespace handling): same numbers, i386 argument forms are all ints / pointers */
+    case 25:  return S(164, 0, 0, 0, 0, 0, 0);                             /* stime: sets the HOST clock, as settimeofday (refused) */
+    case 51:  return S(163, a, 0, 0, 0, 0, 0);                             /* acct */
+    case 87:  return S(167, a, b, 0, 0, 0, 0);                             /* swapon */
+    case 115: return S(168, a, 0, 0, 0, 0, 0);                             /* swapoff */
+    case 88:  return S(169, a, b, d, e, 0, 0);                             /* reboot */
+    case 101: return S(173, a, b, d, 0, 0, 0);                             /* ioperm */
+    case 110: return S(172, a, 0, 0, 0, 0, 0);                             /* iopl */
+    case 128: return S(175, a, b, d, 0, 0, 0);                             /* init_module */
+    case 129: return S(176, a, b, 0, 0, 0, 0);                             /* delete_module */
+    case 217: return S(155, a, b, 0, 0, 0, 0);                             /* pivot_root */
+    case 283: return S(246, a, b, d, e, 0, 0);                             /* kexec_load */
+    case 350: return S(313, SX(a), b, d, 0, 0, 0);                         /* finit_module */
     case 453: log_noted = 1; return -ENOSYS;                               /* map_shadow_stack: no CET, as on Linux 7.3.6 x86 without X86_FEATURE_USER_SHSTK */
     case 311: case 386: return -ENOSYS;                                    /* set_robust_list, rseq: libc carries on without them */
     default:
