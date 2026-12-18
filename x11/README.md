@@ -7,3 +7,4 @@ The X server and screen of [Termux:X11](https://github.com/termux/termux-x11) (c
 - **Third-party sources:** not copied; `./fetch-deps.sh` checks out upstream's pinned commits into `lorie/src/main/cpp/` (CI does this).
 - **Testing:** when written, the Java side was only syntax-checked. Build with `x11/fetch-deps.sh && gradle assembleRelease` and try `xterm &`, touch and Back on a device.
 - `com.termux.view` comes from Termux's terminal-view (Apache-2.0); `onFling` uses `postOnAnimation()`, adapted to terminal-emulator v0.118.0.
+- **Layout:** `MainActivity` is the launcher of the app: X screen on top, a drag handle (`SplitLayout`), and the host app's pane below (`BottomPane`, set by `LorieApp.bottomPane`; pemuemu: its terminal). Without a running server the X part is a small strip.

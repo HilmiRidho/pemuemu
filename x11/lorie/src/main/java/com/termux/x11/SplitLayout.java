@@ -26,6 +26,7 @@ public class SplitLayout extends ViewGroup {
     private View top, handle, bottom;
     private float bottomFraction = 0.4f;
     private Listener listener;
+    private boolean collapsed;      // no X screen yet: the bottom pane gets all the room but a small strip on top
     private float grabOffset;       // finger position inside the handle when the drag started
 
     public SplitLayout(Context c) { super(c); }
@@ -33,6 +34,13 @@ public class SplitLayout extends ViewGroup {
     public SplitLayout(Context c, AttributeSet a, int s) { super(c, a, s); }
 
     public void setListener(Listener l) { listener = l; }
+
+    /** While collapsed the X screen is only a strip (it must keep a size: its surface needs one to connect). */
+    public void setCollapsed(boolean c) {
+        if (collapsed == c) return;
+        collapsed = c;
+        requestLayout();
+    }
 
     public float getBottomFraction() { return bottomFraction; }
 
@@ -64,6 +72,7 @@ public class SplitLayout extends ViewGroup {
         if (!split()) return 0;
         int avail = Math.max(0, h - handleHeight());
         int min = minPart();
+        if (collapsed) return avail < 2 * min ? avail / 2 : avail - min;
         if (avail < 2 * min) return avail / 2;
         return Math.max(min, Math.min(avail - min, Math.round(avail * bottomFraction)));
     }
@@ -97,11 +106,13 @@ public class SplitLayout extends ViewGroup {
     private boolean onHandleTouch(MotionEvent e) {
         switch (e.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
+                if (collapsed) return true;
                 grabOffset = e.getY();
                 getParent().requestDisallowInterceptTouchEvent(true);
                 if (listener != null) listener.onDragging(true);
                 return true;
             case MotionEvent.ACTION_MOVE: {
+                if (collapsed) return true;
                 // top edge of the handle that keeps the finger where it grabbed it, in this layout's coordinates
                 float handleTop = e.getRawY() - rawTop() - grabOffset;
                 int avail = Math.max(1, getHeight() - handleHeight());
@@ -111,7 +122,7 @@ public class SplitLayout extends ViewGroup {
             }
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
-                if (listener != null) {
+                if (!collapsed && listener != null) {
                     listener.onDragging(false);
                     listener.onFractionChanged(bottomFraction);
                 }

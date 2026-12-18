@@ -245,7 +245,7 @@ public class PemuService extends Service {
 
         int piFlags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
         PendingIntent open = PendingIntent.getActivity(this, 0,
-                new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), piFlags);
+                new Intent().setClassName(getPackageName(), "com.termux.x11.MainActivity").addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), piFlags);
         PendingIntent exit = PendingIntent.getService(this, 1,
                 new Intent(this, PemuService.class).setAction(ACTION_EXIT), piFlags);
 

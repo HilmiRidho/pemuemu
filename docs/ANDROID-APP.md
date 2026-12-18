@@ -20,7 +20,7 @@ The APK is signed with the public debug key `app/pemuemu.keystore`; replace it f
     pemu login debian
     apt install xterm mesa-utils && glxinfo -B    # in the guest
 
-- The X screen shows the terminal below it: X11 on top, a drag handle in the middle (resizes both; the X screen takes the new size when you let go, the position is remembered), terminal at the bottom. Tapping the bottom part types into the terminal; Back toggles the keyboard as before. With the soft keyboard open the window shrinks and both parts shrink with it.
+- It is one app and one window: the terminal fills it until you run `x11`, then X11 appears on top, a drag handle in the middle (resizes both; the X screen takes the new size when you let go, the position is remembered), terminal at the bottom. Tapping the bottom part types into the terminal; Back toggles the keyboard as before. With the soft keyboard open the window shrinks and both parts shrink with it.
 - Start both **before** `pemu login`. `DISPLAY=:0` and the sockets are set up automatically.
 - With virgl the guest uses Mesa `virpipe` (`GALLIUM_DRIVER=virpipe`, `MESA_GL_VERSION_OVERRIDE=4.0`; your own `-e` wins), otherwise software rendering. Nothing shows without X11.
 - Server log: `~/.pemu/virgl/log`.

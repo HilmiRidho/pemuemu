@@ -91,7 +91,6 @@ public class MainActivity extends Activity {
 
         stub = findViewById(R.id.stub);
         noServerSignal = findViewById(R.id.no_server_signal);
-        findViewById(R.id.exit_button).setOnClickListener(v -> finish());
 
         lorieView = findViewById(R.id.lorieView);
         View lorieParent = (View) lorieView.getParent();
@@ -147,6 +146,13 @@ public class MainActivity extends Activity {
                 prefs.edit().putFloat("bottom", f).apply();
             }
         });
+        split.setCollapsed(true);              // until the X server is connected the terminal has the screen
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (pane != null) pane.onRequestPermissionsResult(requestCode);
     }
 
     @Override
@@ -250,7 +256,8 @@ public class MainActivity extends Activity {
 
     private void scheduleConnect() {
         handler.removeCallbacks(connectRetry);
-        handler.postDelayed(connectRetry, 250);
+        // no server yet (X11 off): poll slowly, the server's broadcast connects at once anyway
+        handler.postDelayed(connectRetry, service == null ? 1000 : 250);
     }
 
     void disconnectService() {
@@ -290,6 +297,7 @@ public class MainActivity extends Activity {
             if (!connected)
                 setCapturingEnabled(false);
 
+            if (split != null) split.setCollapsed(!connected);
             stub.setVisibility(connected ? View.INVISIBLE : View.VISIBLE);
             noServerSignal.setVisibility(View.GONE);
             lorieView.setVisibility(connected ? View.VISIBLE : View.INVISIBLE);

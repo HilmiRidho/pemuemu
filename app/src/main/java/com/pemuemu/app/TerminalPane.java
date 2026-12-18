@@ -4,7 +4,11 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.Manifest;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.view.Display;
+import android.view.WindowManager;
 import android.os.Build;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -86,16 +90,30 @@ public class TerminalPane implements TerminalViewClient, BottomPane {
         root.addView(buildExtraKeys(), new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
+        requestHighRefreshRate();
         startSession();
-    }
-
-    public View getView() { return root; }
-
-    /** Focus the terminal and open the soft keyboard (MainActivity, once at start). */
-    void focusAndShowKeyboard() {
+        // Permissions are requested one after another (notifications first, then storage) so the dialogs do not collide.
+        if (!requestNotificationPermission()) StorageAccess.request(host);
         terminalView.requestFocus();
         terminalView.postDelayed(this::showKeyboard, 300);
     }
+
+    /** @return true if the notification permission dialog is shown (the result arrives in onRequestPermissionsResult). */
+    private boolean requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33
+                && host.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            host.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+            return true;
+        }
+        return false;
+    }
+
+    public void onRequestPermissionsResult(int requestCode) {
+        if (requestCode == 1) StorageAccess.request(host);
+    }
+
+    public View getView() { return root; }
 
     public void onDestroy() {
         // The session is NOT killed here: it is owned by PemuService and stays alive in the background.
@@ -186,12 +204,11 @@ public class TerminalPane implements TerminalViewClient, BottomPane {
         return bar;
     }
 
-    /** Starts the X server (process :x11) and opens its screen (Termux:X11's Activity). */
+    /** Starts the X server (process :x11); its screen appears above the terminal as soon as it is up. */
     void startX11() {
         try {
             Intent svc = new Intent(host, X11Service.class);
             if (Build.VERSION.SDK_INT >= 26) host.startForegroundService(svc); else host.startService(svc);
-            host.startActivity(new Intent().setClassName(host.getPackageName(), "com.termux.x11.MainActivity"));
         } catch (Throwable t) {
             Log.e(TAG, "cannot start X11", t);
         }
@@ -312,6 +329,27 @@ public class TerminalPane implements TerminalViewClient, BottomPane {
         fontSizePx = clampFont(fontSizePx + (increase ? 2 : -2));
         terminalView.setTextSize(fontSizePx);
         host.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt(PREF_FONT, fontSizePx).apply();
+    }
+
+    /** Requests the display mode with the highest refresh rate (same resolution) for smoother scrolling. */
+    @SuppressWarnings("deprecation")
+    private void requestHighRefreshRate() {
+        if (Build.VERSION.SDK_INT < 23) return;
+        try {
+            Display d = host.getWindowManager().getDefaultDisplay();
+            Display.Mode cur = d.getMode();
+            Display.Mode best = cur;
+            for (Display.Mode m : d.getSupportedModes()) {
+                if (m.getPhysicalWidth() == cur.getPhysicalWidth()
+                        && m.getPhysicalHeight() == cur.getPhysicalHeight()
+                        && m.getRefreshRate() > best.getRefreshRate()) best = m;
+            }
+            if (best.getModeId() != cur.getModeId()) {
+                WindowManager.LayoutParams lp = host.getWindow().getAttributes();
+                lp.preferredDisplayModeId = best.getModeId();
+                host.getWindow().setAttributes(lp);
+            }
+        } catch (Throwable ignored) { }
     }
 
     // ------------------------------------------------------------------ TerminalViewClient

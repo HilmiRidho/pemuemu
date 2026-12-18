@@ -14,4 +14,6 @@ public interface BottomPane {
     void onStart();
     void onStop();
     void onDestroy();
+    /** Result of a permission request the pane made through the host Activity. */
+    void onRequestPermissionsResult(int requestCode);
 }

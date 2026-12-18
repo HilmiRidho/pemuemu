@@ -7,16 +7,20 @@
         android:allowBackup="false"
         tools:ignore="DataExtractionRules,GoogleAppIndexingWarning">
 
-        <!-- The screen of the X server. Started by the host app (no launcher icon), in a task of its own. -->
+        <!-- The one screen of the app: the X screen on top (when the server runs), the terminal below. -->
         <activity
             android:name=".MainActivity"
-            android:taskAffinity=".MainActivity"
             android:theme="@style/LorieAppTheme"
-            android:launchMode="singleInstance"
+            android:launchMode="singleTask"
             android:resizeableActivity="true"
-            android:windowSoftInputMode="stateHidden|adjustResize"
+            android:windowSoftInputMode="adjustResize"
             android:configChanges="fontScale|orientation|screenSize|keyboard|keyboardHidden|layoutDirection|locale|mcc|mnc|navigation|screenLayout|touchscreen|uiMode|smallestScreenSize|density"
-            android:exported="false" />
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
 
         <!-- "The X server is ready" (sent by the server process of this app, same uid). -->
         <receiver android:name=".LorieApp$Receiver" android:exported="false">
