@@ -7,7 +7,6 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.res.Configuration;
-import android.graphics.Rect;
 import android.os.Build.VERSION_CODES;
 import android.os.Bundle;
 import android.os.Handler;
@@ -23,7 +22,6 @@ import android.view.PointerIcon;
 import android.view.Surface;
 import android.view.View;
 import android.view.Window;
-import android.view.WindowInsets;
 import android.view.WindowManager;
 
 import androidx.annotation.Keep;
@@ -50,7 +48,7 @@ public class MainActivity extends Activity {
     private View noServerSignal;
     private LorieView lorieView;
     private BottomPane pane;
-    private View rootView, paneHolder;
+    private PinnedFrameLayout keyboardFrame;
     private int keyboardHeight;
     private boolean externalKeyboardConnected;
     private boolean surfacePending;
@@ -150,40 +148,18 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * The window is not resized for the soft keyboard (windowSoftInputMode adjustNothing): a resize would change the size of the X screen.
-     * The keyboard height is read from the insets instead. The X picture is told how much of its bottom is covered
-     * (LorieView.setObscuredBottom), and the terminal pane, which does reflow for the keyboard, gets it as bottom padding.
+     * The window is resized for the soft keyboard (windowSoftInputMode adjustResize, the one way that works on every Android
+     * version): the terminal pane, which fills the window, reflows by itself and stays above the keyboard. The X screen must not
+     * change size, so its frame (PinnedFrameLayout) keeps the height it had; what the keyboard cuts off of its bottom is
+     * reported here and the X picture is told how much of its bottom is covered (LorieView.setObscuredBottom).
      */
     private void setUpKeyboardInsets() {
-        rootView = findViewById(R.id.root);
-        paneHolder = findViewById(R.id.bottomPane);
-        rootView.setOnApplyWindowInsetsListener((v, insets) -> {
-            WindowInsets result = v.onApplyWindowInsets(insets);      // the default handling: fitsSystemWindows (status and navigation bars)
-            if (SDK_INT >= VERSION_CODES.R)
-                // the keyboard inset starts at the screen's bottom edge, the root is already padded by the navigation bar
-                setKeyboardHeight(insets.getInsets(WindowInsets.Type.ime()).bottom - v.getPaddingBottom());
-            return result;
+        keyboardFrame = findViewById(R.id.frame);
+        keyboardFrame.setListener(height -> {
+            keyboardHeight = height;
+            if (lorieView != null)
+                lorieView.setObscuredBottom(height);
         });
-        if (SDK_INT < VERSION_CODES.R) {
-            // Before API 30 the keyboard is not part of the insets unless the window is resized: look at what is left visible.
-            final Rect visible = new Rect();
-            final int[] location = new int[2];
-            rootView.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
-                rootView.getWindowVisibleDisplayFrame(visible);
-                rootView.getLocationOnScreen(location);
-                setKeyboardHeight(location[1] + rootView.getHeight() - rootView.getPaddingBottom() - visible.bottom);
-            });
-        }
-    }
-
-    private void setKeyboardHeight(int height) {
-        height = Math.max(0, height);
-        if (height == keyboardHeight)
-            return;
-        keyboardHeight = height;
-        paneHolder.setPadding(0, 0, 0, height);
-        if (lorieView != null)
-            lorieView.setObscuredBottom(height);
     }
 
     @Override
@@ -237,6 +213,7 @@ public class MainActivity extends Activity {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        keyboardFrame.reset();      // the window has another size now, what was pinned is outdated
         lorieView.setKeyboardVisible(false);
     }
 
