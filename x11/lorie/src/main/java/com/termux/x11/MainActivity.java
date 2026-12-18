@@ -90,6 +90,7 @@ public class MainActivity extends Activity {
         noServerSignal = findViewById(R.id.no_server_signal);
 
         lorieView = findViewById(R.id.lorieView);
+        lorieView.setXOwnsInput(pane == null);      // with a terminal below, it keeps the keyboard until an X window is touched
         View lorieParent = (View) lorieView.getParent();
 
         mInputHandler = new TouchInputHandler(this, new InputEventSender(this, lorieView));
@@ -98,8 +99,16 @@ public class MainActivity extends Activity {
         lorieParent.setOnTouchListener((v, e) -> {
             // A touch that starts outside every X window (the transparent part) is not ours: returning false hands it
             // (and the rest of its gesture) to the terminal below.
-            if (e.getActionMasked() == MotionEvent.ACTION_DOWN && !lorieView.isXWindowAt(e.getX(), e.getY()))
-                return false;
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                boolean inXWindow = lorieView.isXWindowAt(e.getX(), e.getY());
+                if (pane != null)
+                    lorieView.setXOwnsInput(inXWindow);      // the keyboard follows the last touch: X window or terminal
+                if (!inXWindow) {
+                    if (pane != null)
+                        pane.getView().requestFocus();
+                    return false;
+                }
+            }
             // Avoid batched MotionEvent objects and reduce latency.
             if (e.getAction() == MotionEvent.ACTION_DOWN)
                 lorieParent.requestUnbufferedDispatch(e);

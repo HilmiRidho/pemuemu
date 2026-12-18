@@ -5,16 +5,13 @@ import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
-import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.PixelFormat;
 import android.graphics.Point;
 import android.graphics.PointF;
-import android.graphics.PorterDuff;
 import android.graphics.Rect;
 import android.graphics.RectF;
-import android.graphics.Region;
 import android.graphics.drawable.ColorDrawable;
 import android.opengl.GLES20;
 import android.os.Build;
@@ -82,6 +79,7 @@ public class LorieView extends FrameLayout implements InputStub {
     private final Rect inputViewport = new Rect();
     private int obscuredBottom = 0;
     private final Matrix inputTransform = new Matrix();
+    private boolean xOwnsInput = true;      // see setXOwnsInput
     private float inputSourceLeft = 0.f, inputSourceTop = 0.f;
     private float inputSourceWidth = 0.f, inputSourceHeight = 0.f;
     private boolean dimensionsFrozen = false;
@@ -296,43 +294,8 @@ public class LorieView extends FrameLayout implements InputStub {
             return requestCursorUpdates(cursorUpdateMode);
         }
     };
-    @SuppressLint({"MissingSuperCall", "ViewConstructor"})
-    private static class HoleSurfaceView extends SurfaceView {
-        private final Rect hole = new Rect();
-        private final int[] location = new int[2];
-
-        HoleSurfaceView(Context context) { super(context); }
-
-        void setHole(Rect rect) {
-            if (hole.equals(rect))
-                return;
-
-            hole.set(rect);
-            invalidate();
-        }
-
-        private void punchHole(Canvas canvas) {
-            // The surface is on top of the window (the terminal is below it): nothing to cut out of the window.
-            if (true || hole.isEmpty())
-                return;
-
-            canvas.save();
-            canvas.clipRect(hole);
-            canvas.drawColor(0, PorterDuff.Mode.CLEAR);
-            canvas.restore();
-        }
-
-        @Override public void draw(Canvas canvas) { punchHole(canvas); }
-        @Override protected void dispatchDraw(Canvas canvas) { punchHole(canvas); }
-
-        @Override
-        public boolean gatherTransparentRegion(Region region) {
-            return super.gatherTransparentRegion(region);      // the surface is above the window: no transparent hole in it
-        }
-    }
-
-    private final HoleSurfaceView pictureView = new HoleSurfaceView(getContext());
-    private final HoleSurfaceView cursorView = new HoleSurfaceView(getContext());
+    private final SurfaceView pictureView = new SurfaceView(getContext());
+    private final SurfaceView cursorView = new SurfaceView(getContext());
     private final int[] cursorState = new int[6];
     private final Choreographer.FrameCallback cursorPlacer = new Choreographer.FrameCallback() {
         @Override public void doFrame(long frameTimeNanos) {
@@ -454,6 +417,22 @@ public class LorieView extends FrameLayout implements InputStub {
         cursorView.setTranslationY(Math.round(inputViewport.top + (cursorState[1] - cursorState[3] - inputSourceTop) * scaleY));
     }
 
+    /**
+     * Who gets the keyboard when the host app shows a pane (the terminal) in the same window: the X screen only after
+     * the user touched one of its windows, otherwise the terminal. Without a pane the X screen always keeps the focus.
+     */
+    public void setXOwnsInput(boolean owns) {
+        xOwnsInput = owns;
+        if (!owns && hasFocus())
+            clearFocus();
+    }
+
+    @Override
+    public boolean requestFocus(int direction, Rect previouslyFocusedRect) {
+        // Several places ask for the focus on their own (window focus, resume, connection): the terminal must keep it.
+        return xOwnsInput && super.requestFocus(direction, previouslyFocusedRect);
+    }
+
     public void triggerCallback() {
         requestFocus();
         updateViewport();
@@ -501,7 +480,6 @@ public class LorieView extends FrameLayout implements InputStub {
     }
 
     private void updateInputTransform() {
-        pictureView.setHole(inputViewport);
         if (mCallback != null)
             mCallback.inputTransformChanged(p.x, p.y, getInputTransform());
     }

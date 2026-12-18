@@ -362,7 +362,7 @@ public class TerminalPane implements TerminalViewClient, BottomPane {
         return scale;
     }
 
-    public void onSingleTapUp(MotionEvent e) { showKeyboard(); }
+    public void onSingleTapUp(MotionEvent e) { terminalView.requestFocus(); showKeyboard(); }
     public boolean shouldBackButtonBeMappedToEscape() { return false; }
     public boolean shouldEnforceCharBasedInput() { return true; }
     public boolean shouldUseCtrlSpaceWorkaround() { return false; }
