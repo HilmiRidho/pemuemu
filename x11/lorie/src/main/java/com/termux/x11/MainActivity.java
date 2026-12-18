@@ -49,7 +49,6 @@ public class MainActivity extends Activity {
     private LorieView lorieView;
     private BottomPane pane;
     private PinnedFrameLayout keyboardFrame;
-    private int keyboardHeight;
     private boolean externalKeyboardConnected;
     private boolean surfacePending;
     private long lastWatchdogRun;
@@ -93,7 +92,6 @@ public class MainActivity extends Activity {
         noServerSignal = findViewById(R.id.no_server_signal);
 
         lorieView = findViewById(R.id.lorieView);
-        lorieView.setObscuredBottom(keyboardHeight);      // the keyboard may be up already
         lorieView.setXOwnsInput(pane == null);      // with a terminal below, it keeps the keyboard until an X window is touched
         View lorieParent = (View) lorieView.getParent();
 
@@ -150,16 +148,10 @@ public class MainActivity extends Activity {
     /**
      * The window is resized for the soft keyboard (windowSoftInputMode adjustResize, the one way that works on every Android
      * version): the terminal pane, which fills the window, reflows by itself and stays above the keyboard. The X screen must not
-     * change size, so its frame (PinnedFrameLayout) keeps the height it had; what the keyboard cuts off of its bottom is
-     * reported here and the X picture is told how much of its bottom is covered (LorieView.setObscuredBottom).
+     * change size or move, so its frame (PinnedFrameLayout) keeps the height it had: the keyboard just covers its bottom.
      */
     private void setUpKeyboardInsets() {
         keyboardFrame = findViewById(R.id.frame);
-        keyboardFrame.setListener(height -> {
-            keyboardHeight = height;
-            if (lorieView != null)
-                lorieView.setObscuredBottom(height);
-        });
     }
 
     @Override
