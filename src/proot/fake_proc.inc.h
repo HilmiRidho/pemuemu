@@ -157,6 +157,37 @@ static int is_mounts(const char *g, int *info) {
 }
 /* /proc/sys/kernel/pid_max, /proc/sys/kernel/ns_last_pid and /proc/sys/vm/memfd_noexec as the caller's PID namespace has them.  The numbers belong to the PID
  * namespace layer (os/linux/pidns.inc.h), which sets this hook; -1 = not one of them, or the caller is in the initial namespace (the host's files are right there). */
+/* /proc/<pid>/oom_score_adj, oom_adj, oom_score (also below task/<tid>/ and as self / thread-self): Android keeps another process's OOM files out of reach, and in a PID
+ * namespace the number the guest knows may not name a host process at all, so programs that set the OOM score of their children (Chromium's zygote, sshd, systemd-style
+ * supervisors) got ENOENT / EACCES.  Served only when the real file cannot be opened, like the other fake files.  What the kernel's fs/proc/base.c does, as far as a memfd can:
+ * every task starts at 0 (a fresh process has score 0 and no OOM adjustment), oom_adj is the legacy scale of the same number, oom_score of an idle process is 0.  The two
+ * adjustment files accept a write (the value is kept by that open file only, it is not checked and does not reach other opens); oom_score is read-only.
+ * 1 = oom_score_adj, 2 = oom_adj, 3 = oom_score, 0 = not one of them. */
+static int oom_file(const char *g) {
+    if (strncmp(g, "/proc/", 6)) return 0;
+    const char *p = g + 6;
+    for (int pass = 0; pass < 2; pass++) {                         /* <pid> | self | thread-self, then optionally task/<tid> */
+        if (pass == 1) { if (strncmp(p, "task/", 5)) break; p += 5; }
+        const char *d = p;
+        if (pass == 0 && !strncmp(p, "self/", 5)) d = p + 4;
+        else if (pass == 0 && !strncmp(p, "thread-self/", 12)) d = p + 11;
+        else { while (*d >= '0' && *d <= '9') d++; if (d == p) return 0; }
+        if (*d != '/') return 0;
+        p = d + 1;
+        if (!strcmp(p, "oom_score_adj")) return 1;
+        if (!strcmp(p, "oom_adj")) return 2;
+        if (!strcmp(p, "oom_score")) return 3;
+    }
+    return 0;
+}
+/* the inotify / fanotify limits of fs/notify/: instances (groups) 128, queued events 16384, watches (marks) = 1% of RAM / the cost of one watch, clamped to
+ * [8192, 1048576].  The cost is sizeof(struct inotify_inode_mark) + 2 * sizeof(struct inode), about 1.3 kB on a 64-bit kernel. */
+static unsigned long notify_watches(void) {
+    struct sysinfo si; unsigned long long ram = 0;
+    if (sysinfo(&si) == 0) ram = (unsigned long long) si.totalram * (si.mem_unit ? si.mem_unit : 1);
+    unsigned long long w = ram / 100 / 1300;
+    return w < 8192 ? 8192 : w > 1048576 ? 1048576 : (unsigned long) w;
+}
 static int (*pns_proc_view)(const char *, char *, size_t);
 static int (*pns_wopen_view)(const char *, int);   /* os/linux/pidns.inc.h: (g, -1) = does `g` accept a write (ns_last_pid)?  (g, fd) = mark that fake file's fd as the one the write hook serves */
 static int pns_proc(const char *g, char *b, size_t sz) { return pns_proc_view ? pns_proc_view(g, b, sz) : -1; }
@@ -174,6 +205,10 @@ static int fakeproc(const char *g, char *b, size_t sz) {
     if (!strcmp(g, "/proc/loadavg")) { double l[3] = { 0, 0, 0 }; struct sysinfo si; if (sysinfo(&si) == 0) for (int i = 0; i < 3; i++) l[i] = (double) si.loads[i] / 65536.0; /* getloadavg() is bionic API 29+ only */ return snprintf(b, sz, "%.2f %.2f %.2f 1/1 %d\n", l[0], l[1], l[2], (int) host_getpid()); }
     if (!strcmp(g, "/proc/version")) { struct utsname u; if (uname(&u)) strcpy(u.release, "6.1.0"); return snprintf(b, sz, "Linux version %s (pemu@localhost) (gcc) #1 SMP PREEMPT\n", u.release); }
     if (!strcmp(g, "/proc/sys/kernel/cap_last_cap")) return snprintf(b, sz, "40\n");
+    if (!strcmp(g, "/proc/sys/fs/inotify/max_user_instances") || !strcmp(g, "/proc/sys/fs/fanotify/max_user_groups")) return snprintf(b, sz, "128\n");
+    if (!strcmp(g, "/proc/sys/fs/inotify/max_queued_events") || !strcmp(g, "/proc/sys/fs/fanotify/max_queued_events")) return snprintf(b, sz, "16384\n");
+    if (!strcmp(g, "/proc/sys/fs/inotify/max_user_watches") || !strcmp(g, "/proc/sys/fs/fanotify/max_user_marks")) return snprintf(b, sz, "%lu\n", notify_watches());
+    if (oom_file(g)) return snprintf(b, sz, "0\n");
     if (!strcmp(g, "/proc/vmstat")) return snprintf(b, sz, "nr_free_pages 0\nnr_inactive_anon 0\nnr_active_anon 0\nnr_inactive_file 0\nnr_active_file 0\npgpgin 0\npgpgout 0\npswpin 0\npswpout 0\npgfault 0\npgmajfault 0\n");
     if (!strcmp(g, "/proc/stat")) {
         struct tms t; clock_t k = times(&t); (void) k;
@@ -193,10 +228,11 @@ static long fakeproc_open(const char *g, long hf) {
     char b[PEMU_FP]; int n = fakeproc(g, b, sizeof b);
     if (n < 0) return LONG_MIN;
     int wr = (hf & (O_WRONLY | O_RDWR)) != 0;
-    if (wr && !(pns_wopen_view && pns_wopen_view(g, -1))) return -EACCES;       /* every other fake file is read-only */
+    if (wr && oom_file(g) == 3) return -EACCES;                                   /* oom_score is read-only */
+    if (wr && !oom_file(g) && !(pns_wopen_view && pns_wopen_view(g, -1))) return -EACCES;       /* every other fake file is read-only, but the two OOM adjustment files */
     long fd = hs(HOP_memfd_create, (long) "pemu-proc", ((hf & O_CLOEXEC) ? 1 : 0) | (wr ? 2 : 0), 0, 0, 0, 0);   /* 1 = MFD_CLOEXEC, 2 = MFD_ALLOW_SEALING */
     if (fd < 0) return fd;
     if (host_write((int) fd, b, (size_t) n) != n || host_lseek((int) fd, 0, SEEK_SET) < 0) { host_close((int) fd); return -EIO; }
-    if (wr) pns_wopen_view(g, (int) fd);
+    if (wr && pns_wopen_view) pns_wopen_view(g, (int) fd);
     return fd;
 }
