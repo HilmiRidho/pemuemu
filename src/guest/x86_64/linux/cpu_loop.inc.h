@@ -11,6 +11,13 @@ static void linux_exception(CPU *c, int excp) {
         /* no handler, ignored or blocked: a trap is forced on Linux, the process dies. Say where, or the log stays empty. */
         log_ev("guest-fault", 0, "fatal signal %d (breakpoint trap) rip=%#llx, no guest handler", SIGTRAP, (unsigned long long) c->rip);
         fault_detail(NULL, c->rip - 1);                /* rip is past the instruction; -1 is the int3 itself (CC) */
+        if (c->r[RSI] == 3 /* F_GETFL: a failed CHECK right after fcntl(fd) */ && c->r[RDI] < 65536) {
+            char link[32], to[120] = "?"; struct vfs_rec rc; int fd = (int) c->r[RDI];
+            snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+            long n = hs(HOP_readlinkat, AT_FDCWD, (long) link, (long) to, (long) sizeof to - 1, 0, 0); if (n >= 0) to[n] = 0;
+            int img = vfs_rec(fd, &rc);
+            log_ev("guest-fault", 0, "  fd %d -> %s host-flags=%#lx image-flags=%#x", fd, to, hs(HOP_fcntl, fd, 3, 0, 0, 0, 0), img ? rc.flags : 0xffffffffu);
+        }
         log_summary();
         unsigned long long one = 1ULL << (SIGTRAP - 1);
         pns_robust_exit(1); signal(SIGTRAP, SIG_DFL);
