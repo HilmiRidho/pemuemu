@@ -48,6 +48,10 @@ int main(void) {
         CHECK(stat("/proc/2147483000/oom_score_adj", &st) < 0, "stat of a process nobody has fails");
         kill(k, SIGKILL); waitpid(k, 0, 0);
     }
+    {   /* /proc/bus/pci/devices: readable, and empty when no PCI device is shown (libpci exits the process when it cannot open it) */
+        int f = open("/proc/bus/pci/devices", O_RDONLY); CHECK(f >= 0, "/proc/bus/pci/devices can be opened");
+        if (f >= 0) { char b[16]; CHECK(read(f, b, sizeof b) == 0, "/proc/bus/pci/devices is empty"); close(f); }
+    }
     if (!bad) puts("procoom: ok");
     return bad;
 }

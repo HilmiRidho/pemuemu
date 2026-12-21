@@ -220,6 +220,10 @@ static int fakeproc(const char *g, char *b, size_t sz) {
     if (!strcmp(g, "/proc/sys/fs/inotify/max_user_instances") || !strcmp(g, "/proc/sys/fs/fanotify/max_user_groups")) return snprintf(b, sz, "128\n");
     if (!strcmp(g, "/proc/sys/fs/inotify/max_queued_events") || !strcmp(g, "/proc/sys/fs/fanotify/max_queued_events")) return snprintf(b, sz, "16384\n");
     if (!strcmp(g, "/proc/sys/fs/inotify/max_user_watches") || !strcmp(g, "/proc/sys/fs/fanotify/max_user_marks")) return snprintf(b, sz, "%lu\n", notify_watches());
+    /* /proc/bus/pci/devices (drivers/pci/proc.c: one line per PCI device): a kernel with PCI and no device lists nothing.  Android shows this directory but denies the file
+     * (EACCES), and libpci, which ANGLE loads in Chromium's GPU process to read the graphics card, then calls its fatal error handler: "pcilib: Cannot open
+     * /proc/bus/pci/devices" and exit(1), so the GPU process died on every start.  An empty list is what a phone without an exposed PCI device has. */
+    if (!strcmp(g, "/proc/bus/pci/devices")) return 0;
     if (oom_file(g)) return oom_pid_exists(g) ? snprintf(b, sz, "0\n") : -1;           /* the process must exist: a number nobody has stays ENOENT */
     if (!strcmp(g, "/proc/vmstat")) return snprintf(b, sz, "nr_free_pages 0\nnr_inactive_anon 0\nnr_active_anon 0\nnr_inactive_file 0\nnr_active_file 0\npgpgin 0\npgpgout 0\npswpin 0\npswpout 0\npgfault 0\npgmajfault 0\n");
     if (!strcmp(g, "/proc/stat")) {
