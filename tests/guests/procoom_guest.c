@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 static int bad;
 #define CHECK(c, m) do { if (!(c)) { printf("FAIL: %s (errno %d)\n", m, errno); bad = 1; } } while (0)
@@ -28,6 +31,23 @@ int main(void) {
     if (fd >= 0) close(fd);
     snprintf(p, sizeof p, "/proc/self/task/%d/oom_score_adj", (int) getpid());
     CHECK(rd(p) == 0, "task/<tid>/oom_score_adj reads 0");
+    {   /* another process, as Chromium does it for a renderer it has just started: stat (base::PathExists), then open and write */
+        pid_t k = fork();
+        if (k == 0) { pause(); _exit(0); }
+        struct stat st; char q[64]; snprintf(q, sizeof q, "/proc/%d/oom_score_adj", (int) k);
+        CHECK(stat(q, &st) == 0, "stat of another process's oom_score_adj");
+        int f = open(q, O_WRONLY); CHECK(f >= 0, "open of another process's oom_score_adj for writing");
+        if (f >= 0) { CHECK(write(f, "300", 3) == 3, "write to another process's oom_score_adj"); close(f); }
+        snprintf(q, sizeof q, "/proc/%d/oom_score_adj", (int) k);
+        CHECK(access(q, F_OK) == 0, "access(F_OK) of another process's oom_score_adj (Chromium's PathExists)");
+        CHECK(access(q, W_OK) == 0, "access(W_OK) of oom_score_adj");
+        CHECK(access(q, X_OK) < 0, "oom_score_adj is not executable");
+        snprintf(q, sizeof q, "/proc/%d/oom_adj", (int) k); CHECK(access(q, F_OK) == 0, "access(F_OK) of oom_adj");
+        snprintf(q, sizeof q, "/proc/%d/oom_score", (int) k); CHECK(access(q, F_OK) == 0 && access(q, W_OK) < 0, "oom_score exists and is read-only");
+        CHECK(access("/proc/2147483000/oom_score_adj", F_OK) < 0 && errno == ENOENT, "a process nobody has stays ENOENT");
+        CHECK(stat("/proc/2147483000/oom_score_adj", &st) < 0, "stat of a process nobody has fails");
+        kill(k, SIGKILL); waitpid(k, 0, 0);
+    }
     if (!bad) puts("procoom: ok");
     return bad;
 }

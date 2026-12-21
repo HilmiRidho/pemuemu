@@ -8,12 +8,26 @@ static unsigned long fakeproc_ino(const char *g) {
     for (; *g; g++) h = (h ^ (unsigned char) *g) * 1099511628211UL;
     return h | (1UL << 62);
 }
+static int oom_file(const char *g);
+static int fakeproc_stat(const char *g, struct stat *st);
+/* access / faccessat / faccessat2 of a fake /proc file whose real counterpart is hidden (or always, with PEMU_FAKE_PROC=1): Chromium's base::PathExists() is access(F_OK), and
+ * it checks /proc/<pid>/oom_score_adj that way before it writes the score.  r = the host's answer; the result is r, or 0 / -EACCES for the fake file. */
+static long fakeproc_access(long dfd, const char *p, int mode, long r) {
+    static int force = -1; if (force < 0) { const char *e = getenv("PEMU_FAKE_PROC"); force = e && *e == '1'; }
+    if (!force && r != -ENOENT && r != -EACCES && r != -EPERM) return r;
+    char host[PEMU_HP], gc[PATH_MAX]; struct stat fs;
+    if (core_path(dfd, p, 1, host, sizeof host, gc) != 0 || fakeproc_stat(gc, &fs) != 0) return r;
+    int k = oom_file(gc);
+    if (mode & X_OK) return -EACCES;                                       /* no fake /proc file is executable */
+    if ((mode & W_OK) && k != 1 && k != 2) return -EACCES;                 /* only the two OOM adjustment files take a write */
+    return 0;
+}
 /* stat of a fake /proc file whose real counterpart is hidden: 0 = *st filled in */
 static int fakeproc_stat(const char *g, struct stat *st) {
     char b[16384];       /* PEMU_FP */
     if (strncmp(g, "/proc/", 6) || fakeproc(g, b, sizeof b) < 0) return -1;
     memset(st, 0, sizeof *st);
-    st->st_mode = S_IFREG | 0444; st->st_nlink = 1; st->st_uid = getuid(); st->st_gid = getgid(); st->st_blksize = 1024;
+    st->st_mode = S_IFREG | ((oom_file(g) & 3) == 1 || oom_file(g) == 2 ? 0644 : 0444); st->st_nlink = 1; st->st_uid = getuid(); st->st_gid = getgid(); st->st_blksize = 1024;
     st->st_ino = fakeproc_ino(g);                       /* GLib (Thunar, GIO) wants a complete stat: a nonzero inode, not just a mode */
     st->st_atime = st->st_mtime = st->st_ctime = time(NULL);
     return 0;

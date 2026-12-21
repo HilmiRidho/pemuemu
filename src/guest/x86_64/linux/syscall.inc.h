@@ -124,9 +124,9 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
                 if (is_cpuinfo(p1, (long) how[0])) return 0;
                 RET(core_openat2((long) a0, p1, how, sz)); }
     case 452: RET(core_callat(HOP_fchmodat2, (long) a0, p1, !(a3 & 0x100), (long) a2, (long) a3, 0, 0));
-    case 21:  RET(core_callat(HOP_faccessat, AT_FDCWD, p0, 1, (long) a1, 0, 0, 0));
-    case 269: RET(core_callat(HOP_faccessat, (long) a0, p1, 1, (long) a2, 0, 0, 0));
-    case 439: RET(core_callat(HOP_faccessat2, (long) a0, p1, !(a3 & 0x100), (long) a2, (long) a3, 0, 0));
+    case 21:  RET(fakeproc_access(AT_FDCWD, p0, (int) a1, core_callat(HOP_faccessat, AT_FDCWD, p0, 1, (long) a1, 0, 0, 0)));
+    case 269: RET(fakeproc_access((long) a0, p1, (int) a2, core_callat(HOP_faccessat, (long) a0, p1, 1, (long) a2, 0, 0, 0)));
+    case 439: RET(fakeproc_access((long) a0, p1, (int) a2, core_callat(HOP_faccessat2, (long) a0, p1, !(a3 & 0x100), (long) a2, (long) a3, 0, 0)));
     case 76:  if (img_on && fsz_cur != FSZ_INF && (s64) a1 > 0) {              /* RLIMIT_FSIZE: a host file may not grow past it; the open is only to name the file */
                   long tf = core_open(AT_FDCWD, p0, O_WRONLY | O_NONBLOCK | O_CLOEXEC, 0, 0), tr = 0;
                   if (tf >= 0) { int hit = fsz_host(77, (u64) tf, a1, 0, 0, 0, &tr); hs(HOP_close, tf, 0, 0, 0, 0, 0); if (hit) RET(tr); }

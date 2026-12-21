@@ -180,6 +180,15 @@ static int oom_file(const char *g) {
     }
     return 0;
 }
+/* does the process of an OOM file path exist (its /proc/<pid> directory)?  self and thread-self always do. */
+static int oom_pid_exists(const char *g) {
+    const char *p = g + 6;
+    if (!strncmp(p, "self/", 5) || !strncmp(p, "thread-self/", 12)) return 1;
+    char d[40]; size_t n = 0; while (p[n] >= '0' && p[n] <= '9' && n < 12) n++;
+    if (!n) return 0;
+    snprintf(d, sizeof d, "/proc/%.*s", (int) n, p);
+    struct stat st; return host_lstat(d, &st) == 0;
+}
 /* the inotify / fanotify limits of fs/notify/: instances (groups) 128, queued events 16384, watches (marks) = 1% of RAM / the cost of one watch, clamped to
  * [8192, 1048576].  The cost is sizeof(struct inotify_inode_mark) + 2 * sizeof(struct inode), about 1.3 kB on a 64-bit kernel. */
 static unsigned long notify_watches(void) {
@@ -208,7 +217,7 @@ static int fakeproc(const char *g, char *b, size_t sz) {
     if (!strcmp(g, "/proc/sys/fs/inotify/max_user_instances") || !strcmp(g, "/proc/sys/fs/fanotify/max_user_groups")) return snprintf(b, sz, "128\n");
     if (!strcmp(g, "/proc/sys/fs/inotify/max_queued_events") || !strcmp(g, "/proc/sys/fs/fanotify/max_queued_events")) return snprintf(b, sz, "16384\n");
     if (!strcmp(g, "/proc/sys/fs/inotify/max_user_watches") || !strcmp(g, "/proc/sys/fs/fanotify/max_user_marks")) return snprintf(b, sz, "%lu\n", notify_watches());
-    if (oom_file(g)) return snprintf(b, sz, "0\n");
+    if (oom_file(g)) return oom_pid_exists(g) ? snprintf(b, sz, "0\n") : -1;           /* the process must exist: a number nobody has stays ENOENT */
     if (!strcmp(g, "/proc/vmstat")) return snprintf(b, sz, "nr_free_pages 0\nnr_inactive_anon 0\nnr_active_anon 0\nnr_inactive_file 0\nnr_active_file 0\npgpgin 0\npgpgout 0\npswpin 0\npswpout 0\npgfault 0\npgmajfault 0\n");
     if (!strcmp(g, "/proc/stat")) {
         struct tms t; clock_t k = times(&t); (void) k;
