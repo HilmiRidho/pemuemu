@@ -1,5 +1,5 @@
 #!/bin/sh
-# mseal (462) passed to the host, map_shadow_stack (453) is ENOSYS.  x86_64 host only; usage: tests/integration/mseal.sh [BUILD_DIR]
+# mseal (462) emulated (Linux 7.3.6 mm/mseal.c and the checks of munmap / mmap / mremap / mprotect / madvise), map_shadow_stack (453) is ENOSYS.  x86_64 host only; usage: tests/integration/mseal.sh [BUILD_DIR]
 cd "$(dirname "$0")/../.."
 B=${1:-build}
 B=$(cd "$B" && pwd)

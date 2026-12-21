@@ -136,6 +136,7 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     case 80:  RET(core_chdir(p0));
     case 81:  RET(core_fchdir((long) a0));
     case 161: RET(core_chroot(p0));
+    case 472: RET(core_fchroot((long) a0, (unsigned) a1));      /* fchroot(fd, flags): chroot() by fd, emulated like chroot (mount.inc.h) */
     case 165: RET(core_mount_any(p0, p1, (const char*) a2, (unsigned long) a3, (const char*) a4));   /* mount: MS_BIND (edits the bind table) and "fuse" (fuse.inc.h) */
     case 166: RET(core_umount(p0));                              /* umount2 */
 #ifdef HOP_fanotify_mark
@@ -546,12 +547,14 @@ static long gsys_raw(CPU*c, int*noset) {
     case 322: return do_execveat((int) a0, (const char*) a1, (char**) a2, (char**) a3, (long) a4);
     case 59: return do_execve((const char*) a0, (char**) a1, (char**) a2);
     case 9:
+        if ((a3 & 0x10 /*MAP_FIXED*/) && !(a3 & 0x100000 /*MAP_FIXED_NOREPLACE*/) && ms_hit(a0, a1)) return -EPERM;       /* it would replace sealed memory (mseal.inc.h) */
         if (a3 & 0x40 /*MAP_32BIT*/ && !a0) return mmap32(a1, a2, a3 & ~0x40UL & ~(u64) MAP_FIXED, a4, a5);
         if ((ur_any || !ur_mode) && !(a3 & 0x20 /*MAP_ANONYMOUS*/) && ur_mmap(a0, a1, a2, a3, a4, a5, &r)) return r;          /* the rings of an emulated io_uring (uring.inc.h) */
         r = hs(HOP_mmap, (long) a0, (long) a1, (long) a2, (long)(a3 & ~0x40UL), (long) a4, (long) a5);
         if (r >= 0 && (a3 & 0x10 /*MAP_FIXED*/) && sv_mine) sysv_unmapped((u64) r, a1);          /* it replaced what was there: System V attachments included (shm.inc.h) */
         return r;
     case 11:                                                                                    /* munmap: an attached System V range that goes this way is not shmdt (shm.inc.h) */
+        if (ms_hit(a0, a1)) return -EPERM;
         r = hs(HOP_munmap, (long) a0, (long) a1, 0, 0, 0, 0);
         if (r == 0 && sv_mine) sysv_unmapped(a0, a1);
         if (r == 0 && wm_nloc) wm_range(a0, a1, 1);                                              /* a writable shared map of an image file: its stores reach the image (image_wmap.inc.h) */
@@ -560,7 +563,22 @@ static long gsys_raw(CPU*c, int*noset) {
         r = hs(HOP_msync, (long) a0, (long) a1, (long) a2, 0, 0, 0);
         if (r == 0 && wm_nloc) wm_range(a0, a1, 0);
         return r;
+    case 10:                                                                                    /* mprotect */
+        if (ms_hit(a0, a1)) return -EPERM;
+        return hs(HOP_mprotect, (long) a0, (long) a1, (long) a2, 0, 0, 0);
+    case 28:                                                                                    /* madvise: not a discard of sealed read-only anonymous memory */
+        if (ms_is_discard((long) a2) && MS_ON()) {
+            u64 stop;
+            if (ms_discard_hit(a0, a1, &stop)) {
+                if (stop > a0) hs(HOP_madvise, (long) a0, (long) (stop - a0), (long) a2, 0, 0, 0);        /* the parts before it are done, as in the kernel */
+                return -EPERM;
+            }
+        }
+        return hs(HOP_madvise, (long) a0, (long) a1, (long) a2, 0, 0, 0);
+    case 472: return core_fchroot((long) a0, (unsigned) a1);                                    /* fchroot without a rootfs: the checks, then EPERM (with one it is in core_sys) */
+    case 462: return ms_seal(a0, a1, a2);                                                       /* mseal: emulated, no host call (mseal.inc.h) */
     case 25:                                                                                    /* mremap: a shrunk or moved attachment */
+        if (ms_hit(a0, a1) || ((a3 & 2 /*MREMAP_FIXED*/) && ms_hit(a4, a2))) return -EPERM;                                  /* sealed memory is neither moved nor replaced */
         r = hs(HOP_mremap, (long) a0, (long) a1, (long) a2, (long) a3, (long) a4, 0);
         if (r >= 0 && sv_mine && !(a3 & 4 /*MREMAP_DONTUNMAP: the old range stays*/)) sysv_remapped(a0, a1, (u64) r, a2);
         return r;
@@ -586,6 +604,7 @@ static long gsys_raw(CPU*c, int*noset) {
     case 330: return -ENOSPC;                                                                                /* pkey_alloc: no protection keys, as a CPU without PKU */
     case 331: return -EINVAL;                                                                                /* pkey_free: no key was ever allocated */
     case 329: if ((int) a3 != -1) return -EINVAL;                                                            /* pkey_mprotect(addr, len, prot, -1) is mprotect */
+              if (ms_hit(a0, a1)) return -EPERM;
               r = hs(HOP_mprotect, (long) a0, (long) a1, (long) a2, 0, 0, 0);
               return r;
     /* rseq: an emulator cannot restart a critical section on preemption, so claiming it would corrupt per-CPU data.  ENOSYS makes glibc and others fall back.

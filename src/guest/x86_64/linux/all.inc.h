@@ -20,6 +20,7 @@
 #include "compat32.inc.h"                         /* i386 syscall ABI (int 0x80): compat32_gsys() and the parts it includes */
 #include "jit_hooks.inc.h"                       /* the Linux layer's calls into the CPU core / JIT: address-space changes, start-up (the core knows no system call numbers) */
 #include "open7.inc.h"                          /* O_EMPTYPATH, OPENAT2_REGULAR, openat2 flag check (Linux 7.x) */
+#include "mseal.inc.h"                            /* mseal(2) emulated: the table of sealed ranges and the checks of the memory calls (Linux 7.3.6 mm/) */
 #include "syscall.inc.h"                          /* dispatch: core_sys, gsys, do_syscall */
 #include "pidns_sys.inc.h"                        /* PID namespaces: gsys_body() around gsys_raw() */
 #include "cpu_loop.inc.h"

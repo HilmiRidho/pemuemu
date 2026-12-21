@@ -66,7 +66,7 @@ void _start(void) {
     res("statmount", sc(S_statmount, 0, 0, 0, 0, 0, 0));
     res("listmount", sc(S_listmount, 0, 0, 0, 0, 0, 0));
     res("listns", sc(S_listns, 0, 0, 0, 0, 0, 0));
-    res("fchroot", sc(S_fchroot, -1, 0, 0, 0, 0, 0));       /* a bad fd: harmless even if the policy were missing */
+    res("fchroot", sc(S_fchroot, -1, 0, 0, 0, 0, 0));       /* a bad fd: emulated since 7.3 (EBADF), harmless in any case */
     res("keyctl", sc(S_keyctl, 0x7fffffff, 0, 0, 0, 0, 0));
     res("add_key", sc(S_add_key, 0, 0, 0, 0, 0, 0));
     res("request_key", sc(S_request_key, 0, 0, 0, 0, 0, 0));

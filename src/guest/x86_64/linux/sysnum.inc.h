@@ -184,9 +184,6 @@ static long pass_nr2(u64 n) {
 #ifdef HOP_lsm_get_self_attr
     P2(459, HOP_lsm_get_self_attr)
 #endif
-#ifdef HOP_mseal
-    P2(462, HOP_mseal)             /* Linux 6.10+: seals address ranges; guest memory lives at its own address, so the host seals exactly what the guest asked for */
-#endif
 #ifdef HOP_lsm_list_modules
     P2(461, HOP_lsm_list_modules)
 #endif

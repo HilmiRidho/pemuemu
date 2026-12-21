@@ -615,8 +615,9 @@ static long compat32_gsys(CPU *c, int *noset) {
         if (d) siginfo_from32(&si, PTR(d));
         return S(424, SX(a), SX(b), d ? (uintptr_t) &si : 0, e, 0, 0); }
     /* the ones deny.inc.h refuses for a 64-bit guest (EPERM), numbers only: a 32-bit guest meets the same answer instead of ENOSYS */
+    case 472: return S(472, SX(a), b, 0, 0, 0, 0);                         /* fchroot(fd, flags): the same emulation as the 64-bit call */
     case 428: case 429: case 430: case 431: case 432: case 433: case 438: case 440: case 442: case 443: case 444: case 445: case 446:
-    case 457: case 458: case 460: case 467: case 470: case 472: return S(n, 0, 0, 0, 0, 0, 0);
+    case 457: case 458: case 460: case 467: case 470: return S(n, 0, 0, 0, 0, 0, 0);
     case 161: { s64 t[2] = {0, 0}; long r = S(148, SX(a), (uintptr_t) t, 0, 0, 0, 0); if (r == 0) ts_out(b, t); return r; }   /* sched_rr_get_interval (old_timespec32) */
     case 375: return S(324, SX(a), b, SX(d), 0, 0, 0);                     /* membarrier */
     case 376: return S(325, a, b, d, 0, 0, 0);                             /* mlock2 */

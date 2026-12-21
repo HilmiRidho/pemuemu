@@ -170,3 +170,19 @@ static long core_chroot(const char *path) {
     char hc[PEMU_HP]; if (core_g2h(cw, hc, NULL) == 0) (void) !host_chdir(hc);   /* keep the host cwd in step with the guest cwd */
     return 0;
 }
+
+/* fchroot(fd, flags) (Linux 7.0+, fs/open.c): chroot() to the directory an open fd names.  Flags must be 0; a bad fd is EBADF, a non-directory ENOTDIR, then
+ * the capability check (CAP_SYS_CHROOT: only a fake root here, as for chroot).  The fd may be an O_PATH one.  The directory is named by its guest path
+ * (core_fd2g) and the chroot is the one of core_chroot().  FD_FAILFS_ROOT (-10004, the root of a file system where nothing resolves) is not modelled. */
+static long core_fchroot(long fd, unsigned flags) {
+    struct stat st; char gc[PATH_MAX];
+    if (flags) return -EINVAL;
+    if (fd == -10004 /* FD_FAILFS_ROOT */) return PLOG_REFUSE(EPERM, "fchroot: the failfs root is not modelled");
+    if (fd < 0 || fd > 0x7fffffffL) return -EBADF;
+    if (img_on) return PLOG_REFUSE(EPERM, "fchroot: not supported with an image rootfs (the root is the image file system)");
+    if (host_fstat((int) fd, &st) != 0) return -EBADF;
+    if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+    if (!core_on || !PEMU_CAPABLE(PCAP_SYS_CHROOT)) return PLOG_REFUSE(EPERM, "fchroot: needs a rootfs and fake root");
+    if (core_fd2g((int) fd, gc) < 0) return PLOG_REFUSE(EPERM, "fchroot: the directory is outside the guest's tree");
+    return core_chroot(gc);
+}
