@@ -246,7 +246,7 @@ static long fakeproc_open(const char *g, long hf) {
     int wr = (hf & (O_WRONLY | O_RDWR)) != 0;
     if (wr && oom_file(g) == 3) return -EACCES;                                   /* oom_score is read-only */
     if (wr && !oom_file(g) && !(pns_wopen_view && pns_wopen_view(g, -1))) return -EACCES;       /* every other fake file is read-only, but the two OOM adjustment files */
-    long fd = hs(HOP_memfd_create, (long) "pemu-proc", ((hf & O_CLOEXEC) ? 1 : 0) | (wr ? 2 : 0), 0, 0, 0, 0);   /* 1 = MFD_CLOEXEC, 2 = MFD_ALLOW_SEALING */
+    long fd = hs(HOP_memfd_create, (long) (wr ? "pemu-proc-w" : "pemu-proc"), ((hf & O_CLOEXEC) ? 1 : 0) | (wr ? 2 : 0), 0, 0, 0, 0);   /* 1 = MFD_CLOEXEC, 2 = MFD_ALLOW_SEALING */
     if (fd < 0) return fd;
     if (host_write((int) fd, b, (size_t) n) != n || host_lseek((int) fd, 0, SEEK_SET) < 0) { host_close((int) fd); return -EIO; }
     if (wr && pns_wopen_view) pns_wopen_view(g, (int) fd);

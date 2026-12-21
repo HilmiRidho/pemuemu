@@ -341,6 +341,23 @@ static long termios2_sys(CPU *c, u64 fd, u32 cmd, u64 arg) {
     }
     return r;
 }
+/* 1: fd is a read-only /proc file that pemu serves from a memfd (procfake, procself, pidns_sys, fake_proc). The host opens every memfd read-write, but a
+ * program may check the mode: Chromium's Mojo CHECKs O_RDONLY on the /proc/<pid>/status it passes on. The writable fake files are "pemu-proc-w". */
+static int is_fake_ro(int fd) {
+    static const char *const names[] = { "proc", "procstat", "procstatus", "cmdline", "cpuinfo", "maps", "auxv" };
+    struct stat st; char link[32], to[64];
+    if (host_fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    long n = hs(HOP_readlinkat, AT_FDCWD, (long) link, (long) to, (long) sizeof to - 1, 0, 0);
+    if (n <= 12) return 0;
+    to[n] = 0;
+    if (strncmp(to, "/memfd:pemu-", 12)) return 0;
+    for (unsigned k = 0; k < sizeof names / sizeof *names; k++) {
+        size_t l = strlen(names[k]);
+        if (!strncmp(to + 12, names[k], l) && !strcmp(to + 12 + l, " (deleted)")) return 1;
+    }
+    return 0;
+}
 static long gsys_raw(CPU*c, int*noset) {
     u64 n = c->r[RAX], a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], a3 = c->r[10], a4 = c->r[8], a5 = c->r[9];
     long r, nr;
@@ -434,7 +451,11 @@ static long gsys_raw(CPU*c, int*noset) {
     case 96:  { if (!a0) { if (!a1) return 0; } r = gettimeofday((struct timeval*) a0, (void*) a1); return r < 0 ? -errno : 0; }
     case 201: { struct timespec ts; if (clock_gettime(CLOCK_REALTIME, &ts) < 0) return -errno; if (a0) *(s64*) a0 = ts.tv_sec; return (long) ts.tv_sec; }
     case 72:
-        if (a1 == F_GETFL) { r = hs(HOP_fcntl, (long) a0, F_GETFL, 0, 0, 0, 0); return r < 0 ? r : fl_h2g(r); }
+        if (a1 == F_GETFL) {
+            r = hs(HOP_fcntl, (long) a0, F_GETFL, 0, 0, 0, 0); if (r < 0) return r;
+            if ((r & O_ACCMODE) == O_RDWR && is_fake_ro((int) a0)) r &= ~(long) O_ACCMODE;   /* O_RDONLY, as the guest opened it */
+            return fl_h2g(r);
+        }
         if (a1 == F_SETFL) return hs(HOP_fcntl, (long) a0, F_SETFL, fl_g2h((long) a2), 0, 0, 0);
         return hs(HOP_fcntl, (long) a0, (long) a1, (long) a2, 0, 0, 0);
     case 63: { struct utsname u; r = hs(HOP_uname, (long) &u, 0, 0, 0, 0, 0); if (r == 0) { uname_fix(&u, "x86_64"); memcpy((void*) a0, &u, sizeof u); } return r; }
