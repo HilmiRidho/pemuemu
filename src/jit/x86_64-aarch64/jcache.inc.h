@@ -30,6 +30,10 @@
 #define JC_MAXFILE   (128ull << 20)
 #define JC_WBUF_MAX  (1u << 20)
 #define JC_NPG       4
+/* Sizes of the cache's own mappings. They are FIXED and made whether or not a file exists yet: a mapping as large as the file (and a buffer that grew with the
+ * translations) moved every later guest mapping from one run to the next, and a block is only reused at the same guest address. */
+#define JC_IDX_BITS  21u                              /* JC_MAXFILE holds fewer than 2^20 records: the table stays under half full */
+#define JC_WBUF_CAP  (4u << 20)                       /* pending records: flushed from JC_WBUF_MAX on */
 
 typedef struct { u32 magic, len; u64 sum, pc; u32 opt, flags, nw, nrel, nmap, npg; u64 pg[JC_NPG], ph[JC_NPG]; } JCRec;   /* then: nw words (padded to 8 bytes), nrel JRel, nmap JCMap */
 typedef struct { u32 w, pad; u64 ip; } JCMap;
@@ -40,7 +44,7 @@ extern char etext[] __attribute__((weak));
 static char g_jc_dir[1024], g_jc_path[1100];
 static u64 g_jc_binid;
 static const u8 *jc_map; static size_t jc_maplen; static u32 *jc_idx; static u32 jc_bits;
-static u8 *jc_wbuf; static size_t jc_wlen, jc_wcap; static volatile int jc_wreq;      /* jmu protects the buffer */
+static u8 *jc_wbuf; static size_t jc_wlen; static volatile int jc_wreq;      /* jmu protects the buffer */
 static int g_jc_verify;
 static __thread const JCRec *jc_vr;                          /* verify mode: the stored copy of the block being translated now */
 static void jit_stw_locked(void);
@@ -136,22 +140,23 @@ static u32 jc_walk(const u8 *m, size_t len, u32 *idx, u32 bits) {          /* co
     }
     return n;
 }
-static void jc_load(void) {
+static void *jc_reserve(size_t n, int prot) {
+    void *p = host_mmap(NULL, n, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+/* map the file (if there is a usable one) over the JC_MAXFILE bytes at `area` and index its records in `idx` */
+static void jc_load(void *area, u32 *idx) {
     int fd = host_open(g_jc_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return;
     struct stat st;
-    if (host_fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) || st.st_size < (off_t) (JC_HDR + sizeof(JCRec))) { host_close(fd); return; }
-    void *m = host_mmap(NULL, (size_t) st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (host_fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) || st.st_size < (off_t) (JC_HDR + sizeof(JCRec)) || (u64) st.st_size > JC_MAXFILE) { host_close(fd); return; }
+    void *m = host_mmap(area, (size_t) st.st_size, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0);
     host_close(fd);
     if (m == MAP_FAILED) return;
     const u64 *h = m;
-    if (h[0] != JC_FILEMAGIC || h[1] != g_jc_binid) { host_munmap(m, (size_t) st.st_size); return; }
-    u32 cnt = jc_walk(m, (size_t) st.st_size, NULL, 0), bits = 10;
-    while ((1u << bits) < 2 * cnt + 2) bits++;
-    u32 *idx = calloc((size_t) 1 << bits, sizeof *idx);
-    if (!idx) { host_munmap(m, (size_t) st.st_size); return; }
-    jc_walk(m, (size_t) st.st_size, idx, bits);
-    jc_map = m; jc_maplen = (size_t) st.st_size; jc_bits = bits; jc_idx = idx;
+    if (h[0] != JC_FILEMAGIC || h[1] != g_jc_binid) return;
+    jc_walk(m, (size_t) st.st_size, idx, JC_IDX_BITS);
+    jc_map = m; jc_maplen = (size_t) st.st_size; jc_bits = JC_IDX_BITS; jc_idx = idx;
 }
 /* a stored record that may be used now: well formed, its checksum holds and the guest still has the code it was made from (the guest reads can fault: the
  * caller holds no lock, as the decoder of jtranslate) */
@@ -212,13 +217,7 @@ static void jc_record(u64 pc, const u32 *start, u32 k0, const u64 *pg, const u64
     u32 nw = (u32) (jcur - start), nmap = jmapn - k0;
     if (!nw || nw > JBLOCK_MAX || !nmap || nmap > JMAXI) return;
     size_t len = sizeof(JCRec) + (((size_t) nw * 4 + 7) & ~7ULL) + (size_t) jnrel * sizeof(JRel) + (size_t) nmap * sizeof(JCMap);
-    if (jc_wlen + len > jc_wcap) {
-        size_t nc = jc_wcap ? jc_wcap * 2 : (256u << 10);
-        while (nc < jc_wlen + len) nc *= 2;
-        u8 *nb = realloc(jc_wbuf, nc);
-        if (!nb) return;
-        jc_wbuf = nb; jc_wcap = nc;
-    }
+    if (jc_wlen + len > JC_WBUF_CAP) return;          /* other threads filled it while a flush was pending: this block is translated again next time */
     JCRec *r = (JCRec*) (jc_wbuf + jc_wlen);
     memset(r, 0, len);
     r->magic = JC_MAGIC; r->len = (u32) len; r->pc = pc; r->opt = g_jopt; r->flags = jc_flags(); r->nw = nw; r->nrel = jnrel; r->nmap = nmap; r->npg = (u32) npg;
@@ -250,7 +249,7 @@ static void jc_verify(const JCRec *r, const u32 *start, u32 k0) {
             why[0] == 'w' && at < r->nw ? tmp[at] : 0u, at < nw ? start[at] : 0u);
 }
 static void jc_append(const u8 *b, size_t n) {
-    int fd = host_open(g_jc_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    int fd = host_open(g_jc_path, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);   /* O_RDWR: the header is read back below, with O_WRONLY that pread failed (EBADF) and nothing was ever appended after the first write */
     if (fd < 0) return;
     struct stat st;
     if (host_fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077) || flock(fd, LOCK_EX)) { host_close(fd); return; }
@@ -268,13 +267,12 @@ static void jc_append(const u8 *b, size_t n) {
 }
 static void jcache_flush(void) {                                  /* the blocks translated so far go to the file */
     if (!g_jpers || !jc_wlen) return;
-    pthread_mutex_lock(&jmu);
-    u8 *b = jc_wbuf; size_t n = jc_wlen;
-    jc_wbuf = NULL; jc_wlen = jc_wcap = 0; jc_wreq = 0;
+    pthread_mutex_lock(&jmu);                         /* held over the write: the buffer is one fixed block (see JC_WBUF_CAP) */
+    if (jc_wlen) jc_append(jc_wbuf, jc_wlen);
+    jc_wlen = 0; jc_wreq = 0;
     pthread_mutex_unlock(&jmu);
-    if (b) { jc_append(b, n); free(b); }
 }
-static void jcache_atfork_child(void) { jc_wbuf = NULL; jc_wlen = jc_wcap = 0; jc_wreq = 0; }   /* the parent writes what was pending at the fork */
+static void jcache_atfork_child(void) { jc_wlen = 0; jc_wreq = 0; }   /* the parent writes what was pending at the fork */
 
 /* ---- set-up */
 static void jit_cache_dir(const char *d) {                       /* before jit_init(): NULL / "" = off */
@@ -301,6 +299,10 @@ static void jcache_init(void) {
     host_munmap(m, (size_t) es.st_size);
     snprintf(g_jc_path, sizeof g_jc_path, "%s/jit-%016llx.pjc", g_jc_dir, (unsigned long long) g_jc_binid);
     g_jc_verify = getenv("PEMU_JIT_CACHE_VERIFY") != NULL;
-    jc_load();
+    void *area = jc_reserve(JC_MAXFILE, PROT_NONE);
+    u32 *idx = jc_reserve(sizeof *idx << JC_IDX_BITS, PROT_READ | PROT_WRITE);
+    jc_wbuf = jc_reserve(JC_WBUF_CAP, PROT_READ | PROT_WRITE);
+    if (!area || !idx || !jc_wbuf) { PEMU_NEG("error", 8, "PEMU_JIT_CACHE: no address space for the cache: off"); return; }
+    jc_load(area, idx);
     g_jpers = 1;
 }

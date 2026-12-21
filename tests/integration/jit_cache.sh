@@ -61,6 +61,13 @@ if cmp -s "$T/ref-muldiv" "$T/o"; then echo "jit_cache: another program, same ad
 ENVX="PEMU_JIT_CACHE_VERIFY=1" run "$T/c-alu" "$T/g_muldiv" "$T/o" "$T/e"
 if cmp -s "$T/ref-muldiv" "$T/o" && ! grep -q "VERIFY MISMATCH" "$T/e"; then echo "jit_cache: foreign blocks pass verify: ok"; else fail "foreign blocks (verify)"; fi
 
+# a file that already exists is appended to (it was opened O_WRONLY, the header check failed and only the first write ever reached it), and the next run finds all of it
+D="$T/c-app"; newdir "$D"
+ENVX= run "$D" "$T/g_alu" "$T/o" "$T/e"; A=$(wc -c < "$(ls "$D"/*.pjc)")
+ENVX= run "$D" "$T/g_muldiv" "$T/o" "$T/e"; B=$(wc -c < "$(ls "$D"/*.pjc)")
+ENVX= run "$D" "$T/g_muldiv" "$T/o" "$T/e"; TR=$(sed -n 's/.*blocks loaded.*, \([0-9][0-9]*\) translated.*/\1/p' "$T/e")
+if cmp -s "$T/ref-muldiv" "$T/o" && [ "$B" -gt "$A" ] && [ "$TR" = 0 ]; then echo "jit_cache: appends to an existing file: ok"; else fail "append ($A -> $B bytes, ${TR:-?} translated again)"; fi
+
 # 5. damage: garbage in the middle, a torn tail, a file of another format, a truncated header
 F=$(ls "$T"/c-alu/*.pjc); SZ=$(wc -c < "$F")
 D="$T/c-dmg"; newdir "$D"; cp "$F" "$D/f"; N=$D/$(basename "$F")

@@ -24,6 +24,10 @@ static void guest_jit_start(int nojit, int m32) {
     jit_cache_dir(strcmp(core_jcache, "-") ? core_jcache : NULL);
     if (m32) g_j32 = 1;                                    /* the JIT translates i386 code too (g_j32: 32-bit decoding, address wrap and stack slots, docs/COMPAT32.md) */
     if (jit_init() == 0) g_jit_on = 1; else g_j32 = 0;
+    if (g_jpers) {                                         /* translation cache: a stored block is only reused at the same guest address, so the images exec'd from here on (every guest execve re-runs pemu) get no ASLR */
+        long pers = hs(HOP_personality, 0xffffffffL, 0, 0, 0, 0, 0);
+        if (pers >= 0 && !(pers & 0x0040000L)) hs(HOP_personality, pers | 0x0040000L /* ADDR_NO_RANDOMIZE */, 0, 0, 0, 0, 0);
+    }
 #else
     (void) nojit; (void) m32;
 #endif
