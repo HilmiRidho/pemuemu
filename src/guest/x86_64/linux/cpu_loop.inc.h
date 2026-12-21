@@ -4,7 +4,19 @@
 static void linux_exception(CPU *c, int excp) {
     switch (excp) {
     case EXCP_DE: host_raise(SIGFPE); break;
-    case EXCP_BP: host_raise(SIGTRAP); break;
+    case EXCP_BP: {                                    /* int3 / int1: CHECK() and __builtin_trap() of Chromium, V8 and others end here */
+        unsigned long long blocked = 0;
+        host_syscall_e(HOP_rt_sigprocmask, SIG_BLOCK, NULL, &blocked, 8);
+        if (gsa[SIGTRAP].handler > 1 && !(blocked & (1ULL << (SIGTRAP - 1)))) { host_raise(SIGTRAP); break; }
+        /* no handler, ignored or blocked: a trap is forced on Linux, the process dies. Say where, or the log stays empty. */
+        log_ev("guest-fault", 0, "fatal signal %d (breakpoint trap) rip=%#llx, no guest handler", SIGTRAP, (unsigned long long) c->rip);
+        fault_detail(NULL, c->rip - 1);                /* rip is past the instruction; -1 is the int3 itself (CC) */
+        log_summary();
+        unsigned long long one = 1ULL << (SIGTRAP - 1);
+        pns_robust_exit(1); signal(SIGTRAP, SIG_DFL);
+        host_syscall_e(HOP_rt_sigprocmask, SIG_UNBLOCK, &one, NULL, 8);
+        host_raise(SIGTRAP); host_exit(128 + SIGTRAP);
+    }
     case EXCP_MF: {                                    /* x87 exception pending: Linux sends SIGFPE with the si_code of the first unmasked flag (invalid, divide, overflow, underflow/denormal, inexact) */
         unsigned err = c->fsw & 0x3f & ~c->fcw;
         int code = (err & 1) ? 7 /*FPE_FLTINV*/ : (err & 4) ? 3 /*FPE_FLTDIV*/ : (err & 8) ? 4 /*FPE_FLTOVF*/ : (err & 0x12) ? 5 /*FPE_FLTUND*/ : 6 /*FPE_FLTRES*/;
