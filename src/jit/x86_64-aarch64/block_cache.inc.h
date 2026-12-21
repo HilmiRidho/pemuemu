@@ -54,14 +54,42 @@ static void jflush(void) {                                      /* only through 
     memset(jh, 0, sizeof(JEnt) << JH_BITS); memset(jpg, 0, sizeof(u64) << JPG_BITS);
     jhn = jmapn = jpgn = 0; __atomic_store_n(&jpg_lo, ~0ULL, __ATOMIC_RELAXED); __atomic_store_n(&jpg_hi, 0, __ATOMIC_RELAXED); jst_flush++;
 }
-static int jit_is_rwx(u64 pc) {
-    if (jrwx_over) return 1;
-    u64 p = pc & ~4095ULL; u32 nr = __atomic_load_n(&jrwxn, __ATOMIC_ACQUIRE);
-    for (u32 k = 0; k < nr; k++) if (p < jrwx[k][1] && p + 4096 > jrwx[k][0]) return 1;
+static int jit_is_rwx(u64 pc) {                                 /* jmu held */
+    u64 p = pc & ~4095ULL;
+    for (u32 k = 0; k < jrwxn; k++) if (p < jrwx[k][1] && p + 4096 > jrwx[k][0]) return 1;
     return 0;
 }
+/* Remember a writable + executable range. A guest like V8 re-protects the same pages over and over, so ranges are merged; when the table is full the nearest
+ * range is widened (more blocks check their bytes than need to, never fewer). The cache is flushed only when a page that is NEW to the table holds
+ * translated code, which then has no byte check. */
 static void jit_note_rwx(u64 start, u64 len) {                  /* jmu held */
-    if (jrwxn < JRWX_MAX) { jrwx[jrwxn][0] = start; jrwx[jrwxn][1] = start + len; __atomic_store_n(&jrwxn, jrwxn + 1, __ATOMIC_RELEASE); } else jrwx_over = 1;
-    if (jbase && jit_has_code(start, len)) __atomic_store_n(&g_jflush_req, 1, __ATOMIC_RELEASE);
+    static u64 t[JRWX_MAX][2];                                  /* the table being built (jmu held) */
+    u64 lo = start & ~4095ULL, hi = (start + len + 4095) & ~4095ULL; u32 n = jrwxn;
+    for (u32 k = 0; k < n; k++) if (lo >= jrwx[k][0] && hi <= jrwx[k][1]) return;         /* already known: every block from it checks itself */
+    memcpy(t, jrwx, sizeof t);
+    for (u32 k = 0; k < n; )
+        if (lo <= t[k][1] && hi >= t[k][0]) {                   /* overlaps or touches: swallow it and look again */
+            if (t[k][0] < lo) lo = t[k][0];
+            if (t[k][1] > hi) hi = t[k][1];
+            n--; t[k][0] = t[n][0]; t[k][1] = t[n][1]; k = 0;
+        } else k++;
+    if (n == JRWX_MAX) {
+        u32 best = 0; u64 bd = ~0ULL;
+        for (u32 k = 0; k < n; k++) { u64 d = t[k][0] > hi ? t[k][0] - hi : lo - t[k][1]; if (d < bd) { bd = d; best = k; } }
+        if (t[best][0] < lo) lo = t[best][0];
+        if (t[best][1] > hi) hi = t[best][1];
+        n--; t[best][0] = t[n][0]; t[best][1] = t[n][1];
+    }
+    t[n][0] = lo; t[n][1] = hi; n++;
+    if (jbase && jit_has_code(lo, hi - lo))                     /* jrwx is still the old table here */
+        for (u32 k = 0; k < (1u << JPG_BITS); k++) if (jpg[k]) {
+            u64 p = jpg[k] & ~(1ULL << 63);
+            if (p >= lo >> 12 && p < hi >> 12 && !jit_is_rwx(p << 12)) { __atomic_store_n(&g_jflush_req, 1, __ATOMIC_RELEASE); break; }
+        }
+    memcpy(jrwx, t, sizeof t); jrwxn = n;
 }
-
+static void jreplace(u64 pc, u32 *code) {                       /* jmu held; pc is in jh */
+    u32 h = hpc(pc, JH_BITS);
+    while (jh[h].pc != pc) h = (h + 1) & ((1u << JH_BITS) - 1);
+    __atomic_store_n(&jh[h].code, code, __ATOMIC_RELEASE);
+}

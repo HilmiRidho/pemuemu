@@ -37,9 +37,22 @@ int main(void) {
     if (mprotect(pg, 4096, PROT_READ | PROT_EXEC)) return 11;
     printf("v3 %d\n", ((fn_t) pg)());
     if (munmap(pg, 4096)) return 12;                            /* unmapped code: must flush */
-    unsigned char *p2 = mmap(pg, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);   /* rwx: interpreted, still correct after a rewrite */
+    unsigned char *p2 = mmap(pg, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);   /* rwx: translated with a byte check, still correct after a rewrite */
     if (p2 != pg) return 13;
     put(pg, 404); printf("rwx1 %d\n", ((fn_t) pg)());
     put(pg, 505); printf("rwx2 %d\n", ((fn_t) pg)());
+    int bad = 0;
+    for (int i = 0; i < 300; i++) { put(pg, i); bad += ((fn_t) pg)() != i; }        /* the same block, rewritten over and over */
+    printf("rwx-rewrite %d\n", bad);
+    /* many separate rwx mappings (more than the JIT's range table), each with a block that starts on one page and ends on the next; only its last bytes change */
+    bad = 0;
+    for (int i = 0; i < 300; i++) {
+        unsigned char *m = mmap(NULL, 3 * 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED || mprotect(m, 2 * 4096, PROT_READ | PROT_WRITE | PROT_EXEC)) return 14;
+        unsigned char *c = m + 4096 - 3;
+        put(c, i); bad += ((fn_t) c)() != i;
+        c[4] = 1; bad += ((fn_t) c)() != i + 0x1000000;            /* the top byte of the immediate, on the second page */
+    }
+    printf("rwx-many %d\n", bad);
     return 0;
 }

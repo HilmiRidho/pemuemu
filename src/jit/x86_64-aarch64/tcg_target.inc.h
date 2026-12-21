@@ -23,8 +23,10 @@
  *    indirect branches and after every syscall.
  *  - Faults in translated code are mapped back to the guest rip through a host-pc -> guest-rip table.
  *  - The cache is flushed when the guest unmaps, re-protects or MAP_FIXED-overwrites pages that were translated.
- *    Pages that are writable and executable at the same time are never translated (x86 needs no explicit flush
- *    for self-modifying code), they are interpreted. Instructions that end a block and are not translated (syscall, ...) are
+ *    x86 needs no explicit flush for self-modifying code, so a block from a page that is writable and executable at the same
+ *    time (V8, Wine, Mono ...) first compares the guest bytes it was made from and is translated again when they differ. Such a
+ *    block has no superblock, no return-stack-buffer entry point and no flag peeking: it is entered at its start only. Not
+ *    covered: a block that rewrites its own later instructions sees the change at its next entry. Instructions that end a block and are not translated (syscall, ...) are
  *    interpreted by the dispatcher outside the cache.
  *
  * Register use of translated code:  x28 CPU*   (the pending-event word and the inline cache of the running thread are
@@ -54,7 +56,7 @@ extern void embed_clear(void);
 #define JPG_BITS   15
 #define JMAXI      192                  /* guest instructions per block */
 #define JMAP_CAP   (4u << 20)
-#define JRWX_MAX   64
+#define JRWX_MAX   256                  /* separate writable + executable ranges; adjacent ones are merged */
 #define JBLOCK_MAX 16384                /* words a block may need at most; the cache is flushed when less is left */
 
 #define RCPU  28
@@ -90,7 +92,7 @@ static u32 *jbase, *jcur, *jlim, *jenter, *jepi;
 static JEnt *jh;
 static u32 jhn, jmapn, jpgn, jrwxn;
 static u32 *jm_off; static u64 *jm_pc, *jpg;
-static u64 jrwx[JRWX_MAX][2]; static int jrwx_over;
+static u64 jrwx[JRWX_MAX][2];                                   /* jmu held */
 static volatile int g_jflush_req;
 /* ---- one code cache shared by all guest threads.
  *  - Translation and flushing are serialised by jmu. Looking blocks up is lock-free (a block is published into jh only
@@ -152,7 +154,8 @@ static unsigned long long jst_fused, jst_xdead;                  /* statistics: 
 #define JOPT_MISC 2048u                 /* bt/bts/btr/btc, popcnt, tzcnt/lzcnt with live flags, 8/16-bit shl/shr/sar by immediate with live flags, xchg r,r, cld/std, movlps/movhps/movlpd/movhpd/movlhps/movhlps, pshufb */
 #define JOPT_FPN  1048576u              /* float <-> int conversions, round*, dpps / dppd and crc32 as AArch64 instructions instead of a C helper call */
 #define JOPT_NAT  2097152u              /* AES-NI, PCLMULQDQ, the SHA extensions and PCMP{E,I}STR{I,M} (legacy and VEX 128-bit forms) as AArch64 code (JO_CRY / JO_PCS, native.inc.h), and x87 fadd / fsub(r) / fmul(p) / fchs / fabs inline (JO_HCI fast path, needs JOPT_X87) instead of a C helper call */
-static unsigned g_jopt = JOPT_FPN | JOPT_MISC | JOPT_SHFL | JOPT_FP | JOPT_PIN | JOPT_SB | JOPT_RSB | JOPT_FCMP | JOPT_DIV | JOPT_CC | JOPT_INT | JOPT_ATOM | JOPT_RCPC | JOPT_SSE4 | JOPT_ARITH | JOPT_FUSE | JOPT_PIN16 | JOPT_ACQ | JOPT_HC | JOPT_X87 | JOPT_SSEN | JOPT_NAT;   /* PEMU_JIT_OPT=<mask> overrides (0 = none): handy to bisect a misbehaving guest */
+#define JOPT_RWX  4194304u              /* translate writable + executable pages too, every such block checking its guest bytes on entry (off: interpret them) */
+static unsigned g_jopt = JOPT_RWX | JOPT_FPN | JOPT_MISC | JOPT_SHFL | JOPT_FP | JOPT_PIN | JOPT_SB | JOPT_RSB | JOPT_FCMP | JOPT_DIV | JOPT_CC | JOPT_INT | JOPT_ATOM | JOPT_RCPC | JOPT_SSE4 | JOPT_ARITH | JOPT_FUSE | JOPT_PIN16 | JOPT_ACQ | JOPT_HC | JOPT_X87 | JOPT_SSEN | JOPT_NAT;   /* PEMU_JIT_OPT=<mask> overrides (0 = none): handy to bisect a misbehaving guest */
 /* Register pinning: guest registers live in host registers while translated code runs, so an access is one register
  * operand and they survive chained block-to-block branches. The CPU struct is only written back when translated code is
  * left (jepi), around an interpreter fallback (j_pin_spill / j_pin_fill), around every C helper call for the

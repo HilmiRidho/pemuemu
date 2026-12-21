@@ -47,14 +47,41 @@ static int jcb_reg(const JI *p, int x86cc) {
     if (p->t == 7 && p->bt == OT_IMM && !(p->imm & szmask(p->sz))) return r | (p->sz == 8 ? 128 : 0);
     return -1;
 }
-static void jtranslate_one(u64 pc) {                      /* the caller is not active; the block is found with jfind() afterwards */
-    JI ji[JMAXI]; int n = 0; u64 ip = pc;
-    int sb = !!(g_jopt & JOPT_SB), rsb = !!(g_jopt & JOPT_RSB);
+static int jit_rwx_at(u64 pc) { pthread_mutex_lock(&jmu); int r = jit_is_rwx(pc); pthread_mutex_unlock(&jmu); return r; }
+/* The head of a block from a writable + executable page: compare the guest bytes [pc, end) with what was translated, leave with c->patch = 2 when they differ.
+ * The first word is a nop that jtranslate_one() later turns into "b newer block". Only x0-x2 are used and no host flag is touched. */
+static void jx_check(u64 pc, u64 end) {
+    u32 *bad[JMAXI * 2 + 2]; int nb = 0;
+    E(0xD503201Fu);                                            /* nop */
+    a_movia(0, pc);
+    for (u64 p = pc; p < end; ) {
+        u64 left = end - p, v = 0;
+        int sz = left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
+        memcpy(&v, (const void*) p, (size_t) sz);
+        a_ldst_s(sz == 8 ? 3 : sz == 4 ? 2 : sz == 2 ? 1 : 0, 1, 1, 0, 0);       /* ldur(b|h) w1 / x1, [x0] */
+        a_movi(2, v);
+        a_logsh(2, 1, 1, 2, 0, 0);                             /* eor x1, x1, x2 */
+        bad[nb++] = a_cbz_fwd(1, 1);
+        p += (u64) sz;
+        if (p < end) a_addi(0, 0, 0, (u32) sz, 0);
+    }
+    u32 *ok = a_b_fwd();
+    for (int i = 0; i < nb; i++) jpatch19(bad[i]);
+    a_movi(0, 2); c_st(0, OFF_PATCH); a_movi(0, pc); c_st(0, OFF_RIP); a_b(jepi);
+    jpatch26(ok);
+}
+static void jtranslate_one(u64 pc, int redo) {             /* the caller is not active; the block is found with jfind() afterwards. redo: replace a stale block */
+    JI ji[JMAXI]; int n; u64 ip;
+    int chk = (g_jopt & JOPT_RWX) && jit_rwx_at(pc);
+again:;
+    n = 0; ip = pc;
+    int sb = !chk && (g_jopt & JOPT_SB), rsb = !chk && (g_jopt & JOPT_RSB);
     while (n < JMAXI) {                                   /* decoding reads guest code but touches no JIT state: a fault here is the guest's fault, and no lock is held */
         JI *j = &ji[n];
         if (!jdecode(j, ip)) { memset(j, 0, sizeof *j); j->ip = ip; j->op = JO_FBT; j->fr = j->fw = 1; n++; break; }
         n++;
-        if (j->op == JO_JCC) { j->dt = (u8) jflags_dead(j->target, ji, n); j->dn = (u8) jflags_dead(j->ip + j->len, ji, n); }
+        if (chk) { }                                       /* the code an exit leads to may change: flags are live at every exit */
+        else if (j->op == JO_JCC) { j->dt = (u8) jflags_dead(j->target, ji, n); j->dn = (u8) jflags_dead(j->ip + j->len, ji, n); }
         else if (j->op == JO_JMP) j->dt = (u8) jflags_dead(j->target, ji, n);
         /* Superblock: keep translating along the likely path. Only addresses on pages this block already reads are followed, so that
          * decoding never touches a page the guest has not reached yet (it could be unmapped: the fault belongs to the guest, later). */
@@ -76,10 +103,13 @@ static void jtranslate_one(u64 pc) {                      /* the caller is not a
         if (jterm(j)) break;
     }
     u64 endip = ip;
-    if (n && !jterm(&ji[n - 1])) ji[n - 1].dn = (u8) jflags_dead(endip, ji, n);       /* the block ends by falling through */
-    u64 jc_pg[JC_NPG], jc_ph[JC_NPG]; int jc_np = g_jpers ? jc_pages(ji, n, jc_pg, jc_ph) : 0;      /* the guest code this block is made from (persistent cache) */
+    if (!chk && n && !jterm(&ji[n - 1])) ji[n - 1].dn = (u8) jflags_dead(endip, ji, n);       /* the block ends by falling through */
+    u64 jc_pg[JC_NPG], jc_ph[JC_NPG]; int jc_np = g_jpers && !chk ? jc_pages(ji, n, jc_pg, jc_ph) : 0;      /* the guest code this block is made from (persistent cache) */
     pthread_mutex_lock(&jmu);
-    if (jfind(pc)) { pthread_mutex_unlock(&jmu); return; }       /* another thread was faster */
+    if (!redo && jfind(pc)) { pthread_mutex_unlock(&jmu); return; }       /* another thread was faster */
+    if (!chk && (g_jopt & JOPT_RWX))                             /* the block reaches into a writable + executable page, or the page became one meanwhile */
+        for (int i = 0; i < n; i++)
+            if (jit_is_rwx(ji[i].ip) || (ji[i].len && jit_is_rwx(ji[i].ip + ji[i].len - 1))) { pthread_mutex_unlock(&jmu); chk = 1; goto again; }
     if ((u64)(jlim - jcur) < 2 * JBLOCK_MAX || jmapn + 4 * JMAXI > JMAP_CAP || jhn * 2 > (1u << JH_BITS) || jpgn > (1u << JPG_BITS) / 2) jit_stw_locked();   /* jpg: open addressing with no other exit, a full table would loop in jpg_add */
     for (int i = 0; i < n; i++)
         if (ji[i].op == JO_FB || ji[i].op == JO_FBT) {                  /* not translated: runs in the interpreter (once per opcode variant in the log) */
@@ -145,6 +175,12 @@ static void jtranslate_one(u64 pc) {                      /* the caller is not a
     u32 jc_k0 = jmapn;
     memset(&fl, 0, sizeof fl);
     int ended = 0; jnstub = 0;
+    u64 codeend = ji[n - 1].ip + ji[n - 1].len;
+    if (chk && codeend > pc) {                                   /* a fault while reading the bytes is reported at pc */
+        u32 k = jmapn; jm_off[k] = (u32)((u8*) jcur - (u8*) jbase); jm_pc[k] = pc;
+        __atomic_store_n(&jmapn, k + 1, __ATOMIC_RELEASE);
+        jx_check(pc, codeend);
+    }
     for (int i = 0; i < n && !ended; i++) {
         u32 k = jmapn; jm_off[k] = (u32)((u8*) jcur - (u8*) jbase); jm_pc[k] = ji[i].ip;
         __atomic_store_n(&jmapn, k + 1, __ATOMIC_RELEASE);          /* the entry is complete before the fault handler of another thread can see it */
@@ -152,22 +188,26 @@ static void jtranslate_one(u64 pc) {                      /* the caller is not a
     }
     if (!ended) { fl_flush(ji[n - 1].lva); jx_direct(ji[n - 1].ip, endip); }
     jstubs_emit();
-    if (g_jpers) {                                                /* persistent cache: keep this block, or (verify mode) compare it with the stored one */
+    if (g_jpers && !chk) {                                        /* persistent cache: keep this block, or (verify mode) compare it with the stored one */
         if (jc_vr) jc_verify(jc_vr, start, jc_k0);
         else if (!jpers_bad && jc_np > 0) jc_record(pc, start, jc_k0, jc_pg, jc_ph, jc_np);
     }
     jst_blocks++; jst_ins += (unsigned) n; jst_words += (unsigned long long)(jcur - start);
     j_sync_icache(start, jcur);
     jt_start = NULL; jt_pc = 0;
-    jins(pc, start);                                              /* published: other threads may run it from now on */
+    u32 *old = redo ? jfind(pc) : NULL;                           /* (looked up after a possible flush above) */
+    if (old) {                                                    /* branches, the inline caches and the return stack still reach the old head: send them on */
+        if (*old == 0xD503201Fu) { *old = 0x14000000u | ((u32)(start - old) & 0x3ffffff); j_sync_icache(old, old + 1); }
+        jreplace(pc, start);
+    } else jins(pc, start);                                       /* published: other threads may run it from now on */
     pthread_mutex_unlock(&jmu);
     if (jc_wreq) jcache_flush();
 }
 /* The persistent cache first: a block stored by an earlier run (same guest bytes at the same address) is copied instead of translated. */
 static void jtranslate(u64 pc) {
     u64 t0 = g_jstats ? jc_ns() : 0;
-    int hit = g_jpers && jcache_try(pc);
-    if (!hit) jtranslate_one(pc);
+    int hit = g_jpers && !jit_rwx_at(pc) && !jit_rwx_at(pc + JMAXI * 15) && jcache_try(pc);      /* stored blocks carry no byte check */
+    if (!hit) jtranslate_one(pc, 0);
     jc_vr = NULL;
     if (g_jstats) __atomic_fetch_add(hit ? &jst_lns : &jst_tns, jc_ns() - t0, __ATOMIC_RELAXED);
 }
@@ -213,6 +253,11 @@ static void jit_dispatch(CPU *c) {
     for (;;) {
         if (__builtin_expect(__atomic_load_n(&g_jflush_req, __ATOMIC_ACQUIRE), 0)) jit_flush_req();
         u64 pc = c->rip;
+        if (c->patch == 2) {                                  /* a block found its guest bytes changed (self-modifying code): translate it again */
+            c->patch = 0;
+            jtranslate_one(pc, 1);
+            continue;
+        }
         if (c->patch == 1) {                                  /* the block ended with an instruction the translator does not handle: interpret it here */
             c->patch = 0;
             if (__builtin_expect(g_jstats, 0)) if ((pc & 0xfff) <= 4096 - 16) { u8 qb_[16]; const u8 *q_ = jbytes(pc, qb_); jdyn[jfb_idx(q_)]++; jdynv[jfb_key(q_)]++; JST3(jdyn3, pc); JSTV(jdynx, q_); jst_dyn++; }
@@ -226,7 +271,7 @@ static void jit_dispatch(CPU *c) {
         u32 *code = jfind(pc);
         if (!code) {
             jreg_leave(t);
-            if (jit_is_rwx(pc)) { c->patch = 0; if (c->m32) step32(c); else step(c); return; }     /* interpret: see header comment */
+            if (!(g_jopt & JOPT_RWX) && jit_rwx_at(pc)) { c->patch = 0; if (c->m32) step32(c); else step(c); return; }     /* interpret: see header comment */
             jtranslate(pc);
             continue;
         }
@@ -294,7 +339,7 @@ static void jit_mem_protected(u64 addr, u64 len, int prot) {                    
     int wx = (prot & JMEM_X) && (prot & JMEM_W);
     if (!wx && !jit_range_may_hold_code(addr, len)) return;
     pthread_mutex_lock(&jmu);
-    if (wx) jit_note_rwx(addr, len);                              /* writable and executable: never translated again, what was is flushed */
+    if (wx) jit_note_rwx(addr, len);                              /* writable and executable: blocks from here check their bytes */
     else if (!(prot & JMEM_X) && jit_has_code(addr, len)) __atomic_store_n(&g_jflush_req, 1, __ATOMIC_RELEASE);   /* code pages stop being executable: leave them */
     /* r-x over pages that were translated as r-x changes nothing: the code cannot have been written in between (that needs a write
      * permission, and giving that up again is the call above), so the translations stay valid. Wine and V8 do this all the time. */

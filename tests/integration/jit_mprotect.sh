@@ -22,6 +22,6 @@ for v in nojit jit; do
     if diff -u "$T/native" "$T/$v" > "$T/diff"; then echo "jit_mprotect ($v = native): ok"; else cat "$T/diff"; echo "jit_mprotect ($v = native): FAILED"; rc=1; fi
 done
 fl=$(sed -n 's/.* \([0-9][0-9]*\) cache flushes.*/\1/p' "$T/stats" | head -1)
-# expected: r-x -> rw- (1), MAP_FIXED over translated code (2), munmap of translated code (3); the rwx page is never translated.  A few more would be harmless, 20+ is the bug.
+# expected: r-x -> rw- (1), MAP_FIXED over translated code (2), munmap of translated code (3); blocks from rwx pages check themselves instead of flushing.  A few more would be harmless, 20+ is the bug.
 if [ -n "$fl" ] && [ "$fl" -le 6 ]; then echo "jit_mprotect: $fl cache flushes (r-x over r-x and far mappings do not flush): ok"; else echo "jit_mprotect: $fl cache flushes: FAILED"; rc=1; fi
 exit $rc
