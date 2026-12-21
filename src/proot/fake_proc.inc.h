@@ -180,14 +180,17 @@ static int oom_file(const char *g) {
     }
     return 0;
 }
+static int (*pns_proc_view)(const char *, char *, size_t);   /* set by the PID-namespace layer (declared again further down) */
 /* does the process of an OOM file path exist (its /proc/<pid> directory)?  self and thread-self always do. */
 static int oom_pid_exists(const char *g) {
     const char *p = g + 6;
     if (!strncmp(p, "self/", 5) || !strncmp(p, "thread-self/", 12)) return 1;
+    if (pns_proc_view) return 1;                          /* a PID namespace session: its table has already vouched for the number (pns_procpath), and the host may hide that very process from us */
     char d[40]; size_t n = 0; while (p[n] >= '0' && p[n] <= '9' && n < 12) n++;
     if (!n) return 0;
     snprintf(d, sizeof d, "/proc/%.*s", (int) n, p);
-    struct stat st; return host_lstat(d, &st) == 0;
+    struct stat st; if (host_lstat(d, &st) == 0) return 1;
+    return errno == EACCES || errno == EPERM;             /* hidden from us, not absent */
 }
 /* the inotify / fanotify limits of fs/notify/: instances (groups) 128, queued events 16384, watches (marks) = 1% of RAM / the cost of one watch, clamped to
  * [8192, 1048576].  The cost is sizeof(struct inotify_inode_mark) + 2 * sizeof(struct inode), about 1.3 kB on a 64-bit kernel. */

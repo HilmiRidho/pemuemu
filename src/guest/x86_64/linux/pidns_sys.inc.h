@@ -623,7 +623,11 @@ static long pns_inner(CPU*c, int*noset) {
         }
         if (preg >= 0) {
             long k = pns_procpath(dfd, c->r[preg], &pp);
-            if (k < 0) { r = k; goto out; }
+            if (k < 0) {
+                char lt[PATH_MAX];                                                                      /* a number this namespace does not know: say so in pemu.log, for the OOM files a browser sets on its children */
+                if (n != 2 && n != 257 && pns_str(c->r[preg], lt, sizeof lt) && strstr(lt, "/oom_")) PEMU_NEG("pid-unknown", 0, "%.120s: that process is not in this PID namespace (ENOENT)", lt);
+                r = k; goto out;
+            }
             if (k) {
                 have_pp = 1;
                 int link = n == 89 || n == 267, opens = n == 2 || n == 257 || n == 437;
