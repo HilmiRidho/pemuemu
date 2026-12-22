@@ -22,7 +22,10 @@ static long do_execve(const char*path, char**argv, char**envp) {
         if (PEMU_SC_ACTIVE()) return PLOG_REFUSE(ENOEXEC, "execve of a program that is not a guest binary under a guest seccomp filter: it would run unfiltered (ENOEXEC)");
         lk_exec_prepare();
         host_stats_exec();                               /* PEMU_HOST_STATS: see the other execve below */
-        return hs(HOP_execve, (long) hp, (long) av, (long) envp, 0, 0, 0);
+        pns_unkill_disarm();
+        long he = hs(HOP_execve, (long) hp, (long) av, (long) envp, 0, 0, 0);
+        pns_unkill_arm();
+        return he;
     }
     int n = 0; while (av && av[n]) n++;
     char**nv = calloc((size_t) n + 8 + (size_t) reexec_count() + 2, sizeof *nv);
@@ -86,7 +89,9 @@ static long do_execve(const char*path, char**argv, char**envp) {
     lk_exec_prepare();                                    /* image rootfs: the locks follow their descriptors over the exec (image_lock.inc.h) */
     pns_robust_exit(1);
     host_stats_exec();                                    /* PEMU_HOST_STATS: what this image did, before the exec replaces it (host/host.h) */
+    pns_unkill_disarm();                                   /* SIG_IGN would survive the exec; the new image arms itself */
     long r = hs(HOP_execve, (long) g_self, (long) nv, (long) nenv, 0, 0, 0);
+    pns_unkill_arm();                                      /* only reached when it failed */
     exec_ids_undo(&ids);                                  /* still here: the exec failed */
     if (keep >= 0) host_close(keep);
     if (scfd >= 0) host_close(scfd);

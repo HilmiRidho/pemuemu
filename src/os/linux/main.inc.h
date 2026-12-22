@@ -45,7 +45,7 @@ int main(int argc, char**argv) {
         char rp[PATH_MAX];
         if (realpath(prog, rp)) { snprintf(core_exe, sizeof core_exe, "%s", rp); g_exe_ok = 1; }
     }
-    if (core_pidns && !core_reexec && core_on) {         /* login: PID namespace; pns_session returns in the guest process only (PID 2) */
+    if (core_pidns && !core_reexec && core_on) {         /* login: PID namespace; pns_session returns in the guest process only (PID 1) */
         if (pns_session() < 0) return 1;
         if (argv0) pav[0] = (char*) argv0;
         long e = do_execve(prog, pav, environ);          /* a pemu image like any other exec'd one: its host command line and environment are the guest's */
@@ -68,6 +68,7 @@ int main(int argc, char**argv) {
     struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = hsegv; sa.sa_flags = SA_SIGINFO | SA_NODEFER; sigemptyset(&sa.sa_mask);
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
     { struct sigaction ss; memset(&ss, 0, sizeof ss); ss.sa_sigaction = hsys; ss.sa_flags = SA_SIGINFO; sigemptyset(&ss.sa_mask); sigaction(SIGSYS, &ss, NULL); }
+    pns_unkill_arm();                                    /* a guest init, also after its execve */
     if (prg.m32) return start32(&prg, &itp, entry, prog, argv0, pav, pac, nojit);
     brk_end = (u64) host_mmap(NULL, 1ULL << 30, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     brk_base = brk_cur = brk_end; brk_end += 1ULL << 30;
