@@ -166,20 +166,8 @@ static long pass_nr2(u64 n) {
 #ifdef HOP_set_mempolicy_home_node
     P2(450, HOP_set_mempolicy_home_node)
 #endif
-#ifdef HOP_cachestat
-    P2(451, HOP_cachestat)
-#endif
 #ifdef HOP_fchmodat2
     P2(452, HOP_fchmodat2)
-#endif
-#ifdef HOP_futex_wake
-    P2(454, HOP_futex_wake)
-#endif
-#ifdef HOP_futex_wait
-    P2(455, HOP_futex_wait)
-#endif
-#ifdef HOP_futex_requeue
-    P2(456, HOP_futex_requeue)
 #endif
 #ifdef HOP_lsm_get_self_attr
     P2(459, HOP_lsm_get_self_attr)

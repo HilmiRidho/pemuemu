@@ -8,7 +8,6 @@ accept
 accept4
 adjtimex
 bind
-cachestat
 capget
 capset
 chdir
@@ -54,10 +53,7 @@ fstatfs
 fsync
 ftruncate
 futex
-futex_requeue
-futex_wait
 futex_waitv
-futex_wake
 get_mempolicy
 get_robust_list
 getcpu

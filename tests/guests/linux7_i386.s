@@ -39,6 +39,12 @@ xattr:
     expect 7, 6
     sys $466, $-100, $path, $0, $name             # removexattrat
     expect 0, 7
+    sys $454, $buf, $0xffffffff, $1, $0x82       # futex_wake (u32, private): nobody waits
+    expect 0, 8
+    sys $455, $buf, $5, $0xffffffff, $0x82        # futex_wait: the word is not 5
+    expect -11, 9
+    sys $451, $999, $buf, $buf, $0                # cachestat of a descriptor that does not exist
+    expect -9, 10
     xorl %ebx, %ebx
 fail:
     movl $1, %eax

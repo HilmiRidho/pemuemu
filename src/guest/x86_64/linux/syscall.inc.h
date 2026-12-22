@@ -265,6 +265,7 @@ static long xattrat_map(u64 *n, u64 *a0, u64 *a1, u64 *a2, u64 *a3, u64 *a4, u64
  * guest fd, the fd is closed.  The open and the ioctl are ordinary guest calls, so a rootfs, a bind or a FUSE mount answer them as they would.  Limits: the file
  * must be openable for reading, and a symlink (AT_SYMLINK_NOFOLLOW) cannot be opened, so it answers EOPNOTSUPP; a file system without that ioctl answers EOPNOTSUPP. */
 static long gsys_body(CPU *c, int *noset);
+static unsigned g_futex_rq;                                 /* the number of futex requeues so far (see the untimed FUTEX_WAIT in gsys_raw) */
 static long gsub(CPU *c, u64 n, u64 a0, u64 a1, u64 a2, u64 a3) {
     u64 sv[7] = { c->r[RAX], c->r[RDI], c->r[RSI], c->r[RDX], c->r[10], c->r[8], c->r[9] }; int ns = 0;
     c->r[RAX] = n; c->r[RDI] = a0; c->r[RSI] = a1; c->r[RDX] = a2; c->r[10] = a3; c->r[8] = 0; c->r[9] = 0;
@@ -363,6 +364,7 @@ static long gsys_raw(CPU*c, int*noset) {
     u64 n = c->r[RAX], a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], a3 = c->r[10], a4 = c->r[8], a5 = c->r[9];
     long r, nr;
     if (n == 16 && ((u32) a1 == 0x802c542au || ((u32) a1 >= 0x402c542bu && (u32) a1 <= 0x402c542du))) return termios2_sys(c, a0, (u32) a1, a2);   /* termios2 ioctls (see above) */
+    if (newcalls_sys(c, n, a0, a1, a2, a3, a4, a5, &r)) return r;                                          /* cachestat, futex2: no host kernel needed (newcalls.inc.h) */
     if (n == 468 || n == 469) return fileattr_sys(c, n, a0, a1, a2, a3, a4);                              /* file_getattr / file_setattr: via FS_IOC_FSGETXATTR */
     if (n == 292 && ((a2 & ~02000000ULL) || (u32) a0 == (u32) a1)) return -EINVAL;                     /* dup3: only O_CLOEXEC, and two different fds */
     if ((n == 2 || n == 257 || n == 437) && open7(c, n, a0, a1, a2, a3, &r)) return r;                    /* the open flags of Linux 7.x (open7.inc.h) */
@@ -374,14 +376,19 @@ static long gsys_raw(CPU*c, int*noset) {
     if (aud_on && aud_sys(n, a0, a1, a2, a3, a4, &r)) return r;                  /* --audio: ALSA /dev/snd (proot/audio.inc.h) */
     if (lp_on() && lp_sys(n, a0, a1, a2, a3, a4, &r)) return r;                  /* /dev/loop-control and /dev/loopN for snapd (proot/loopdev.inc.h) */
     if ((core_on || fakeroot || kset) && core_sys(n, a0, a1, a2, a3, a4, a5, &r)) return r;
+    if (n == 202 && ((a1 & 127) == 3 || (a1 & 127) == 4)) __atomic_add_fetch(&g_futex_rq, 1, __ATOMIC_SEQ_CST);     /* FUTEX_REQUEUE / CMP_REQUEUE: see below */
     if (n == 202 && !g_internal && !a3 && ((a1 & 127) == 0 || ((a1 & 127) == 9 && (u32) a5 == 0xffffffffu))) {
         /* FUTEX_WAIT without a timeout: a signal that the host handler noted just before the host call would be seen only after the wait (a lost wake-up: the
-         * setxid broadcast of a C library hung on it).  Wait in slices and look at the pending signals between them.  Not in pemu's own io_uring threads. */
+         * setxid broadcast of a C library hung on it).  Wait in slices and look at the pending signals between them.  Not in pemu's own io_uring threads.
+         * A requeue (FUTEX_CMP_REQUEUE) moves a waiter to the other futex inside the host kernel; the end of its slice would put it back on the first one and its
+         * wake-up on the second would be lost (a hang).  So after a requeue the wait ends with 0, a spurious wake-up, which every futex user has to take: it looks at its word again. */
         struct timespec ts = { 0, 50000000 };
+        unsigned rq0 = __atomic_load_n(&g_futex_rq, __ATOMIC_SEQ_CST);
         for (;;) {
             if (*PENDP()) return -EINTR;
             long fr = hs(HOP_futex, (long) a0, (long) (a1 & ~(127ULL | 256ULL)), (long) a2, (long) &ts, 0, 0);
             if (fr != -ETIMEDOUT) return fr;
+            if (__atomic_load_n(&g_futex_rq, __ATOMIC_SEQ_CST) != rq0) return 0;
         }
     }
     switch (n) {

@@ -1,0 +1,63 @@
+whole file: ok, 256 cached
+first 2 pages: ok, 2 cached
+unaligned: ok, 2 cached
+inside one page: ok, 1 cached
+past the end: ok, 0 cached
+over the end: ok, 1 cached
+written fd: ok, 256 cached
+pipe: ok, 0 cached
+dev null: ok, 0 cached
+bad fd: errno 9
+O_PATH fd: errno 9
+flags: errno 22
+bad range: errno 14
+bad result: errno 14
+wake no waiter: 0
+wake shared: 0
+wake nr 0: 0
+wake size u8: errno 22
+wake size u64: errno 22
+wake unknown flag: errno 22
+wake empty mask: errno 22
+wake mask over 32 bits: errno 22
+wake unaligned: errno 22
+wait mismatch: errno 11
+wait val over 32 bits: errno 22
+wait empty mask: errno 22
+wait timed out (monotonic): errno 110
+wait timed out (realtime): errno 110
+wait bad clock: errno 22
+wait bad clock, no timeout, mismatch: errno 11
+wait bad timespec: errno 22
+wait bad timeout pointer: errno 14
+wake other bitset: 0
+wake matching bitset: 1
+waiter result: 0
+requeue flags: errno 22
+requeue NULL: errno 22
+requeue bad pointer: errno 14
+requeue flags differ: errno 22
+requeue reserved: errno 22
+requeue compare mismatch: errno 11
+requeue negative: errno 22
+requeue one woken, one moved: 2
+wake the moved one: 1
+requeue waiters: 0 0
+untimed waiters after a requeue: both done
+waitv flags: errno 22
+waitv none: errno 22
+waitv too many: errno 22
+waitv NULL: errno 22
+waitv bad pointer: errno 14
+waitv mismatch: errno 11
+waitv reserved: errno 22
+waitv unknown flag: errno 22
+waitv timed out: errno 110
+waitv bad clock: errno 22
+waitv two, one mismatch: errno 11
+waitv two, timed out: errno 110
+numa wake: 0
+node word after: 0
+numa bad node: errno 22
+numa unaligned: errno 22
+mpol wake: 0
