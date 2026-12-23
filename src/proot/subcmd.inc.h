@@ -254,6 +254,7 @@ static int core_login(int *pargc, char ***pargv) {
     setenv("HOME", rootid ? "/root" : "/tmp", 1); setenv("USER", rootid ? "root" : "user", 1); setenv("LOGNAME", rootid ? "root" : "user", 1);
     setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games", 1);
     setenv("TERM", termv, 1); setenv("LANG", langv, 1); setenv("TMPDIR", "/tmp", 1);
+    if (!hostpids) setenv("container", "pemu", 1);        /* systemd's container interface: an init must not treat this as the real machine (-e overrides) */
     if (*ctv) setenv("COLORTERM", ctv, 1);
     if (*ps) setenv("PEMU_SET_ENV", ps, 1);
     for (int k = 0; k < ne; k++) { char *v = strdup(env[k]), *eq = strchr(v, '='); if (eq) { *eq = 0; setenv(v, eq + 1, 1); } }

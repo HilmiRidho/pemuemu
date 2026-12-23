@@ -49,7 +49,7 @@ Static i386 programs also run (experimental, [docs/COMPAT32.md](docs/COMPAT32.md
 | `--no-uring` | `io_uring` answers `ENOSYS` |
 | `--host-uring` | host `io_uring`, only without a rootfs |
 | `--kill-on-exit` | kill leftover processes |
-| `--host-pids` | no PID namespace |
+| `--host-pids` | no PID namespace (default: the command is PID 1) |
 | `-k R` | fake `uname -r` |
 | `--max-file-size SIZE` | per-file limit in the image (`EFBIG`) |
 | `-v N`, `-strace`, `-nojit` | log level, trace syscalls, disable JIT |
@@ -65,7 +65,7 @@ pemu is **not a security boundary**.
 - **Fake `/proc` files** are served only where the host hides the real ones (`PEMU_FAKE_PROC=1`: always): `stat`, `loadavg`, `vmstat`, `uptime`, the inotify / fanotify limits (as in `fs/notify/`), an empty `/proc/bus/pci/devices` (libpci exits the process where it exists but cannot be read, which killed Chromium's GPU process on Android), and `oom_score_adj` / `oom_adj` / `oom_score` of any process (always 0; a write is accepted and kept only by that open file).
 - **PID fence**: signals and scheduling calls reach only the same login session (`ESRCH` otherwise). Not with `--host-pids` or `pemu -r`. It turns off with a warning if the host hides processes; `PEMU_PID_FENCE=0` disables it.
 - **Fake root** (`-0`, `-i`, `--root-id`): virtual credentials and capabilities. On a host rootfs, set-uid files of a non-root fake user run with the usual owner mapping; opening for write drops file capabilities, and an fd opened before `setxattr` can write without dropping them. `user.pemu.*` records are hidden from xattr calls.
-- **PID namespaces** (emulated): no `reboot`, no mount namespace (`/proc` shows the reader's namespace; `mount -t proc` does nothing). `unshare -m` and `-pf --mount-proc` are accepted but binds stay session-wide; other new namespaces are refused. An init killed from outside is torn down only when its parent waits. `clone3 set_tid` cannot pick initial-namespace PIDs. Only PID-namespace ioctls work. PI futexes do not boost priority. After `SIGKILL` of an owner, `pthread_mutex_trylock` may miss it (non-PI, never waited on). Max 128 namespaces, 32768 tasks.
+- **PID namespaces** (emulated): `pemu login` runs the command as PID 1, with the kernel's rules for init (signals without a handler are dropped, orphans are its children, its exit ends the session; `reboot` by fake root ends it too). No mount namespace (`/proc` shows the reader's namespace; `mount -t proc` does nothing). `unshare -m` and `-pf --mount-proc` are accepted but binds stay session-wide; other new namespaces are refused. An init killed from outside is torn down only when its parent waits. `clone3 set_tid` cannot pick initial-namespace PIDs. Only PID-namespace ioctls work. PI futexes do not boost priority. After `SIGKILL` of an owner, `pthread_mutex_trylock` may miss it (non-PI, never waited on). Max 128 namespaces, 32768 tasks.
 - **FUSE / AppImage** (own implementation, any user): read-only snapshot, writes stay in the cache; big files are fetched whole; no device nodes; the server must use `read`/`write` (or `readv`/`writev`); requests time out (`ETIMEDOUT`); `access` answers never widen cached mode bits; `FLUSH` results are not reported. Max 32 mounts per session, shared with squashfs, tmpfs and binds.
 - **Rootfs**: no cloud/desktop variants or BSDs, no zstd dictionaries, old directory rootfs are not found.
 

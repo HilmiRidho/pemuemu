@@ -109,7 +109,7 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
             for (int sg = 1; sg <= 64; sg++) {
                 if (sg == SIGKILL || sg == SIGSTOP || sg == SIGSYS || gsa[sg].handler <= 1) continue;
                 struct sigaction sd; memset(&sd, 0, sizeof sd); sd.sa_handler = SIG_DFL;
-                sigaction(sg, &sd, NULL); memset(&gsa[sg], 0, sizeof gsa[sg]);
+                sigaction(sg, &sd, NULL); memset(&gsa[sg], 0, sizeof gsa[sg]); pns_unkill_set(sg, 1);
             }
         }
         guest_set_retval(c, 0); *noset = 1;

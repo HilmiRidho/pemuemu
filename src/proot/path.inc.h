@@ -10,6 +10,19 @@
 /* rf = openat2 RESOLVE_* flags. BENEATH / IN_ROOT use `base` as the anchor directory. */
 /* bounded string copy (what snprintf(d, n, "%s", s) did, without parsing a format: this runs for every path of every guest syscall) */
 static inline void scpy(char *d, size_t n, const char *s) { size_t l = strlen(s); if (l >= n) l = n - 1; memcpy(d, s, l); d[l] = 0; }
+/* cur is "/proc/<pid>" or "/proc/<pid>/task/<tid>" (a bound /proc) */
+static int proc_task_dir(const char *p) {
+    if (strncmp(p, "/proc/", 6)) return 0;
+    p += 6;
+    for (int k = 0; k < 2; k++) {
+        if (*p < '0' || *p > '9') return 0;
+        while (*p >= '0' && *p <= '9') p++;
+        if (!*p) return 1;
+        if (k || strncmp(p, "/task/", 6)) return 0;
+        p += 6;
+    }
+    return 0;
+}
 static long canon(const char *base, const char *path, int follow, char *cur, unsigned rf) {
     char rest[PEMU_HP], nr[PEMU_HP]; int links = 0;
     const unsigned conf = rf & (PEMU_RS_BENEATH | PEMU_RS_IN_ROOT);
@@ -53,6 +66,12 @@ static long canon(const char *base, const char *path, int follow, char *cur, uns
             if (pns_hide_hook) { long he = pns_hide_hook(host); if (he < 0) return he; }   /* a process outside the PID namespace */
             if (!strcmp(cur, "/proc") && !strcmp(name, "self")) snprintf(cand, sizeof cand, "/proc/%d", (int) host_getpid());
             else if (!strcmp(cur, "/proc") && !strcmp(name, "thread-self")) snprintf(cand, sizeof cand, "/proc/%d/task/%d", (int) host_getpid(), (int) host_syscall_e(HOP_gettid));
+            /* /proc/<pid>/root leads to the guest's "/", as for any process with the same root: the host's magic link would lead out of the rootfs */
+            if (!strcmp(name, "root") && (!last || follow || slash) && proc_task_dir(cur)) {
+                if (rf & (PEMU_RS_NO_MAGICLINK | PEMU_RS_NO_SYMLINKS)) return -ELOOP;
+                if (conf) return -EXDEV;
+                cur[0] = '/'; cur[1] = 0; p = e; continue;
+            }
             strcpy(cur, cand); p = e; continue;
         }
         if (last && !follow && !slash && !(rf & PEMU_RS_NO_SYMLINKS)) { strcpy(cur, cand); break; }
