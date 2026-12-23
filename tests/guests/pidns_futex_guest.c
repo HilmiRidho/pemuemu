@@ -1,4 +1,4 @@
-/* PI and robust mutexes, /proc/loadavg and the environment inside the PID namespace of `pemu login`. SPDX-License-Identifier: Apache-2.0 */
+/* PI and robust mutexes, reboot, /proc/loadavg and the environment inside the PID namespace of `pemu login`. SPDX-License-Identifier: Apache-2.0 */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/reboot.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -54,6 +55,7 @@ int main(void) {
             waitpid(c, NULL, 0); waitpid(k2, NULL, 0);
         }
     }
+    errno = 0; OK(reboot(RB_AUTOBOOT) == -1 && errno == EPERM, "reboot of the session is refused");
     char b[128] = ""; FILE *f = fopen("/proc/loadavg", "r"); if (f) { if (!fgets(b, sizeof b, f)) b[0] = 0; fclose(f); }
     double x, y, z; int run, tot, last; OK(sscanf(b, "%lf %lf %lf %d/%d %d", &x, &y, &z, &run, &tot, &last) == 6 && tot <= 4 && last < 200, "loadavg counts the namespace");
     struct sysinfo si; OK(!sysinfo(&si) && si.procs <= 4, "sysinfo procs");

@@ -355,35 +355,6 @@ static int pns_exists(void) {
     return host_stat(p, &st) == 0 && pns_map() == 0;
 }
 
-/* ---- a guest init and default signals (SIGNAL_UNKILLABLE, kernel/signal.c): a signal it left at SIG_DFL is dropped, whoever sends it (terminal, host, ancestor).
- * Guest-sent ones are dropped by pns_signal(); for the others the host disposition is SIG_IGN, which, unlike an empty handler, causes no EINTR.
- * pns_unkill records what was changed, so that a forked child and an execve (the new image arms itself again) get SIG_DFL back.
- * Not covered: SIGCHLD (SIG_IGN would auto-reap), the signals whose default does nothing, and the fault signals (the kernel forces those on init too). */
-static u64 pns_unkill;
-static int pns_unkill_sig(int s) {
-    return s >= 1 && s <= 64 && s != SIGKILL && s != SIGSTOP && s != SIGCHLD && s != SIGCONT && s != SIGURG && s != SIGWINCH
-        && s != SIGSEGV && s != SIGBUS && s != SIGILL && s != SIGFPE && s != SIGTRAP && s != SIGSYS;
-}
-static int pns_am_init(void) { return pns_mylevel && pns_tab && pns_tab->ns[pns_me].init == (int) host_getpid(); }
-static void pns_disp(int s, void (*h)(int)) { struct sigaction sa; memset(&sa, 0, sizeof sa); sigemptyset(&sa.sa_mask); sa.sa_handler = h; sigaction(s, &sa, NULL); }
-/* the guest set signal s to SIG_DFL (dfl) or to something else */
-static void pns_unkill_set(int s, int dfl) {
-    if (!pns_unkill_sig(s)) return;
-    if (dfl && pns_am_init()) { pns_disp(s, SIG_IGN); pns_unkill |= 1ULL << (s - 1); }
-    else pns_unkill &= ~(1ULL << (s - 1));
-}
-static void pns_unkill_arm(void) {                         /* every signal still at the host default */
-    if (!pns_am_init()) return;
-    for (int s = 1; s <= 64; s++) {
-        struct sigaction old;
-        if (pns_unkill_sig(s) && sigaction(s, NULL, &old) == 0 && old.sa_handler == SIG_DFL) pns_unkill_set(s, 1);
-    }
-}
-static void pns_unkill_disarm(void) {
-    for (int s = 1; s <= 64; s++) if (pns_unkill >> (s - 1) & 1) pns_disp(s, SIG_DFL);
-    pns_unkill = 0;
-}
-
 /* ---- fork */
 struct pns_fork { struct pns_task *t; int ns, first; };
 /* before host_fork(). newpid: CLONE_NEWPID. 0 or -errno */
@@ -421,8 +392,7 @@ static void pns_fork_child(struct pns_fork *f) {
     }
     pns_lock(); pns_adopt(f, (int) host_getpid()); pns_unlock();
     pns_me = f->ns; pns_mylevel = pns_tab->ns[f->ns].level; pns_kids = -1;
-    pns_unkill_disarm();                                   /* a child of init is an ordinary process */
-    if (f->first) { hs(HOP_prctl, 36 /*PR_SET_CHILD_SUBREAPER*/, 1, 0, 0, 0, 0); pns_unkill_arm(); }
+    if (f->first) hs(HOP_prctl, 36 /*PR_SET_CHILD_SUBREAPER*/, 1, 0, 0, 0, 0);
 }
 /* the parent: what fork() returns to the guest */
 static long pns_fork_parent(struct pns_fork *f, long pid) {
@@ -530,9 +500,11 @@ static void pns_reaped(int hpid, int *status) {
 }
 
 /* ---- the session namespace of `pemu login` (--pid-ns)
- * The first guest process becomes init (number 1) of a new namespace. The calling process stays outside it: it only waits, reaps
- * and forwards the monitor's signals. Host processes, it included, have no number there. */
-/* A host path below /proc/<pid> seen by the path walk: processes outside the namespace do not exist. */
+ * The calling process becomes init (number 1) of a new namespace and stays inside pemu: it only reaps orphans and forwards the
+ * monitor's signals. The guest command is its child, number 2. Host processes, the monitor included, have no number there. */
+static int pns_session_init_of(int h) { return pns_tab->ns[1].used && pns_tab->ns[1].init == h && pns_tab->ns[1].serial == 1; }   /* lock held */
+/* A host path below /proc/<pid> seen by the path walk: processes outside the namespace do not exist; what pemu's own init
+ * inherited from the host (environment, memory, descriptors, directories) stays closed. */
 static long pns_hide(const char *host) {
     if (!pns_mylevel || strncmp(host, "/proc/", 6)) return 0;
     const char *p = host + 6; long h = 0;
@@ -541,9 +513,16 @@ static long pns_hide(const char *host) {
     if (*p && *p != '/') return 0;
     pns_lock();
     struct pns_task *t = pns_find((int) h);
-    int seen = t && pns_nr_in(t, pns_me);
+    int seen = t && pns_nr_in(t, pns_me), init = pns_session_init_of((int) h);
     pns_unlock();
     if (!seen) return -ENOENT;
+    if (init && *p == '/') {
+        static const char *closed[] = { "environ", "mem", "fd", "fdinfo", "map_files", "maps", "root", "cwd", "exe", "task" };
+        for (unsigned i = 0; i < sizeof closed / sizeof *closed; i++) {
+            size_t n = strlen(closed[i]);
+            if (!strncmp(p + 1, closed[i], n) && (!p[1 + n] || p[1 + n] == '/')) return -EACCES;
+        }
+    }
     return 0;
 }
 static volatile int pns_init_first;
@@ -551,17 +530,24 @@ static void pns_init_fwd(int s, siginfo_t *si, void *uc) {     /* only the monit
     (void) uc;
     if (pns_init_first > 0 && si->si_pid == pns_session_init_parent) host_kill(pns_init_first, s);
 }
-/* Returns 0 only in the new guest process (number 1); the caller of this never leaves it. */
+/* Called by the first guest process. Returns 0 only in the new guest process (number 2); the caller of this stays behind as init. */
 static int pns_session(void) {
     if (!pns_dir[0]) { core_err("pemu: PID namespace: no session directory (set PEMU_TMPDIR, or use --host-pids)\n"); return -1; }
     long e = pns_map();
     if (e < 0) { core_err("pemu: PID namespace: %s (or use --host-pids)\n", strerror((int) -e)); return -1; }
     int self = (int) host_getpid();
     pns_session_init_parent = (int) getppid();
-    struct pns_fork f;                             /* the guest command is number 1; this process stays outside, as unshare(1) --fork does */
-    if ((e = pns_fork_prepare(&f, 1, NULL, 0)) < 0) { core_err("pemu: PID namespace: %s\n", strerror((int) -e)); return -1; }
+    pns_lock();
+    int ns = pns_new_ns(0);
+    struct pns_task *t = ns > 0 ? pns_reserve(ns, &e, NULL, 0) : NULL;
+    if (t) { t->htid = t->htgid = self; pns_tab->ns[ns].init = self; }
+    pns_unlock();
+    if (!t) { core_err("pemu: PID namespace: cannot create it\n"); return -1; }
+    pns_me = ns; pns_mylevel = 1; pns_kids = -1;
     hs(HOP_prctl, 36 /*PR_SET_CHILD_SUBREAPER*/, 1, 0, 0, 0, 0);
     int mine = (int) getpgrp(), tpg = 0, tty = hs(HOP_ioctl, 0, 0x540F /*TIOCGPGRP*/, (long) &tpg, 0, 0, 0) == 0 && tpg == mine, fst = 0;
+    struct pns_fork f;
+    if ((e = pns_fork_prepare(&f, 0, NULL, 0)) < 0) { core_err("pemu: PID namespace: %s\n", strerror((int) -e)); return -1; }
     pid_t g = host_fork();
     if (g < 0) { core_err("pemu: fork: %s\n", strerror(errno)); return -1; }
     if (g == 0) {
