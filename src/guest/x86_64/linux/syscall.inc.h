@@ -515,6 +515,7 @@ static long gsys_raw(CPU*c, int*noset) {
             if (s == SIGSEGV || s == SIGBUS || s == SIGILL || s == SIGFPE) { if (nw.handler > 1) sa.sa_sigaction = hsegv; sa.sa_flags |= SA_NODEFER; }
             if (s != SIGSYS && sigaction(s, &sa, NULL) < 0) return -errno;     /* SIGSYS stays with hsys() */
             gsa[s] = nw;
+            pns_unkill_set(s, nw.handler == 0);
         }
         if (a2) *(struct gsa*) a2 = old;
         return 0;
