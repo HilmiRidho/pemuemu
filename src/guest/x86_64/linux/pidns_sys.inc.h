@@ -189,8 +189,10 @@ static long pns_statfd(const char *path, int status, long hostflags) {
     return bytes_fd("pemu-procstat", out, o, hostflags);
 }
 /* /proc/<pid>/cmdline of another process: the host's is the command line of pemu (host paths, internal options); serve the guest's.
- * Every task is an image made by do_execve(): ... -0 ARGV0 PROGRAM ARGS (or a fork of one). */
+ * init is pemu's own; every other task is an image made by do_execve(): ... -0 ARGV0 PROGRAM ARGS (or a fork of one). */
 static long pns_cmdfd(int hpid, const char *path, long hostflags) {
+    pns_lock(); int init = pns_session_init_of(hpid); pns_unlock();
+    if (init) return bytes_fd("pemu-cmdline", "pemu-init", 10, hostflags);
     size_t cap = 1 << 17, len = 0; ssize_t r;
     int fd = host_open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return -errno;
     char *b = malloc(cap + 1); if (!b) { host_close(fd); return -ENOMEM; }
@@ -578,9 +580,9 @@ static long pns_inner(CPU*c, int*noset) {
     case 273: if (c->r[RSI] == 24) pns_robust_set(c->r[RDI]); break;
     case 99: r = gsys_raw(c, noset); if (r == 0) { u16 np = (u16) pns_count(NULL); guest_copy(1, (void*)(keep[0] + 80), &np, 2); } return r;
     case 128: r = gsys_raw(c, noset); if (r > 0 && keep[1]) pns_siginfo((void*) keep[1]); return r;
-    case 169: if ((u32) c->r[RDI] == 0xfee1deadu && pns_priv()) {
-            return pns_reboot((unsigned) c->r[RDX]);
-        }
+    case 169: if ((u32) c->r[RDI] == 0xfee1deadu && pns_priv()) {       /* the login session itself cannot be rebooted, as in a container without CAP_SYS_BOOT */
+            pns_lock(); int session = pns_session_init_of(pns_tab->ns[pns_me].init); pns_unlock();
+            return session ? -EPERM : pns_reboot((unsigned) c->r[RDX]); }
         break;
     case 165: if (!c->r[RDX] && (c->r[10] & (0x20000ULL | 0x40000ULL | 0x80000ULL | 0x100000ULL)) && !(c->r[10] & 4096 /*MS_BIND*/))     /* a propagation change (MS_PRIVATE ...): unshare(1) makes `/` private; nothing is shared */
                   return pns_priv() ? 0 : -EPERM;
