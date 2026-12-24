@@ -204,12 +204,16 @@ static int (*pns_proc_view)(const char *, char *, size_t);
 static int (*pns_wopen_view)(const char *, int);   /* os/linux/pidns.inc.h: (g, -1) = does `g` accept a write (ns_last_pid)?  (g, fd) = mark that fake file's fd as the one the write hook serves */
 static int pns_proc(const char *g, char *b, size_t sz) { return pns_proc_view ? pns_proc_view(g, b, sz) : -1; }
 static int sq_proc(const char *g, char *b, size_t sz);     /* loopdev.inc.h: /proc/filesystems; -1 = not it */
+static int cg_on;                                          /* cgroupfs.inc.h: the guest has a cgroup2 of its own, its root is cg_dir */
+static char cg_dir[PATH_MAX];
+static int cg_proc(const char *g, char *b, size_t sz);     /* cgroupfs.inc.h: /proc/<pid>/cgroup; -1 = not it */
 static int kuts_proc(const char *g, char *b, size_t sz);   /* kernel_release.inc.h: version / osrelease / hostname ... from the -k values; -1 = not one of them */
 static int fakeproc(const char *g, char *b, size_t sz) {
     { int mi; if (is_mounts(g, &mi)) return fakemounts(mi, b, sz); }
     { int k = kuts_proc(g, b, sz); if (k >= 0) return k; }
     { int k = pns_proc(g, b, sz); if (k >= 0) return k; }
     { int k = sq_proc(g, b, sz); if (k >= 0) return k; }
+    { int k = cg_proc(g, b, sz); if (k >= 0) return k; }
     struct timespec ts; double up = 0;
     if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0) up = (double) ts.tv_sec + ts.tv_nsec / 1e9;
     long ncpu = sysconf(_SC_NPROCESSORS_CONF); if (ncpu < 1) ncpu = 1;
@@ -217,6 +221,8 @@ static int fakeproc(const char *g, char *b, size_t sz) {
     if (!strcmp(g, "/proc/loadavg")) { double l[3] = { 0, 0, 0 }; struct sysinfo si; if (sysinfo(&si) == 0) for (int i = 0; i < 3; i++) l[i] = (double) si.loads[i] / 65536.0; /* getloadavg() is bionic API 29+ only */ return snprintf(b, sz, "%.2f %.2f %.2f 1/1 %d\n", l[0], l[1], l[2], (int) host_getpid()); }
     if (!strcmp(g, "/proc/version")) { struct utsname u; if (uname(&u)) strcpy(u.release, "6.1.0"); return snprintf(b, sz, "Linux version %s (pemu@localhost) (gcc) #1 SMP PREEMPT\n", u.release); }
     if (!strcmp(g, "/proc/sys/kernel/cap_last_cap")) return snprintf(b, sz, "40\n");
+    if (!strcmp(g, "/proc/sys/net/unix/max_dgram_qlen")) return snprintf(b, sz, "10\n");        /* net/unix/af_unix.c unix_net_init(): sysctl_max_dgram_qlen = 10 (systemd reads it) */
+    if (!strcmp(g, "/proc/sys/net/core/somaxconn")) return snprintf(b, sz, "4096\n");           /* SOMAXCONN of include/linux/socket.h */
     if (!strcmp(g, "/proc/sys/fs/inotify/max_user_instances") || !strcmp(g, "/proc/sys/fs/fanotify/max_user_groups")) return snprintf(b, sz, "128\n");
     if (!strcmp(g, "/proc/sys/fs/inotify/max_queued_events") || !strcmp(g, "/proc/sys/fs/fanotify/max_queued_events")) return snprintf(b, sz, "16384\n");
     if (!strcmp(g, "/proc/sys/fs/inotify/max_user_watches") || !strcmp(g, "/proc/sys/fs/fanotify/max_user_marks")) return snprintf(b, sz, "%lu\n", notify_watches());
@@ -238,6 +244,102 @@ static int fakeproc(const char *g, char *b, size_t sz) {
     }
     return -1;
 }
+#include <sys/epoll.h>
+/* ---- /proc/mounts and mountinfo can be polled: the kernel's mounts_poll() reports EPOLLERR | EPOLLPRI when the mount table changes (libmount's monitor, so systemd, adds
+ * the file to an epoll set), whereas a memfd cannot be added (EPERM).  An epoll_ctl of such a descriptor (the memfd is named "pemu-proc-mi") puts an eventfd that never
+ * signals in its place: it only keeps the registration in the host set.  The events themselves come from mi_epoll_wait() below, merged into the answer of epoll_wait. */
+struct mi_ep { int ep, fd, stand; uint32_t ev; uint64_t data; unsigned seen; };       /* ev, data: what the guest registered; seen: mi_event() at the last look */
+/* what changes when the mount table does (the kernel's ns->event): the edits of the session's shared table (every mount / umount of the guest is one: fuse.inc.h
+ * fuse_tab_edit, which adds 2 to gen) and of this process's bind table (bind.inc.h tab_begin / tab_end, 2 as well) */
+static unsigned mi_event(void) {
+    unsigned g = fuse_tab ? __atomic_load_n(&fuse_tab->gen, __ATOMIC_RELAXED) >> 1 : 0;
+    return g + (__atomic_load_n(&core_seq, __ATOMIC_RELAXED) >> 1);
+}
+static struct mi_ep mi_eps[64];
+static int mi_fd_is(int fd) {
+    char l[48], t[96]; snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(l, t, sizeof t - 1); if (n < 19) return 0; t[n] = 0;
+    return !strncmp(t, "/memfd:pemu-proc-mi", 19);
+}
+static struct mi_ep *mi_find(int ep, int fd) { for (int i = 0; i < 64; i++) if (mi_eps[i].stand > 0 && mi_eps[i].ep == ep && mi_eps[i].fd == fd) return &mi_eps[i]; return NULL; }
+/* 1: answered in *res (the call was about such a descriptor); op: 1 ADD, 2 DEL, 3 MOD */
+static int mi_epoll(long ep, long op, long fd, struct epoll_event *ev, long *res) {
+    core_lock();
+    struct mi_ep *e = mi_find((int) ep, (int) fd);
+    if (op == 1 && e) { host_close(e->stand); e->stand = 0; e = NULL; }                   /* the descriptor number was reused */
+    if (op == 1) {
+        core_unlock();
+        if (!mi_fd_is((int) fd)) return 0;
+        long st = hs(HOP_eventfd2, 0, 0x80000 /*EFD_CLOEXEC*/, 0, 0, 0, 0);
+        if (st < 0) { *res = st; return 1; }
+        long r = hs(HOP_epoll_ctl, ep, 1, st, (long) ev, 0, 0);
+        core_lock();
+        struct mi_ep *f = NULL; for (int i = 0; i < 64 && !f; i++) if (mi_eps[i].stand <= 0) f = &mi_eps[i];
+        if (r == 0 && f) { f->ep = (int) ep; f->fd = (int) fd; f->stand = (int) st; f->ev = ev ? ev->events : 0; f->data = ev ? ev->data.u64 : 0; f->seen = mi_event(); core_unlock(); *res = 0; return 1; }
+        core_unlock(); host_close((int) st); *res = r == 0 ? -ENOSPC : r; return 1;
+    }
+    if (!e) { core_unlock(); return 0; }
+    long st = e->stand;
+    if (op == 2) { *res = hs(HOP_epoll_ctl, ep, 2, st, 0, 0, 0); host_close((int) st); e->stand = 0; }       /* DEL */
+    else { *res = hs(HOP_epoll_ctl, ep, op, st, (long) ev, 0, 0); if (*res == 0 && ev) { e->ev = ev->events; e->data = ev->data.u64; } }       /* MOD */
+    core_unlock();
+    return 1;
+}
+#define MI_IN 0x1u                                    /* the epoll event bits (the guest's, as in <sys/epoll.h>) */
+#define MI_PRI 0x2u
+#define MI_OUT 0x4u
+#define MI_ERR 0x8u
+#define MI_HUP 0x10u
+#define MI_RDNORM 0x40u
+#define MI_ONESHOT (1u << 30)
+#define MI_ET (1u << 31)
+/* epoll_wait / epoll_pwait / epoll_pwait2 on a set that holds a mounts file.  What the kernel's mounts_poll() does for such a file: it is always readable (EPOLLIN |
+ * EPOLLRDNORM) and EPOLLERR | EPOLLPRI come once per change of the mount table, the poll that sees it taking the new value for the next one.  epoll hands out what
+ * was registered of that, plus EPOLLERR and EPOLLHUP; EPOLLET asks for the change only, EPOLLONESHOT disables the registration after one report.  The rest of
+ * the set is the host's: its epoll_wait is asked in slices of 10 ms, so a change made by another process (it edits the shared table) is seen within that time.
+ * out: the guest's packed events (12 bytes each).  -ENOTSUP: the set has no such file, and the caller asks the host as usual. */
+static long mi_epoll_wait(int ep, uint8_t *out, int max, int tmo_ms, long sm) {
+    int mine = 0;
+    core_lock(); for (int i = 0; i < 64; i++) if (mi_eps[i].stand > 0 && mi_eps[i].ep == ep) mine = 1; core_unlock();
+    if (!mine) return -ENOTSUP;
+    if (max <= 0 || max > 4096) return -EINVAL;
+    struct epoll_event *h = malloc(sizeof *h * (size_t) max);
+    if (!h) return -ENOMEM;
+    struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
+    long ret;
+    for (;;) {
+        int n = 0;
+        unsigned now = mi_event();
+        core_lock();
+        for (int i = 0; i < 64 && n < max; i++) {
+            struct mi_ep *e = &mi_eps[i];
+            if (e->stand <= 0 || e->ep != ep) continue;
+            uint32_t m = e->ev, res = 0; int changed = e->seen != now;
+            if (!(m & (MI_IN | MI_PRI | MI_RDNORM | MI_ERR | MI_HUP | MI_OUT)) && !changed) continue;        /* nothing registered: disabled by ONESHOT */
+            if (!(m & MI_ET)) res |= MI_IN | MI_RDNORM;                                          /* readable all the time */
+            if (changed) res |= MI_IN | MI_RDNORM | MI_ERR | MI_PRI;
+            e->seen = now;                                                                              /* the poll took the event */
+            uint32_t rep = res & (m | (changed ? MI_ERR | MI_HUP : 0));
+            if (!rep) continue;
+            *(uint32_t*) (out + 12 * n) = rep; memcpy(out + 12 * n + 4, &e->data, 8); n++;
+            if (m & MI_ONESHOT) e->ev = 0;
+        }
+        core_unlock();
+        struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1);
+        long el = (long) ((int64_t) (t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000);
+        long slice = 10;
+        if (n || tmo_ms == 0) slice = 0;
+        else if (tmo_ms > 0) { long left = tmo_ms - el; slice = left <= 0 ? 0 : left < 10 ? left : 10; }
+        long r = hs(HOP_epoll_pwait, ep, (long) h, max - n, slice, sm, 8);
+        if (r < 0 && !n) { ret = r; break; }
+        for (long i = 0; i < r; i++) { uint8_t *g = out + 12 * (n + i); *(uint32_t*) g = h[i].events; memcpy(g + 4, &h[i].data.u64, 8); }
+        if (r > 0) n += (int) r;
+        if (n) { ret = n; break; }
+        if (tmo_ms >= 0 && el >= tmo_ms) { ret = 0; break; }
+    }
+    free(h);
+    return ret;
+}
 /* memfd with the fake content; LONG_MIN = `g` is not a fake file */
 static long fakeproc_open(const char *g, long hf) {
     if (strncmp(g, "/proc/", 6)) return LONG_MIN;
@@ -246,7 +348,7 @@ static long fakeproc_open(const char *g, long hf) {
     int wr = (hf & (O_WRONLY | O_RDWR)) != 0;
     if (wr && oom_file(g) == 3) return -EACCES;                                   /* oom_score is read-only */
     if (wr && !oom_file(g) && !(pns_wopen_view && pns_wopen_view(g, -1))) return -EACCES;       /* every other fake file is read-only, but the two OOM adjustment files */
-    long fd = hs(HOP_memfd_create, (long) (wr ? "pemu-proc-w" : "pemu-proc"), ((hf & O_CLOEXEC) ? 1 : 0) | (wr ? 2 : 0), 0, 0, 0, 0);   /* 1 = MFD_CLOEXEC, 2 = MFD_ALLOW_SEALING */
+    long fd = hs(HOP_memfd_create, (long) (wr ? "pemu-proc-w" : is_mounts(g, NULL) ? "pemu-proc-mi" : "pemu-proc"), ((hf & O_CLOEXEC) ? 1 : 0) | (wr ? 2 : 0), 0, 0, 0, 0);   /* 1 = MFD_CLOEXEC, 2 = MFD_ALLOW_SEALING */
     if (fd < 0) return fd;
     if (host_write((int) fd, b, (size_t) n) != n || host_lseek((int) fd, 0, SEEK_SET) < 0) { host_close((int) fd); return -EIO; }
     if (wr && pns_wopen_view) pns_wopen_view(g, (int) fd);

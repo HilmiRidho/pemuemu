@@ -145,11 +145,11 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     case 82:  RET(call2at(HOP_renameat, AT_FDCWD, p0, 0, AT_FDCWD, p1, 0, 0));
     case 264: RET(call2at(HOP_renameat, (long) a0, p1, 0, (long) a2, (const char*) a3, 0, 0));
     case 316: RET(call2at(HOP_renameat2, (long) a0, p1, 0, (long) a2, (const char*) a3, 0, (long) a4));
-    case 83:  RET(core_callat(HOP_mkdirat, AT_FDCWD, p0, 0, (long) a1, 0, 0, 0));
-    case 258: RET(core_callat(HOP_mkdirat, (long) a0, p1, 0, (long) a2, 0, 0, 0));
-    case 84:  RET(core_callat(HOP_unlinkat, AT_FDCWD, p0, 0, AT_REMOVEDIR, 0, 0, 0));
+    case 83:  { long mr = core_callat(HOP_mkdirat, AT_FDCWD, p0, 0, (long) a1, 0, 0, 0); if (mr == 0 && cg_on) cg_after_mkdir(AT_FDCWD, p0); RET(mr); }        /* cgroupfs.inc.h */
+    case 258: { long mr = core_callat(HOP_mkdirat, (long) a0, p1, 0, (long) a2, 0, 0, 0); if (mr == 0 && cg_on) cg_after_mkdir((long) a0, p1); RET(mr); }
+    case 84:  { if (cg_on) { long pr = cg_pre_rmdir(AT_FDCWD, p0); if (pr < 0) RET(pr); } RET(core_callat(HOP_unlinkat, AT_FDCWD, p0, 0, AT_REMOVEDIR, 0, 0, 0)); }
     case 87:  RET(core_callat(HOP_unlinkat, AT_FDCWD, p0, 0, 0, 0, 0, 0));
-    case 263: RET(core_callat(HOP_unlinkat, (long) a0, p1, 0, (long) a2, 0, 0, 0));
+    case 263: { if (cg_on && (a2 & AT_REMOVEDIR)) { long pr = cg_pre_rmdir((long) a0, p1); if (pr < 0) RET(pr); } RET(core_callat(HOP_unlinkat, (long) a0, p1, 0, (long) a2, 0, 0, 0)); }
     case 86:  RET(call2at(HOP_linkat, AT_FDCWD, p0, 0, AT_FDCWD, p1, 0, 0));
     case 265: RET(call2at(HOP_linkat, (long) a0, p1, !!(a4 & 0x400), (long) a2, (const char*) a3, 0, (long) a4));
     case 88:  RET(core_symlinkat(p0, AT_FDCWD, p1));
@@ -164,8 +164,8 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     case 332: { struct own_ov ov = {0}; long r = callat_ov(HOP_statx, (long) a0, p1, !(a2 & 0x100), (long) a2, (long) a3, (long) a4, 0, &ov);
                 if (r == 0 && fakeroot) { u32 *b = (u32*) a4; b[5] = ov.valid ? ov.uid : PEMU_UID(b[5]); b[6] = ov.valid ? ov.gid : PEMU_GID(b[6]); }
                 RET(r); }
-    case 137: RET(pis_host_sf_fix(call1(HOP_statfs, p0, 1, (long) a1, 0, 0, 0, 0), (u8*) a1));      /* a host path on the image's own host file system reports the image's size */
-    case 138: RET(pis_host_sf_fix(hs(HOP_fstatfs, (long) a0, (long) a1, 0, 0, 0, 0), (u8*) a1));
+    case 137: RET(cg_sfg_fix(pis_host_sf_fix(call1(HOP_statfs, p0, 1, (long) a1, 0, 0, 0, 0), (u8*) a1), p0, (u8*) a1));      /* a host path on the image's own host file system reports the image's size */
+    case 138: RET(cg_fsf_fix(pis_host_sf_fix(hs(HOP_fstatfs, (long) a0, (long) a1, 0, 0, 0, 0), (u8*) a1), (long) a0, (u8*) a1));
 #ifdef HOP_setxattr
     case 188: case 189: { const char *xn; long e = fcap_xname(a1, &xn, 1, a2, a3); if (e) RET(e);      /* security.capability of a host file: PEMU_FCAP_XA (fake_cap.inc.h) */
                           RET(call1(n == 188 ? HOP_setxattr : HOP_lsetxattr, p0, n == 188, (long) xn, (long) a2, (long) a3, (long) a4, 0)); }
@@ -527,6 +527,7 @@ static long gsys_raw(CPU*c, int*noset) {
     case 15: g_sigreturn(c); *noset = 1; return 0;
     case 232: case 281: {                             /* epoll_wait / epoll_pwait: guest events are packed (12 bytes) */
         int max = (int) a2; if (max <= 0 || max > 4096) return -EINVAL;
+        { long mr = mi_epoll_wait((int) a0, (uint8_t*) a1, max, (int) a3, n == 281 ? (long) a4 : 0); if (mr != -ENOTSUP) return mr; }      /* a set with /proc/mounts or mountinfo in it (fake_proc.inc.h) */
         struct epoll_event*ev = malloc(sizeof *ev * (size_t) max);
         if (!ev) return -ENOMEM;
         r = hs(HOP_epoll_pwait, (long) a0, (long) ev, max, (long) a3, n == 281 ? (long) a4 : 0, 8);
@@ -536,6 +537,10 @@ static long gsys_raw(CPU*c, int*noset) {
 #ifdef HOP_epoll_pwait2
     case 441: {                                       /* epoll_pwait2: as epoll_pwait, with a timespec timeout (NULL = for ever); the events are converted too (the aarch64 host struct is not packed) */
         int max = (int) a2; if (max <= 0 || max > 4096) return -EINVAL;
+        { const struct { int64_t s, ns; } *t = (const void*) a3; int tmo = -1;                                                              /* a set with a mounts file in it (fake_proc.inc.h) */
+          if (t && (t->s < 0 || t->ns < 0 || t->ns >= 1000000000LL)) return -EINVAL;
+          if (t) tmo = t->s > 2000000 ? 2000000000 : (int) ((t->s * 1000000000LL + t->ns + 999999) / 1000000);
+          long mr = mi_epoll_wait((int) a0, (uint8_t*) a1, max, tmo, (long) a4); if (mr != -ENOTSUP) return mr; }
         struct epoll_event*ev = malloc(sizeof *ev * (size_t) max);
         if (!ev) return -ENOMEM;
         r = hs(HOP_epoll_pwait2, (long) a0, (long) ev, max, (long) a3, (long) a4, (long) a5);
@@ -547,6 +552,7 @@ static long gsys_raw(CPU*c, int*noset) {
     case 233: {                                       /* epoll_ctl: the x86_64 guest struct is packed (events@0, data@4, 12 bytes); the aarch64 host struct is not (data@8) */
         struct epoll_event ev, *p = NULL;
         if (a3) { memset(&ev, 0, sizeof ev); ev.events = *(u32u*) a3; ev.data.u64 = *(u64u*)(a3 + 4); p = &ev; }
+        { long mr; if (a1 <= 3 && mi_epoll((long) a0, (long) a1, (long) a2, p, &mr)) return mr; }                 /* /proc/mounts, mountinfo: pollable (fake_proc.inc.h) */
         return hs(HOP_epoll_ctl, (long) a0, (long) a1, (long) a2, (long) p, 0, 0); }
     case 284: return hs(HOP_eventfd2, (long) a0, 0, 0, 0, 0, 0);
     case 56: return clone_common(c, 1, a0 & 0xffffffffULL, a1, a2, a3, a4, 0, noset, NULL, 0);                                      /* clone */

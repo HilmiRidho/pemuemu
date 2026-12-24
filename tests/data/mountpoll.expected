@@ -1,0 +1,16 @@
+open=1
+add PRI=0
+add IN=0
+add PRI|ET=0
+quiet: n=0 events=0 data=0
+level IN is always ready: n=1 events=1 data=85
+ET with no change: n=0 events=0 data=0
+mount=0
+after mount: n=1 events=10 data=4660
+taken: nothing again: n=0 events=0 data=0
+ET after the change: n=1 events=10 data=102
+the child mounts, the parent waits: n=1 events=10 data=4660
+child status=0
+umount=0
+after umount: n=1 events=10 data=4660
+once: n=0 events=0 data=0

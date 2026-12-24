@@ -8,7 +8,12 @@ static int is_guest_elf(const char*p) {                  /* an ELF file of this 
     if (n != 20 || memcmp(h, "\177ELF", 4)) return 0;
     return (h[4] == PEMU_ELF_CLASS && *(u16*)(h + 18) == PEMU_ELF_MACHINE) || (h[4] == ELFCLASS32 && *(u16*)(h + 18) == PEMU_ELF_MACHINE32);
 }
+static long do_execveat(int dirfd, const char*path, char**argv, char**envp, long flags);
 static long do_execve(const char*path, char**argv, char**envp) {
+    if (img_on && path) {                                  /* execve("/proc/self/fd/N") of an fd of the image: what fexecve(N) does (systemd starts its units that way) */
+        int pf = exec_fdpath(path); struct vfs_rec prc;
+        if (pf >= 0 && vfs_rec(pf, &prc)) return do_execveat(pf, "", argv, envp, 0x1000);
+    }
     char host[PEMU_HP], gprog[PATH_MAX]; char**av = argv; const char*hp = path, *gp = path;
     int xfd = -1;                                          /* fd of a file the new image cannot open by name (memfd, deleted file) */
     if (core_on) {                                         /* guest path -> host file, #! scripts expanded */

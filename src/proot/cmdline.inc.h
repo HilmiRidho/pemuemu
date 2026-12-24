@@ -103,6 +103,10 @@ static int core_opt(int argc, char **argv, int *a) {
         fdv = strtol(argv[++*a], &e, 10); if (*e || fdv < 3 || fdv > (1 << 20)) return -1;
         sc_fd = (int) fdv; return 1;
     }
+    if (!strcmp(o, "--cgroup-dir")) {                            /* hidden: the cgroup2 tree of the session (cgroupfs.inc.h) */
+        if (*a + 1 >= argc || strlen(argv[*a + 1]) >= sizeof cg_dir) return -1;
+        snprintf(cg_dir, sizeof cg_dir, "%s", argv[++*a]); cg_on = 1; return 1;
+    }
     if (!strcmp(o, "--reexec")) { core_reexec = 1; return 1; }
     if (!strcmp(o, "--top")) { core_wait = 1; return 1; }
     if (!strcmp(o, "--pid-ns")) { core_pidns = 1; return 1; }
@@ -216,6 +220,7 @@ static int core_finish(void) {
         if (!shm_host && shm_make(sd, sizeof sd) == 0) add_bind(sd, "/dev/shm");                /* a /dev/shm of this session only (shm.inc.h) */
         else if (access("/dev/shm", F_OK) != 0) { char t[PEMU_HP]; snprintf(t, sizeof t, "%s/tmp", core_root); host_mkdir(t, 01777); add_bind(t, "/dev/shm"); }       /* (with an image: the tmp dir of the run directory) */
     }
+    if (!nodefb && !core_reexec) { long ce = cg_session(); if (ce < 0) core_note(PEMU_WARNING, "no private cgroup2 for the guest: %s", strerror((int) -ce)); }
     /* the other bindings: shallower guest paths first so deeper ones can be canonicalised through them; the command-line
      * order is kept otherwise (two bindings of one guest path: the last wins) */
     int ord[PEMU_MAXB * 2], no = 0;

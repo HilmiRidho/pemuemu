@@ -1,45 +1,46 @@
-/* `pemu login`: the command is the init of its PID namespace, with the kernel's rules for it (tests/integration/pidns_login.sh). */
+/* pid1_guest.c - what systemd as PID 1 needs of the kernel, in an image rootfs: the reopen of an O_PATH descriptor through /proc/self/fd, a FIFO of the image, epoll on
+ * /proc/self/mountinfo, execve of /proc/self/fd/N, the file system type of a tmpfs, a mount that is listed, a cgroup2 of the guest's own (PEMU_FAKE_CGROUP=1).
+ * Prints "name: ok" or "name: FAIL ..." per check. */
 #define _GNU_SOURCE
-#include <signal.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
-#include <sys/reboot.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include <time.h>
-static int bad;
-#define CHECK(n, c) do { if (!(c)) { printf("FAIL %s\n", n); bad = 1; } } while (0)
-static volatile int got;
-static void on(int s) { got = s; }
-static int sig_of(pid_t p) { int st = 0; waitpid(p, &st, 0); return WIFSIGNALED(st) ? WTERMSIG(st) : 0; }
-static int child_dies(int sig) { pid_t c = fork(); if (!c) { raise(sig); _exit(0); } return sig_of(c) == sig; }
-int main(int argc, char **argv) {
-    CHECK("pid 1", getpid() == 1 && getppid() == 0);
-    if (argc > 1 && !strcmp(argv[1], "reboot")) { reboot(RB_AUTOBOOT); return 1; }   /* ends the session: init "dies" of SIGHUP */
-    if (argc > 1 && !strcmp(argv[1], "wait")) {                             /* a SIGTERM from the host arrives meanwhile: dropped, no EINTR */
-        puts("up"); fflush(stdout);
-        struct timespec t = {4, 0}; return nanosleep(&t, 0) == 0 ? 9 : 8;
-    }
-    struct stat a, b;                                                        /* systemd: "am I in a chroot?" */
-    CHECK("/proc/1/root is /", stat("/", &a) == 0 && stat("/proc/1/root", &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino);
-    CHECK("container=", getenv("container") && !strcmp(getenv("container"), "pemu"));
-    kill(1, SIGTERM); raise(SIGINT); raise(SIGHUP); kill(1, SIGKILL);       /* all dropped */
-    CHECK("child of init dies by SIGTERM", child_dies(SIGTERM));
-    if (argc > 1) { if (!bad) puts("pid1: ok"); return bad; }               /* after execve */
-    signal(SIGUSR1, on); raise(SIGUSR1); CHECK("handler runs", got == SIGUSR1);
-    signal(SIGUSR1, SIG_DFL); raise(SIGUSR1);                              /* dropped again */
-    CHECK("child after handler reset", child_dies(SIGUSR1));
-    int p[2]; CHECK("pipe", pipe(p) == 0);
-    pid_t m = fork();
-    if (!m) {                                                               /* orphan: re-parents to 1 */
-        if (!fork()) { struct timespec t = {0, 200000000}; nanosleep(&t, 0); pid_t pp = getppid(); write(p[1], &pp, sizeof pp); _exit(0); }
-        _exit(0);
-    }
-    pid_t pp = -1; waitpid(m, 0, 0);
-    CHECK("orphan re-parented", read(p[0], &pp, sizeof pp) == sizeof pp && pp == 1);
-    CHECK("orphan reaped by init", wait(0) > 0);
-    execl("/proc/self/exe", argv[0], "again", (char *) 0);
-    puts("FAIL execve"); return 1;
+static void ok(const char *n, int c, int e) { if (c) printf("%s: ok\n", n); else printf("%s: FAIL (errno %d)\n", n, e); }
+static int has(const char *file, const char *needle) { FILE *f = fopen(file, "r"); char l[512]; int r = 0; if (!f) return 0; while (fgets(l, sizeof l, f)) if (strstr(l, needle)) r = 1; fclose(f); return r; }
+int main(void) {
+    char p[64], b[16]; struct statfs sf; struct stat st;
+    int o = open("/etc/hostname", O_PATH | O_CLOEXEC); snprintf(p, sizeof p, "/proc/self/fd/%d", o);
+    int f = open(p, O_RDONLY | O_CLOEXEC); ok("reopen an O_PATH fd through /proc/self/fd, and read it", f >= 0 && read(f, b, sizeof b) >= 0, errno);
+    unlink("/run/ff"); mkfifo("/run/ff", 0600);
+    int ff = open("/run/ff", O_RDWR | O_CLOEXEC | O_NONBLOCK); ok("open a FIFO of the image O_RDWR|O_NONBLOCK", ff >= 0, errno);
+    int w = open("/run/ff", O_WRONLY | O_NONBLOCK); ok("a FIFO with a reader opens for writing", w >= 0, errno); close(w); close(ff);
+    errno = 0; w = open("/run/ff", O_WRONLY | O_NONBLOCK); ok("a FIFO without a reader: ENXIO", w < 0 && errno == ENXIO, errno);
+    int ep = epoll_create1(EPOLL_CLOEXEC); struct epoll_event ev = { EPOLLPRI | EPOLLERR, { 0 } };
+    int mi = open("/proc/self/mountinfo", O_RDONLY); ok("epoll_ctl ADD /proc/self/mountinfo", epoll_ctl(ep, EPOLL_CTL_ADD, mi, &ev) == 0, errno);
+    ok("epoll_ctl DEL it", epoll_ctl(ep, EPOLL_CTL_DEL, mi, NULL) == 0, errno);
+    errno = 0; int rf = open("/etc/hostname", O_RDONLY); ok("a regular file is still EPERM for epoll", epoll_ctl(ep, EPOLL_CTL_ADD, rf, &ev) < 0 && errno == EPERM, errno);
+    pid_t c = fork(); if (c == 0) { char *av[] = { "true", NULL }, *ev2[] = { NULL }; int t = open("/usr/bin/true", O_PATH | O_CLOEXEC); char q[64]; snprintf(q, sizeof q, "/proc/self/fd/%d", t); execve(q, av, ev2); _exit(99); }
+    int s; waitpid(c, &s, 0); ok("execve(/proc/self/fd/N) of a file of the image", WIFEXITED(s) && WEXITSTATUS(s) == 0, 0);
+    mkdir("/mnt/t", 0755); ok("mount tmpfs", mount("tmpfs", "/mnt/t", "tmpfs", 0, "") == 0, errno);
+    ok("statfs of a tmpfs says TMPFS_MAGIC", statfs("/mnt/t", &sf) == 0 && sf.f_type == 0x01021994, errno);
+    mkdir("/dev/hugepages", 0755); ok("mount hugetlbfs", mount("hugetlbfs", "/dev/hugepages", "hugetlbfs", 0, "") == 0, errno);
+    ok("the hugetlbfs mount is in mountinfo", has("/proc/self/mountinfo", " /dev/hugepages "), 0);
+    ok("/proc/self/cgroup is the root of the guest's namespace", has("/proc/self/cgroup", "0::/"), 0);
+    ok("/sys/fs/cgroup is cgroup2", statfs("/sys/fs/cgroup", &sf) == 0 && sf.f_type == 0x63677270, errno);
+    ok("mkdir a cgroup", mkdir("/sys/fs/cgroup/init.scope", 0755) == 0, errno);
+    ok("it has cgroup.procs and cgroup.events", stat("/sys/fs/cgroup/init.scope/cgroup.procs", &st) == 0 && has("/sys/fs/cgroup/init.scope/cgroup.events", "populated 0"), errno);
+    int cp = open("/sys/fs/cgroup/init.scope/cgroup.procs", O_WRONLY); ok("a process is moved into it (write to cgroup.procs)", cp >= 0 && write(cp, "0\n", 2) == 2, errno);
+    mkdir("/sys/fs/cgroup/init.scope/c", 0755); errno = 0; ok("rmdir of a cgroup with a child is EBUSY", rmdir("/sys/fs/cgroup/init.scope") < 0 && errno == EBUSY, errno);
+    ok("rmdir the child, then the cgroup", rmdir("/sys/fs/cgroup/init.scope/c") == 0 && rmdir("/sys/fs/cgroup/init.scope") == 0, errno);
+    return 0;
 }

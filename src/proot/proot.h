@@ -73,11 +73,16 @@ static void wm_stat(uint32_t ino);
 #define PV_WM_WROTE(ino, off, buf, n) wm_wrote(ino, off, buf, n)
 #define PV_WM_RESIZE(ino, size) wm_resize(ino, size)
 #define PV_WM_STAT(ino) wm_stat(ino)
+static long vfs_fifo_open(uint32_t ino, long flags);            /* image_fifo.inc.h */
+static void vfs_fifo_drop(uint32_t ino);
+#define PV_FIFO_OPEN(ino, flags) vfs_fifo_open(ino, flags)
+#define PV_FIFO_DROP(ino) vfs_fifo_drop(ino)
 #include "image_vfs.inc.h"
 #include "log.inc.h"
 #include "fake_owner.inc.h"
 #include "bind.inc.h"
-#include "fuse.inc.h"          /* FUSE, kernel side: /dev/fuse, mount("fuse"), lazily filled cache directories (AppImage) */
+#include "fuse.inc.h"         /* FUSE, kernel side: /dev/fuse, mount("fuse"), lazily filled cache directories (AppImage) */
+#include "image_fifo.inc.h"   /* a FIFO of the image as a host FIFO (image_vfs.inc.h calls it through PV_FIFO_OPEN) */
 #include "image_rootfs.inc.h"       /* image rootfs: path walk through the image, session lock, mount points */
 #include "image_notify.inc.h"       /* inotify for the image rootfs: watch table, instances (sockets), events (needs image_vfs and image_rootfs) */
 #include "image_wmap.inc.h"         /* writable MAP_SHARED of an image file: a shared map file, written back to the image (needs image_vfs and image_rootfs) */
@@ -98,7 +103,8 @@ static void wm_stat(uint32_t ino);
 #include "sysv_ipc.inc.h"       /* System V semaphores and message queues in the same session table */
 #include "exec.inc.h"
 #include "../lib/squashfs.inc.h"      /* SquashFS 4.0 reader: unpacks a snap into a host directory (needs decompress.inc.h and the image glue) */
-#include "loopdev.inc.h"        /* snapd's kernel side: /dev/loop*, mount squashfs / tmpfs, /proc/filesystems (needs fuse.inc.h, squashfs.inc.h) */
+#include "loopdev.inc.h"
+#include "cgroupfs.inc.h"        /* snapd's kernel side: /dev/loop*, mount squashfs / tmpfs, /proc/filesystems (needs fuse.inc.h, squashfs.inc.h) */
 #include "mount.inc.h"
 #include "fake_cap.inc.h"          /* virtual capabilities of a fake identity */
 #include "fake_id.inc.h"

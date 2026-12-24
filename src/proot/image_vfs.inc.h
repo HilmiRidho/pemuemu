@@ -265,6 +265,13 @@ static long vfs_fdpath(long fd, char *out, size_t sz) {
 /* ---- open.  flags: the host's O_* values.  Returns a new fd (the placeholder) or -errno. */
 /* the file's content or owner changed: its capabilities go (the kernel's ATTR_KILL_PRIV) */
 static void vfs_killpriv(uint32_t ino) { if (img_xget(ino, "security.capability", NULL, 0) > 0) (void) img_xremove(ino, "security.capability"); }
+/* ---- a FIFO of the image has no host object of its own here: the proot layer opens it as a host FIFO (image_fifo.inc.h).  Without that layer (the unit tests): ENXIO as before. */
+#ifndef PV_FIFO_OPEN
+#define PV_FIFO_OPEN(ino, flags) (-ENXIO)
+#endif
+#ifndef PV_FIFO_DROP
+#define PV_FIFO_DROP(ino) ((void) 0)
+#endif
 static long vfs_open(uint32_t base, const char *path, long flags, uint32_t mode, uint32_t uid, uint32_t gid) {
     uint32_t dir, ino, isd = 0; char nm[256]; size_t nl; long r;
     int follow = !(flags & PV_ONOFOLLOW);
@@ -304,12 +311,34 @@ static long vfs_open(uint32_t base, const char *path, long flags, uint32_t mode,
         if (!(flags & PV_OPATH)) { unsigned acc = (flags & PV_OACC) == O_WRONLY ? 2u : (flags & PV_OACC) == O_RDWR ? 6u : 4u;
                                    if (flags & PV_OTRUNC) acc |= 2u;
                                    if ((r = vfs_perm(ino, acc)) < 0) return r; }
-        if (!S_ISDIR(st.mode) && !S_ISREG(st.mode) && !(flags & PV_OPATH)) return -ENXIO;                  /* device nodes, fifos, sockets: /dev comes from the host */
+        if (S_ISFIFO(st.mode) && !(flags & PV_OPATH)) return PV_FIFO_OPEN(ino, flags);                    /* a FIFO: a host FIFO of its own, above */
+        if (!S_ISDIR(st.mode) && !S_ISREG(st.mode) && !(flags & PV_OPATH)) return -ENXIO;                  /* device nodes, sockets: /dev comes from the host */
         if ((flags & PV_OTRUNC) && S_ISREG(st.mode) && (flags & PV_OACC) != 0 && !(flags & PV_OPATH)) { if ((r = img_truncate(ino, 0)) < 0) return r; vfs_killpriv(ino); PV_WM_RESIZE(ino, 0); PV_NOTIFY(PVN_MODIFY, dir, nm, nl, ino, 0); }
     }
     long fd = vfs_mkfd(ino, (uint32_t) flags, path);
     if (fd >= 0 && !(flags & PV_OPATH)) PV_NOTIFY(PVN_OPEN | isd, nl ? dir : 0, nm, nl, ino, 0);        /* IN_OPEN (after IN_CREATE, as the kernel); O_PATH opens send none */
     return fd;
+}
+
+/* open("/proc/self/fd/N") of an image fd (fd_reopen() of systemd, every reopen of an O_PATH descriptor): a new open file description of the same inode, with the new flags */
+static long vfs_reopen(long fd, long flags) {
+    struct vfs_rec rc; if (!vfs_rec(fd, &rc)) return -EBADF;
+    struct img_st st; long r = img_stat(rc.ino, &st); if (r < 0) return r;
+    if (flags & PV_OPATH) return vfs_mkfd(rc.ino, (uint32_t) flags, NULL);
+    if (S_ISLNK(st.mode)) return -ELOOP;
+    if ((flags & PV_ODIR) && !S_ISDIR(st.mode)) return -ENOTDIR;
+    if (S_ISDIR(st.mode) && (flags & PV_OACC) != 0) return -EISDIR;
+    if (S_ISREG(st.mode) && (st.iflags & 0x30)) {                                                       /* chattr +i / +a */
+        int wr = (flags & PV_OACC) != O_RDONLY || (flags & PV_OTRUNC);
+        if (wr && ((st.iflags & 0x10) || !(flags & PV_OAPPEND) || (flags & PV_OTRUNC))) return -EPERM;
+    }
+    unsigned acc = (flags & PV_OACC) == O_WRONLY ? 2u : (flags & PV_OACC) == O_RDWR ? 6u : 4u;
+    if (flags & PV_OTRUNC) acc |= 2u;
+    if ((r = vfs_perm(rc.ino, acc)) < 0) return r;
+    if (S_ISFIFO(st.mode)) return PV_FIFO_OPEN(rc.ino, flags);
+    if (!S_ISDIR(st.mode) && !S_ISREG(st.mode)) return -ENXIO;
+    if ((flags & PV_OTRUNC) && S_ISREG(st.mode) && (flags & PV_OACC) != 0) { if ((r = img_truncate(rc.ino, 0)) < 0) return r; vfs_killpriv(rc.ino); PV_WM_RESIZE(rc.ino, 0); }
+    return vfs_mkfd(rc.ino, (uint32_t) flags, NULL);
 }
 
 /* ---- read / write.  off < 0: at the file position (which then moves). */
@@ -434,7 +463,7 @@ static long vfs_mknod(uint32_t base, const char *path, uint32_t mode, uint64_t d
     long um = hs(HOP_umask, 0, 0, 0, 0, 0, 0); hs(HOP_umask, um, 0, 0, 0, 0, 0);
     uint64_t rd = (((dev >> 8) & 0xfff) | ((dev >> 32) & ~0xfffULL)) << 32 | ((dev & 0xff) | ((dev >> 12) & ~0xffULL));       /* glibc dev_t -> major << 32 | minor */
     uint32_t nino = 0; r = img_create(dir, nm, nl, t | (mode & 07777 & ~(uint32_t) um), uid, gid, rd, NULL, &nino);
-    if (r == 0) { vfs_acl_init(dir, nino, mode & 07777); PV_NOTIFY(PVN_CREATE, dir, nm, nl, 0, 0); }
+    if (r == 0) { vfs_acl_init(dir, nino, mode & 07777); PV_NOTIFY(PVN_CREATE, dir, nm, nl, 0, 0); if (t == S_IFIFO) PV_FIFO_DROP(nino); }       /* the inode number may have been a FIFO before */
     return r;
 }
 static long vfs_symlink(const char *target, uint32_t base, const char *path, uint32_t uid, uint32_t gid) {

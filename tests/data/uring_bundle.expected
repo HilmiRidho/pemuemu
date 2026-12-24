@@ -1,0 +1,35 @@
+setup=0
+feature bundle=1
+connect=0
+ring 1=0
+recv bundle len 10=1
+recv 10: res=10 flags=1
+buf0="ABCD"
+buf1="EFGH"
+buf2="IJ.."
+recv bundle len 0=1
+recv 0: res=6 flags=196609
+buf3="KLMN"
+buf0="OP.."
+recv, no group=1
+recv nogroup: res=-105 flags=0
+ring 2=0
+send bundle len 6=1
+send 1: res=6 flags=655363
+send 2: res=6 flags=720899
+send 3: res=4 flags=786433
+send 4: none
+peer read=16
+peer="hello bundlesend"
+send bundle=1
+send all: res=17 flags=655361
+send more: none
+peer read=17
+peer="hello bundle send"
+ring 3=0
+send select=1
+send one: res=3 flags=1310721
+peer read=3
+peer="xyz"
+sendmsg bundle=1
+sendmsg: res=-22 flags=0

@@ -17,12 +17,12 @@
  *     thread (both in uring_async.inc.h).
  *   - Links (IO_LINK / IO_HARDLINK), IO_DRAIN, CQE_SKIP_SUCCESS, LINK_TIMEOUT, multishot accept / recv / read / poll / timeout, ASYNC_CANCEL, timeouts with a completion
  *     count, provided buffers (legacy and ring), registered files and buffers, direct descriptors (file_index), eventfd, personalities, restrictions, probe,
- *     registered ring fds, NAPI registration (the settings and the static ids are kept and answered; no busy polling happens), EXT_ARG waits, SQE128 / CQE32, SQE_MIXED (NOP128 and URING_CMD128 take two entries), CQE_MIXED (a 32-byte CQE takes two slots, a filler CQE before the wrap), SQ_REWIND, MEM_REGION (registered wait arguments, IORING_ENTER_EXT_ARG_REG), RW_ATTR (the PI attribute is validated; no file here has integrity metadata, so it answers EINVAL like a plain file), NO_MMAP, REGISTERED_FD_ONLY (with NO_MMAP: setup returns a registered ring index, no fd), R_DISABLED, CQ overflow list (IORING_FEAT_NODROP) are implemented, as are SQPOLL, URING_CMD
+ *     registered ring fds, NAPI registration (the settings and the static ids are kept and answered; no busy polling happens), EXT_ARG waits, SQE128 / CQE32, SQE_MIXED (NOP128 and URING_CMD128 take two entries), CQE_MIXED (a 32-byte CQE takes two slots, a filler CQE before the wrap), SQ_REWIND, RECVSEND_BUNDLE (several provided buffers in one send / recv, the append-retry of recv, a CQE per send bundle; SEND with IOSQE_BUFFER_SELECT), MEM_REGION (registered wait arguments, IORING_ENTER_EXT_ARG_REG), RW_ATTR (the PI attribute is validated; no file here has integrity metadata, so it answers EINVAL like a plain file), NO_MMAP, REGISTERED_FD_ONLY (with NO_MMAP: setup returns a registered ring index, no fd), R_DISABLED, CQ overflow list (IORING_FEAT_NODROP) are implemented, as are SQPOLL, URING_CMD
  *     on sockets, WAITID, FUTEX_WAIT / WAKE / WAITV, per-ring BPF filters and ring resizing (the last four in uring_ext.inc.h).
  *
  * Not implemented (answered like a kernel without the feature, and left out of IORING_REGISTER_PROBE so a program falls back):
  *   - zero-copy receive (RECV_ZC, zcrx: it takes a hardware receive queue of a network card), URING_CMD on files other than sockets (NVMe passthrough) and
- *     SOCKET_URING_OP_TX_TIMESTAMP, RECVSEND_BUNDLE (IORING_FEAT bit 14: several provided buffers in one send / recv),
+ *     SOCKET_URING_OP_TX_TIMESTAMP,
  *     task-wide (fd -1) restrictions and BPF filters, a BPF payload for CONNECT.
  *   - Polling the ring fd with poll / epoll (a memfd is always readable).  After fork() the child keeps the ring but not the requests in flight; registered
  *     resources are per process.  A process that only received the ring fd (SCM_RIGHTS) can map the rings, not enter them.
@@ -81,12 +81,13 @@
 #define UR_FEAT_LINKED_FILE (1u << 12)
 #define UR_FEAT_REG_REG_RING (1u << 13)
 #define UR_FEAT_MIN_TIMEOUT (1u << 15)
+#define UR_FEAT_RECVSEND_BUNDLE (1u << 14)
 #define UR_FEAT_RW_ATTR (1u << 16)
 #define UR_FEAT_NO_IOWAIT (1u << 17)
-/* IORING_FEAT_* this emulation reports: setup, and IORING_REGISTER_QUERY.  Not implemented: RECVSEND_BUNDLE (bit 14) */
+/* IORING_FEAT_* this emulation reports: setup, and IORING_REGISTER_QUERY */
 #define UR_FEATURES (UR_FEAT_SINGLE_MMAP | UR_FEAT_NODROP | UR_FEAT_SUBMIT_STABLE | UR_FEAT_RW_CUR_POS | UR_FEAT_CUR_PERSONALITY | UR_FEAT_FAST_POLL | UR_FEAT_POLL_32BITS \
              | UR_FEAT_SQPOLL_NONFIXED | UR_FEAT_EXT_ARG | UR_FEAT_NATIVE_WORKERS | UR_FEAT_RSRC_TAGS | UR_FEAT_CQE_SKIP | UR_FEAT_LINKED_FILE | UR_FEAT_REG_REG_RING \
-             | UR_FEAT_MIN_TIMEOUT | UR_FEAT_RW_ATTR | UR_FEAT_NO_IOWAIT)
+             | UR_FEAT_MIN_TIMEOUT | UR_FEAT_RECVSEND_BUNDLE | UR_FEAT_RW_ATTR | UR_FEAT_NO_IOWAIT)
 
 #define UR_ENTER_GETEVENTS (1u << 0)
 #define UR_ENTER_SQ_WAKEUP (1u << 1)
@@ -201,6 +202,8 @@
 #define UR_OP_NOP128 63
 #define UR_OP_URING_CMD128 64
 #define UR_OP_LAST 65
+#define UR_RECV_MULTISHOT (1u << 1)                   /* IORING_RECV_MULTISHOT / IORING_RECVSEND_BUNDLE (sqe->ioprio of the send / recv ops) */
+#define UR_RECVSEND_BUNDLE (1u << 4)
 #define UR_ACCEPT_MULTISHOT (1u << 0)                 /* IORING_ACCEPT_* (sqe->ioprio) */
 #define UR_ACCEPT_DONTWAIT (1u << 1)
 #define UR_ACCEPT_POLL_FIRST (1u << 2)
@@ -308,6 +311,7 @@ struct ur_req {
     u32 svc;                                          /* POLL_ADD multishot: the io_uring_enter generation that last posted for it */
     struct ur_job *job;                               /* URS_WORK: the worker (uring_async.inc.h) */
     u64 how[8];                                       /* OPENAT2: struct open_how as it was at submission (ur_prep_how) */
+    u64 blim; u32 bdone; u8 bpol;                     /* RECVSEND_BUNDLE send: bytes wanted by the next bundle, bytes of the current one already sent, it had to wait (then it ends after this bundle) */
     u8 big;                                           /* its CQE is a 32-byte one (NOP with CQE32): IORING_CQE_F_32 on a CQE_MIXED ring */
     u64 cx1, cx2;                                     /* NOP with IORING_NOP_CQE32: the two extra words of the 32-byte CQE */
     u8 sqe[128];
@@ -581,6 +585,72 @@ static void ur_buf_used(struct ur *r, u16 bgid, long n, u32 *fl) {
     u32 l = *(u32*) (e + 8), t = (u64) n < l ? (u32) n : l; l -= t;
     if (l || !t) { *(u64*) e += t; *(u32*) (e + 8) = l; *fl |= UR_CQE_F_BUF_MORE; }
     else { *(u32*) (e + 8) = 0; g->head++; }
+}
+/* IORING_RECVSEND_BUNDLE: several buffers of a ring (or the first of a PROVIDE_BUFFERS list) for one send / recv, as an iovec (io_ring_buffers_peek: at most
+ * what max_len needs, never more than 256, a buffer that would only be partly used ends it unless it is the first).  Nothing is taken: ur_buf_commit takes what
+ * the transfer used.  max_len 0 asks for one buffer.  ->empty: the ring has nothing left behind these (REQ_F_BL_EMPTY). */
+struct ur_iov { u64 base, len; };
+#define UR_PEEK_MAX 256
+struct ur_pk { struct ur_iov iov[UR_PEEK_MAX]; u32 n; u64 out; u16 bid; int empty; };
+static int ur_buf_peek(struct ur *r, u16 bgid, u64 max_len, struct ur_pk *pk) {
+    struct ur_bg *g = ur_bg_find(r, bgid, 0);
+    pk->n = 0; pk->out = 0; pk->empty = 0; pk->bid = 0;
+    if (!g) return -ENOBUFS;
+    if (max_len > 0x7ffff000ULL) max_len = 0x7ffff000ULL;                        /* MAX_RW_COUNT */
+    if (!g->ring) {                                                              /* a PROVIDE_BUFFERS list gives one buffer */
+        if (!g->n) return -ENOBUFS;
+        u64 l = g->pb[0].len; if (max_len && max_len < l) l = max_len;
+        pk->iov[0].base = g->pb[0].addr; pk->iov[0].len = l; pk->n = 1; pk->out = l; pk->bid = g->pb[0].bid; pk->empty = g->n == 1;
+        return 1;
+    }
+    u16 tail = *(volatile u16*) (g->ring_mem + 14); __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    u16 head = g->head; u32 avail = (u16) (tail - head), nio = 1, mask = g->ring_entries - 1;
+    if (!avail) return -ENOBUFS;
+    if (avail > 1024) avail = 1024;                                              /* UIO_MAXIOV */
+    const u8 *e = g->ring_mem + (size_t) (head & mask) * 16;
+    if (max_len) {
+        u32 l = *(const u32*) (e + 8);
+        if (!l) return -ENOBUFS;
+        u64 needed = (max_len + l - 1) / l;
+        if (!needed || needed > UR_PEEK_MAX) needed = UR_PEEK_MAX;
+        if (avail > needed) avail = (u32) needed;
+        nio = avail;                                                             /* KBUF_MODE_EXPAND: as many as are needed */
+    }
+    u64 ml = max_len ? max_len : 0x7ffff000ULL;
+    pk->bid = *(const u16*) (e + 12);
+    u32 k = 0;
+    do {
+        u64 l = *(const u32*) (e + 8);
+        if (l > ml) { l = ml; if (!g->inc && k) break; }                         /* a last piece of a buffer that cannot be shared is left out */
+        pk->iov[k].base = *(const u64*) e; pk->iov[k].len = l; k++;
+        pk->out += l; ml -= l;
+        if (!ml) break;
+        e = g->ring_mem + (size_t) ((u16) (head + k) & mask) * 16;
+    } while (--nio);
+    pk->n = k; pk->empty = (u16) (head + k) == tail;
+    return (int) k;
+}
+/* the buffers a transfer of `bytes` used: how many of the iovec (io_bundle_nbufs) */
+static u32 ur_bundle_nbufs(const struct ur_pk *pk, long bytes) {
+    if (bytes <= 0) return 0;
+    if ((u64) bytes >= pk->out) return pk->n;
+    u32 n = 0;
+    do { u64 t = pk->iov[n].len < (u64) bytes ? pk->iov[n].len : (u64) bytes; n++; bytes -= (long) t; } while (bytes);
+    return n;
+}
+/* the transfer is done: take nbufs buffers out of the group (an INC ring: `bytes` bytes, piece by piece; BUF_MORE while the last one has room) */
+static void ur_buf_commit(struct ur *r, u16 bgid, u32 nbufs, long bytes, u32 *fl) {
+    struct ur_bg *g = ur_bg_find(r, bgid, 0);
+    if (!g || !nbufs) return;
+    if (!g->ring) { if (g->n) { memmove(g->pb, g->pb + 1, sizeof *g->pb * (g->n - 1)); g->n--; } return; }
+    if (!g->inc) { g->head = (u16) (g->head + nbufs); return; }
+    while (bytes > 0) {
+        u8 *e = g->ring_mem + (size_t) (g->head & (g->ring_entries - 1)) * 16;
+        u32 l = *(u32*) (e + 8), t = (u64) bytes < l ? (u32) bytes : l;
+        *(u64*) e += t; *(u32*) (e + 8) = l - t; bytes -= t;
+        if (l - t) { *fl |= UR_CQE_F_BUF_MORE; break; }
+        g->head++;
+    }
 }
 static void ur_bgs_free(struct ur *r) { for (u32 i = 0; i < r->nbg; i++) free(r->bg[i].pb); free(r->bg); r->bg = NULL; r->nbg = 0; }
 
@@ -1083,6 +1153,78 @@ static int ur_poll1(long fd, u32 ev) {                           /* the revents 
 #define UR_POLLNVAL 32
 static int ur_ready(long fd, u32 ev) { return ur_poll1(fd, ev) & (ev | UR_POLLERR | UR_POLLHUP | UR_POLLNVAL); }
 static int ur_wait_poll(struct ur_req *q, long fd, u32 ev) { q->pfd = (s32) fd; q->pev = ev; q->state = URS_POLL; q->rev = 0; return 1; }
+
+/* ---- IORING_RECVSEND_BUNDLE (Linux 7.3 io_uring/net.c: io_send / io_recv with io_send_select_buffer / io_recv_buf_select, io_send_finish / io_recv_finish) */
+static int ur_sock_stream(struct ur *r, long fd) {
+    int ty = 0; socklen_t tl = sizeof ty;
+    return ur_sys(r, 55, (u64) fd, 1 /* SOL_SOCKET */, 3 /* SO_TYPE */, (u64) (uintptr_t) &ty, (u64) (uintptr_t) &tl, 0) == 0 && (ty == 1 || ty == 5);   /* SOCK_STREAM, SOCK_SEQPACKET */
+}
+static long ur_sock_inq(struct ur *r, long fd) {                          /* what is left to read, -1 when unknown (msg_inq) */
+    int n = 0;
+    if (!ur_sock_stream(r, fd)) return -1;
+    return ur_sys(r, 16, (u64) fd, 0x541B /* FIONREAD */, (u64) (uintptr_t) &n, 0, 0, 0) == 0 ? n : -1;
+}
+/* one pass of a bundle send or recv through the iovec; the msghdr is the guest's own layout */
+static long ur_bundle_io(struct ur *r, int isr, long fd, const struct ur_iov *iov, u32 n, u32 flags) {
+    u64 mh[7] = { 0, 0, (u64) (uintptr_t) iov, n, 0, 0, 0 };
+    return ur_sys(r, isr ? 47 : 46, (u64) fd, (u64) (uintptr_t) mh, flags, 0, 0, 0);
+}
+/* returns what ur_exec returns: 0 finished (*res, *fl), 1 waits, 2 multishot result */
+static int ur_bundle(struct ur *r, struct ur_req *q, long fd, s32 *res, u32 *fl) {
+    int isr = QOP(q) == UR_OP_RECV, multi = isr && (QPRIO(q) & UR_RECV_MULTISHOT);
+    u16 bgid = QBUF(q); u32 mf = QXF(q) & ~(u32) UR_MSG_WAITALL; mf |= UR_MSG_DONTWAIT;
+    struct ur_pk *pk = malloc(sizeof *pk); if (!pk) { *res = -ENOMEM; return 0; }
+    long tot = 0, inq = -1; u32 cfl = 0; int first = 1, rc = 0; u16 bid0 = 0;
+    if (isr) {
+        u64 want = QLEN(q);
+        for (;;) {
+            u64 maxl = want ? want : (inq > 1 ? (u64) inq : 0);
+            long k = ur_buf_peek(r, bgid, maxl, pk);
+            if (k < 0) { if (tot > 0) break; *res = (s32) k; free(pk); return 0; }
+            long x = ur_bundle_io(r, 1, fd, pk->iov, pk->n, mf);
+            if (x == -EAGAIN && !ur_nb(r, fd)) { if (tot > 0) break; free(pk); return ur_wait_poll(q, fd, 1); }
+            if (x < 0) { if (tot > 0) break; *res = (s32) x; free(pk); return 0; }
+            if (x == 0) break;                                                      /* nothing came: no buffer was used */
+            if (first) { bid0 = pk->bid; first = 0; }
+            ur_buf_commit(r, bgid, ur_bundle_nbufs(pk, x), x, &cfl);
+            tot += x;
+            inq = ur_sock_inq(r, fd);
+            if (pk->empty) break;                                                   /* bundle with no more immediate buffers, we're done */
+            if (inq > 1 && (u64) x == pk->out) { want = (u64) inq; continue; }       /* more is there and it was a full transfer: go on and append to this one */
+            break;
+        }
+        if (tot > 0) cfl |= UR_CQE_F_BUFFER | ((u32) bid0 << UR_CQE_BUFFER_SHIFT);
+        if (inq > 0) cfl |= UR_CQE_F_SOCK_NONEMPTY;
+        *fl = cfl; free(pk);
+        if (multi && tot > 0) { *res = (s32) tot; ur_wait_poll(q, fd, 1); return 2; }
+        *res = (s32) tot; return 0;
+    }
+    /* send: whole bundles; MSG_WAITALL is implied (a stream socket goes on after a short send).  Each bundle that leaves with buffers behind it posts its own
+     * CQE (F_MORE) and the next one starts; the last one is the result.  A bundle that had to wait is the last (REQ_F_POLLED). */
+    u64 lim = q->blim ? q->blim : (QLEN(q) ? QLEN(q) : 0x7fffffffULL);
+    int stream = ur_sock_stream(r, fd);
+    for (;;) {
+        long k = ur_buf_peek(r, bgid, lim, pk);
+        if (k < 0) { *res = (s32) (rc ? rc : k); free(pk); return 0; }
+        struct ur_iov v[UR_PEEK_MAX]; u32 nv = 0; u64 skip = q->bdone;              /* bytes of this bundle that went before the last wait */
+        for (u32 i = 0; i < pk->n; i++) {
+            if (skip >= pk->iov[i].len) { skip -= pk->iov[i].len; continue; }
+            v[nv].base = pk->iov[i].base + skip; v[nv].len = pk->iov[i].len - skip; nv++; skip = 0;
+        }
+        long x = nv ? ur_bundle_io(r, 0, fd, v, nv, mf) : 0;
+        if (x == -EAGAIN && !ur_nb(r, fd)) { q->bpol = 1; q->blim = lim; free(pk); return ur_wait_poll(q, fd, 4); }
+        long sent = (long) q->bdone + (x > 0 ? x : 0);
+        if (x > 0 && stream && (u64) sent < pk->out) { q->bdone = (u32) sent; continue; }   /* a short send on a stream: the rest of it first */
+        if (x < 0 && sent == 0) { *res = (s32) x; free(pk); return 0; }
+        if (x < 0) {}                                                               /* an error after a part went: what went counts */
+        q->bdone = 0;
+        u32 cf = 0; ur_buf_commit(r, bgid, ur_bundle_nbufs(pk, sent), sent, &cf);
+        if (sent > 0) cf |= UR_CQE_F_BUFFER | ((u32) pk->bid << UR_CQE_BUFFER_SHIFT);
+        if (sent <= 0 || x < 0 || pk->empty || q->bpol) { *fl = cf; *res = (s32) sent; free(pk); return 0; }
+        ur_put(r, QUD(q), (s32) sent, cf | UR_CQE_F_MORE);                          /* this bundle's own CQE; the buffers left make the next one */
+        lim = pk->out; q->blim = lim;
+    }
+}
 static int ur_wait_retry(struct ur_req *q) { q->state = URS_RETRY; q->deadline = ur_mono() + UR_RETRY_NS; return 1; }
 
 static long ur_resolve(struct ur *r, struct ur_req *q) {         /* the descriptor of the SQE: a registered file or a plain one */
@@ -1137,7 +1279,6 @@ static long ur_cancel_all(struct ur *r, u32 cf, u64 ud, long cfd, int copcode, s
 /* ================================================================ the operations ================================================================
  * ur_exec runs (or runs again) one request by building the guest system call.  Returns 0: finished (*res, *fl); 1: waits (q->state says for what);
  * 2: a multishot request has a result for now and goes on waiting. */
-struct ur_iov { u64 base, len; };
 #include "uring_ext.inc.h"
 #define RET(v) do { *res = (s32) (v); return 0; } while (0)
 
@@ -1333,7 +1474,8 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
     case UR_OP_SEND: case UR_OP_RECV: case UR_OP_SEND_ZC: case UR_OP_SENDMSG: case UR_OP_RECVMSG: case UR_OP_SENDMSG_ZC: {
         int isr = op == UR_OP_RECV || op == UR_OP_RECVMSG, msg = op == UR_OP_SENDMSG || op == UR_OP_RECVMSG || op == UR_OP_SENDMSG_ZC;
         int zc = op == UR_OP_SEND_ZC || op == UR_OP_SENDMSG_ZC, multi = op == UR_OP_RECV && (QPRIO(q) & 2 /* IORING_RECV_MULTISHOT */);
-        int sel = (QFL(q) & UR_SQE_BUFFER_SELECT) && op == UR_OP_RECV;
+        int sel = (QFL(q) & UR_SQE_BUFFER_SELECT) && (op == UR_OP_RECV || op == UR_OP_SEND);
+        if (sel && (QPRIO(q) & UR_RECVSEND_BUNDLE) && (op == UR_OP_RECV || op == UR_OP_SEND)) return ur_bundle(r, q, fd, res, fl);
         u32 ev = isr ? 1 : 4;
         u64 buf = addr; u32 l = len; u16 bid = 0;
         if (sel) { u32 ln = len; u64 a = ur_buf_take(r, QBUF(q), &ln, &bid); if (!a) RET(-ENOBUFS); buf = a; l = ln; }
@@ -1513,7 +1655,8 @@ static long ur_prep(struct ur *r, struct ur_req *q) {
             if (pi.len && pi.addr + pi.len < pi.addr) return -EFAULT;
         }
     }
-    if ((fl & UR_SQE_BUFFER_SELECT) && op != UR_OP_READ && op != UR_OP_RECV && op != UR_OP_READ_MULTISHOT) return -EOPNOTSUPP;
+    if ((fl & UR_SQE_BUFFER_SELECT) && op != UR_OP_READ && op != UR_OP_RECV && op != UR_OP_SEND && op != UR_OP_READ_MULTISHOT) return -EOPNOTSUPP;
+    if ((QPRIO(q) & UR_RECVSEND_BUNDLE) && (op == UR_OP_SENDMSG || op == UR_OP_SEND_ZC || op == UR_OP_SENDMSG_ZC)) return -EINVAL;      /* io_sendmsg_prep / io_send_zc_prep */
     if (op == UR_OP_READ_MULTISHOT && !(fl & UR_SQE_BUFFER_SELECT)) return -EINVAL;
     switch (op) {
     case UR_OP_ACCEPT: {                                         /* Linux 7.3 io_accept_prep */

@@ -366,16 +366,21 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
         RET(x); }
 
     /* ---- open */
-    case 2:   { long hf = fl_g2h((long) a1); PATH(AT_FDCWD, a0, !(hf & O_NOFOLLOW) && !((hf & O_CREAT) && (hf & O_EXCL)), 0);
+    case 2:   { long hf = fl_g2h((long) a1);
+                { int pf = a0 ? exec_fdpath((const char*) a0) : -1; if (pf >= 0 && vfs_rec(pf, &rc)) RET(vfs_reopen(pf, hf)); }          /* the magic link of an image fd */
+                PATH(AT_FDCWD, a0, !(hf & O_NOFOLLOW) && !((hf & O_CREAT) && (hf & O_EXCL)), 0);
                 if ((hf & O_CREAT) && (hf & O_EXCL)) hf |= O_NOFOLLOW;
                 RET(vfs_open(IMG_ROOT, gc, hf, (uint32_t) a2 & 07777, uid, gid)); }
     case 85:  { PATH(AT_FDCWD, a0, 1, 0); RET(vfs_open(IMG_ROOT, gc, O_CREAT | O_WRONLY | O_TRUNC, (uint32_t) a1 & 07777, uid, gid)); }
-    case 257: { long hf = fl_g2h((long) a2); PATH(a0, a1, !(hf & O_NOFOLLOW) && !((hf & O_CREAT) && (hf & O_EXCL)), 0);
+    case 257: { long hf = fl_g2h((long) a2);
+                { int pf = a1 ? exec_fdpath((const char*) a1) : -1; if (pf >= 0 && vfs_rec(pf, &rc)) RET(vfs_reopen(pf, hf)); }
+                PATH(a0, a1, !(hf & O_NOFOLLOW) && !((hf & O_CREAT) && (hf & O_EXCL)), 0);
                 if ((hf & O_CREAT) && (hf & O_EXCL)) hf |= O_NOFOLLOW;
                 RET(vfs_open(IMG_ROOT, gc, hf, (uint32_t) a3 & 07777, uid, gid)); }
     case 437: { u64 how[8] = {0}; if (a3 < 24 || a3 > sizeof how) return 0;                          /* the generic code answers the size errors */
                 memcpy(how, (const void*) a2, (size_t) a3); long hf = fl_g2h((long) how[0]); unsigned rf = (unsigned) how[2];
                 if ((rf & ~0x3fu) || (how[1] & ~07777ULL) || (how[1] && !PEMU_OPEN_HAS_MODE(hf))) return 0;
+                { int pf = a1 ? exec_fdpath((const char*) a1) : -1; if (pf >= 0 && vfs_rec(pf, &rc)) RET(vfs_reopen(pf, hf)); }
                 r = pis_res((long) a0, (const char*) a1, !(hf & O_NOFOLLOW) && !((hf & O_CREAT) && (hf & O_EXCL)), gc, rf);
                 if (r < 0) RET(r);
                 if (r == 0) return 0;
@@ -486,9 +491,16 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
                     RET(-EINVAL); }                                                                 /* a path of the image on a host inotify: it cannot report it */
                 if (!(mk & PN_ALLEV) || ((mk & PN_MASK_ADD) && (mk & PN_MASK_CREATE))) RET(-EINVAL);
                 mk &= PN_ALLEV | PN_FLAGS;                                                          /* the kernel ignores bits it does not know (IN_ISDIR, IN_UNMOUNT ...) */
+                { int pf = a1 ? exec_fdpath((const char*) a1) : -1;                                 /* "/proc/self/fd/N" of an image fd (sd-event watches a file through its O_PATH descriptor) */
+                  if (pf >= 0 && vfs_rec(pf, &rc)) { ino = rc.ino; goto have_ino; } }
                 r = pis_res(AT_FDCWD, (const char*) a1, !(a2 & 0x02000000), gc, 0); if (r < 0) RET(r);
-                if (r == 0) RET(-EINVAL);                                                           /* /proc, /dev, /sys, a -b bind: the host kernel would have to watch it, and this instance is not the host's */
+                if (r == 0) {
+                    char hh[PEMU_HP];                                                               /* a file of the guest's own cgroup2: it never changes, so the watch is never heard */
+                    if (cg_host(AT_FDCWD, (const char*) a1, hh, sizeof hh)) RET(pn_add((long) (int) a0, cg_pino(hh), mk));
+                    RET(-EINVAL);                                                                   /* /proc, /dev, /sys, a -b bind: the host kernel would have to watch it, and this instance is not the host's */
+                }
                 if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
+                have_ino:
                 if ((mk & PN_ONLYDIR) && (r = img_stat(ino, &st)) == 0 && !S_ISDIR(st.mode)) RET(-ENOTDIR);
                 if (r < 0) RET(r);
                 if ((r = vfs_perm(ino, 4)) < 0) RET(r);                                             /* a watch needs read permission, as in the kernel */

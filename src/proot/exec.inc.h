@@ -98,6 +98,7 @@ static int core_reexec_opts(char **nv, int k) {
     if (core_htmp[0]) { nv[k++] = "--host-tmp"; nv[k++] = core_htmp; }
     if (img_on) { char *ip = strdup(img_path); RXOK(ip); nv[k++] = "--img"; nv[k++] = ip; } else { nv[k++] = "-r"; nv[k++] = rt; }      /* an image is mounted again by the new image of pemu */
     nv[k++] = "--no-default-binds";
+    if (cg_on) { char *cd = strdup(cg_dir); RXOK(cd); nv[k++] = "--cgroup-dir"; nv[k++] = cd; }      /* the session's cgroup2 tree (cgroupfs.inc.h) */
     k = sysv_reexec_opts(nv, k); RXOK(k >= 0);                  /* the System V session (shm.inc.h) */
     if (fuse_bl) { char *fd_ = strdup(fuse_base); RXOK(fd_); nv[k++] = "--fuse-dir"; nv[k++] = fd_; }      /* where the FUSE caches live (fuse.inc.h) */
     if (fuse_bl) { char *fc = malloc(64); RXOK(fc); fuse_conf_str(fc, 64); nv[k++] = "--fuse-conf"; nv[k++] = fc; }      /* the FUSE settings, not the environment they came from */

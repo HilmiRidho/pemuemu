@@ -365,6 +365,26 @@ static int sqm_pseudo(const char *t) {
     for (unsigned i = 0; i < sizeof names / sizeof *names; i++) if (!strcmp(t, names[i])) return 1;
     return 0;
 }
+/* mount(2) of a type of the list above.  Nothing of it is implemented (the guest keeps seeing the host's /sys, /dev ...), but the mount exists for whoever looks: systemd starts
+ * dev-hugepages.mount and sys-kernel-debug.mount, then looks into mountinfo and calls a unit "failed" when its mount is not there.  So the mount table gets the line.  A target
+ * inside a raw bind (/dev, /sys) is recorded as a bind of itself, any other becomes an empty directory of the session. */
+static long sqm_visible(const char *src, const char *tgt, const char *fstype, unsigned long flags) {
+    if (cg_on && (!strcmp(fstype, "cgroup2") || !strcmp(fstype, "cgroup"))) return 0;      /* the guest's cgroup2 is already there (cgroupfs.inc.h) */
+    if (!lp_on() || !tgt || tgt[0] != '/') return 0;                                         /* no table to record in: accepted as it always was */
+    char ht[PEMU_HP], g[PATH_MAX]; long r = core_path(AT_FDCWD, tgt, 1, ht, sizeof ht, g); if (r < 0) return r;
+    const char *s = src && *src ? src : fstype;
+    if (r == 1) {
+        struct stat b; if (host_stat(tgt, &b) < 0) return -errno;
+        if (!S_ISDIR(b.st_mode)) return -ENOTDIR;
+        long e = sqm_register(tgt, tgt, fstype, s, (uint32_t) flags & 15u);
+        return e == -ENOSPC ? e : 0;
+    }
+    char gt[PATH_MAX], dir[PATH_MAX];
+    if ((r = sqm_target(tgt, gt, sizeof gt)) < 0) return r;
+    if ((r = sqm_new(dir, sizeof dir)) < 0) return r;
+    if ((r = sqm_register(gt, dir, fstype, s, (uint32_t) flags & 15u)) < 0) fuse_rmrf(dir);
+    return r;
+}
 /* the mount(2) of the guest, before the bind code: 1 = answered in *res.  The types of the list above, remount, and propagation changes. */
 static int sqm_mount(const char *src, const char *tgt, const char *fstype, unsigned long flags, const char *data, long *res) {
     if (!core_on) return 0;
@@ -374,7 +394,7 @@ static int sqm_mount(const char *src, const char *tgt, const char *fstype, unsig
     int sq = !strcmp(fstype, "squashfs"), tm = !strcmp(fstype, "tmpfs") || !strcmp(fstype, "ramfs"), ps = sqm_pseudo(fstype);
     if (!sq && !tm && !ps) return 0;
     if (!PEMU_CAPABLE(PCAP_SYS_ADMIN)) { *res = PLOG_REFUSE(EPERM, "mount: needs a rootfs and fake root"); return 1; }
-    if (ps) { *res = 0; return 1; }
+    if (ps) { *res = sqm_visible(src, tgt, fstype, flags); return 1; }
     if (!lp_on()) { *res = PLOG_REFUSE(ENODEV, "mount squashfs / tmpfs: no pemu temp directory (set PEMU_TMPDIR)"); return 1; }
     *res = sq ? sqm_squashfs(src, tgt, flags) : sqm_tmpfs(src, tgt, fstype, flags, data);
     return 1;
