@@ -91,6 +91,10 @@ public class PemuService extends Service {
         File virgl = new File(home, ".pemu/virgl");
         virgl.mkdirs();
 
+        // PulseAudio (sound for guests): libraries and modules come from assets/pulse.zip (see bashrc: pulse)
+        File pulse = new File(home, ".pemu/pulse");
+        unpackPulse(ctx, pulse);
+
         // libpemu.so = the pemu binary (extracted by Android into the native lib folder, executable)
         String pemuBin = ctx.getApplicationInfo().nativeLibraryDir + "/libpemu.so";
 
@@ -131,10 +135,41 @@ public class PemuService extends Service {
         env.add("PEMU_VIRGL_BIN=" + ctx.getApplicationInfo().nativeLibraryDir + "/libvirgl_test_server.so");
         env.add("PEMU_VIRGL_DIR=" + virgl.getAbsolutePath());
 
+        env.add("PEMU_PULSE_BIN=" + ctx.getApplicationInfo().nativeLibraryDir + "/libpulseaudio_server.so");
+        env.add("PEMU_PULSE_DIR=" + pulse.getAbsolutePath());
+
         String[] args = new String[]{"bash", "--noprofile", "--rcfile", bashRc.getAbsolutePath(), "-i"};
         session = new TerminalSession(bashBin.getAbsolutePath(), home.getAbsolutePath(), args,
                 env.toArray(new String[0]), 2000, CLIENT);
         return session;
+    }
+
+    /** Unpacks assets/pulse.zip once per installed APK; without the asset nothing happens. */
+    private static void unpackPulse(Context ctx, File dir) {
+        try {
+            long apk = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).lastUpdateTime;
+            File stamp = new File(dir, ".stamp-" + apk);
+            if (stamp.exists()) return;
+            new File(dir, "run").mkdirs();
+            new File(dir, "state").mkdirs();
+            try (java.util.zip.ZipInputStream zip = new java.util.zip.ZipInputStream(ctx.getAssets().open("pulse.zip"))) {
+                java.util.zip.ZipEntry e;
+                byte[] buf = new byte[65536];
+                while ((e = zip.getNextEntry()) != null) {
+                    File out = new File(dir, e.getName());
+                    if (!out.getCanonicalPath().startsWith(dir.getCanonicalPath() + File.separator) || e.isDirectory()) continue;
+                    out.getParentFile().mkdirs();
+                    out.delete();   // a running server keeps the old file
+                    try (java.io.FileOutputStream o = new java.io.FileOutputStream(out)) {
+                        int n;
+                        while ((n = zip.read(buf)) > 0) o.write(buf, 0, n);
+                    }
+                }
+            }
+            stamp.createNewFile();
+        } catch (Throwable t) {
+            Log.w("pemuemu", "PulseAudio not unpacked", t);
+        }
     }
 
     /**

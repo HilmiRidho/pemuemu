@@ -24,4 +24,14 @@ The APK is signed with the public debug key `app/pemuemu.keystore`; replace it f
 - Start both **before** `pemu login`. `DISPLAY=:0` and the sockets are set up automatically.
 - With virgl the guest uses Mesa `virpipe` (`GALLIUM_DRIVER=virpipe`, `MESA_GL_VERSION_OVERRIDE=4.0`; your own `-e` wins), otherwise software rendering. Nothing shows without X11.
 - Server log: `~/.pemu/virgl/log`.
+
+## Sound (PulseAudio)
+
+    pulse                # start before `pemu login`; `pulse stop` stops it
+    pemu login debian
+    apt install pulseaudio-utils && pactl info    # in the guest
+
+- `PULSE_SERVER=tcp:127.0.0.1:4713` is set in the guest automatically. Playback only.
+- No password: any app on the phone can connect to this port while the server runs.
+- Server log: `~/.pemu/pulse/log`. Build: `app/build-pulse.sh`.
 - Build: `app/build-virgl.sh` (needs `meson`, `ninja`). Source is `third_party/virglrenderer` if present (reproducible), else the `main` branch of github.com/Container-On-Android/virglrenderer. Variables: `VIRGL_SRC`, `VIRGL_REF` (pin), `EPOXY_REF`, `ANDROID_API` (24).

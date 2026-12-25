@@ -17,4 +17,6 @@ app/src/main/assets/terminfo/
 app/src/main/assets/xkb.zip
 # libvirgl_test_server.so (virglrenderer's vtest server) is built by CI / app/build-virgl.sh
 app/src/main/jniLibs/arm64-v8a/libvirgl_test_server.so
+app/src/main/jniLibs/arm64-v8a/libpulseaudio_server.so
+app/src/main/assets/pulse.zip
 build-virgl/

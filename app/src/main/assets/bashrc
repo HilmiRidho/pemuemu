@@ -47,7 +47,42 @@ virgl() {
   fi
 }
 
+# pulse: starts the PulseAudio server (sound of guests through OpenSL ES), `pulse stop` stops it. It listens on 127.0.0.1:4713 only.
+# Start it before `pemu login`; the guest then gets PULSE_SERVER (see pemu below).
+_pulse_running() {
+  local _p
+  [ -f "$PEMU_PULSE_DIR/pid" ] && _p=$(cat "$PEMU_PULSE_DIR/pid") && kill -0 "$_p" 2>/dev/null
+}
+
+pulse() {
+  local _d=$PEMU_PULSE_DIR
+  if [ "$1" = stop ]; then
+    _pulse_running && kill "$(cat "$_d/pid")" 2>/dev/null
+    rm -f "$_d/pid"
+    return 0
+  fi
+  [ -f "$PEMU_PULSE_BIN" ] && [ -d "$_d/modules" ] || { echo "pulse: this APK was built without PulseAudio" >&2; return 1; }
+  if _pulse_running; then
+    echo "pulse: already running"
+    return 0
+  fi
+  ( HOME="$_d" PULSE_RUNTIME_PATH="$_d/run" PULSE_STATE_PATH="$_d/state" LD_LIBRARY_PATH="$_d/lib:$_d/modules" \
+    "$PEMU_PULSE_BIN" -n --daemonize=no --use-pid-file=no --exit-idle-time=-1 --disable-shm=true --dl-search-path="$_d/modules" \
+      -L module-sles-sink -L "module-native-protocol-tcp listen=127.0.0.1 port=4713 auth-ip-acl=127.0.0.1 auth-anonymous=1" \
+      > "$_d/log" 2>&1 < /dev/null &
+    echo $! > "$_d/pid" )
+  sleep 1
+  if _pulse_running; then
+    echo "pulse: running on 127.0.0.1:4713"
+  else
+    rm -f "$_d/pid"
+    echo "pulse: did not start, see $_d/log" >&2
+    return 1
+  fi
+}
+
 # pemu login NAME ...: the X server's socket directory appears as /tmp/.X11-unix and DISPLAY=:0 is set (start the X server with: x11).
+# When PulseAudio runs (pulse), PULSE_SERVER=tcp:127.0.0.1:4713 is set.
 # When the virgl server runs (virgl), its socket appears as /tmp/.virgl_test and Mesa uses it (GALLIUM_DRIVER=virpipe); later -e options win.
 pemu() {
   if [ "$1" = login ] && [ -n "$2" ] && [ "${2#-}" = "$2" ] && [ -d "$PEMU_X11_DIR/.X11-unix" ]; then
@@ -55,6 +90,9 @@ pemu() {
     local _o=(-b "$PEMU_X11_DIR/.X11-unix:/tmp/.X11-unix" -e DISPLAY=:0)
     if [ -n "$PEMU_VIRGL_DIR" ] && [ -S "$PEMU_VIRGL_DIR/.virgl_test" ]; then
       _o+=(-b "$PEMU_VIRGL_DIR/.virgl_test:/tmp/.virgl_test" -e GALLIUM_DRIVER=virpipe -e MESA_GL_VERSION_OVERRIDE=4.0)
+    fi
+    if _pulse_running; then
+      _o+=(-e PULSE_SERVER=tcp:127.0.0.1:4713)
     fi
     "$PEMU_BIN" login "$_pn" "${_o[@]}" "$@"
   else
