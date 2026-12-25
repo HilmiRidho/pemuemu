@@ -128,6 +128,7 @@ static void cdev_fix_statx(u64 ub) {
     guest_copy(1, (void*) ub, x, sizeof x);
 }
 static long cdev_sys(CPU *c, int *noset) {
+    if (c->r[RAX] == 60 && !g_is_thread) main_exit_wait();             /* before anything is torn down for this exit */
     if (!con_st || !con_st->ino) return gsys_body(c, noset);
     u64 n = c->r[RAX], a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], a4 = c->r[8];
     long r;

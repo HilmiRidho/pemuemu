@@ -38,7 +38,7 @@ gcc -O1 -static -o "$T/um" tests/guests/unshare_mnt_guest.c 2>/dev/null || skip 
 out=$(HOME="$T/home" timeout 60 "$B/pemu" login t -b "$T:/mnt" /mnt/um 2>&1)
 [ "$out" = "unshare_mnt: ok" ] || { echo "pidns_login: unshare(CLONE_NEWNS): FAILED"; echo "$out"; rc=1; }
 # the rules for the command as init
-gcc -O1 -static -o "$T/p1" tests/guests/pidns_init_guest.c 2>/dev/null || skip "cannot build a static guest"
+gcc -O1 -static -pthread -o "$T/p1" tests/guests/pidns_init_guest.c 2>/dev/null || skip "cannot build a static guest"
 out=$(HOME="$T/home" timeout 60 "$B/pemu" login t -b "$T:/mnt" /mnt/p1 2>&1); st=$?
 [ "$st" = 0 ] && [ "$out" = "pid1: ok" ] || { echo "pidns_login: init rules: FAILED (exit $st)"; echo "$out"; rc=1; }
 # a host SIGTERM (forwarded by the waiting pemu) is dropped by an init without a handler; the command's exit status comes through
@@ -49,5 +49,9 @@ kill -TERM $W 2>/dev/null; wait $W; st=$?
 [ "$st" = 9 ] || { echo "pidns_login: init with host SIGTERM: FAILED (exit $st)"; rc=1; }
 HOME="$T/home" timeout 60 "$B/pemu" login t -b "$T:/mnt" /mnt/p1 reboot >/dev/null 2>&1; st=$?
 [ "$st" = 129 ] || { echo "pidns_login: reboot by init: FAILED (exit $st)"; rc=1; }
+for m in mainexit:11 lastexit:5; do
+    HOME="$T/home" timeout 60 "$B/pemu" login t -b "$T:/mnt" /mnt/p1 ${m%:*} >/dev/null 2>&1; st=$?
+    [ "$st" = ${m#*:} ] || { echo "pidns_login: init ${m%:*}: FAILED (exit $st)"; rc=1; }
+done
 [ $rc = 0 ] && echo "pidns_login: ok"
 exit $rc

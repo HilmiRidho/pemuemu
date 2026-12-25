@@ -33,6 +33,9 @@ build_guest() {
 build_guest tests/guests/hoststats_guest.c "$T/bin-g" && build_guest tests/guests/e2e_guest.c "$T/bin-e2e" && build_guest tests/guests/log_guest.c "$T/bin-log" \
     || skip "cannot build the guests (needs clang + lld)"
 export HOME=$T/home; mkdir -p "$HOME"
+# the guest's private cgroup2 is made only where the host refuses a cgroup (a container job: /sys/fs/cgroup is read-only) and costs calls of its own:
+# keep the host's, so that the counts do not depend on where the test runs
+export PEMU_FAKE_CGROUP=0
 # a workload leaves $T/<name>/s.<pid> files; sum() turns them into "workload<TAB>label<TAB>count" lines (label = "write (1)", "fork()" ...)
 sum() {
     cat "$T/$1"/s.* 2>/dev/null | awk -v w="$1" -F'x  ' '/^pemu host: +[0-9]+ x  / { n = $1; sub(/^pemu host: +/, "", n); sub(/ +$/, "", n); c[$2] += n }

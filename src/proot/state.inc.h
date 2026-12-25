@@ -102,7 +102,7 @@ static unsigned at_egid(void) { return fakeroot ? core_gid[PEMU_E] : (unsigned) 
  * inheritable, bounding, ambient and the securebits, per process, copied by fork, transformed by set*uid and execve as the kernel does it.
  * The numbers are the Linux capability numbers (linux/capability.h; the last one is CAP_CHECKPOINT_RESTORE). */
 enum { PCAP_CHOWN = 0, PCAP_DAC_OVERRIDE = 1, PCAP_DAC_READ_SEARCH = 2, PCAP_FOWNER = 3, PCAP_FSETID = 4, PCAP_SETGID = 6, PCAP_SETUID = 7, PCAP_SETPCAP = 8,
-       PCAP_LINUX_IMMUTABLE = 9, PCAP_SYS_CHROOT = 18, PCAP_SYS_ADMIN = 21, PCAP_SYS_RESOURCE = 24, PCAP_MKNOD = 27, PCAP_SETFCAP = 31,
+       PCAP_LINUX_IMMUTABLE = 9, PCAP_SYS_CHROOT = 18, PCAP_SYS_ADMIN = 21, PCAP_SYS_BOOT = 22, PCAP_SYS_RESOURCE = 24, PCAP_MKNOD = 27, PCAP_SETFCAP = 31,
        PCAP_MAC_OVERRIDE = 32, PCAP_CHECKPOINT_RESTORE = 40, PCAP_LAST = 40 };
 #define PCM(c) (1ULL << (c))
 #define PCAP_ALL ((1ULL << (PCAP_LAST + 1)) - 1)

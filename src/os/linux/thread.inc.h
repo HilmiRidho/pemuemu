@@ -4,6 +4,7 @@ static void run(CPU*c);
 static void ur_fork_prepare(void), ur_fork_done(int child);     /* the emulated io_uring of the guest layer: its threads and locks across fork() */
 typedef struct { CPU cpu; u64 flags, ptid, ctid; volatile int*tidout; struct sc_task sct; struct pcap_cred cr; struct pns_task*rt; } ThArg;
 static CPU g_dead_cpu;                                  /* a host signal that arrives after the CPU of an exiting thread is freed lands here (PENDP() is g_cur->pw) */
+static int g_nthreads;                                  /* guest threads alive besides the main one */
 static void thread_exit(CPU*c) {
 #ifdef HAVE_JIT
     if (g_jit_on) jit_thread_exit();
@@ -18,7 +19,22 @@ static void thread_exit(CPU*c) {
     pns_thread_exit();
     g_cur = &g_dead_cpu; __asm__ volatile("" ::: "memory");   /* before the free: no signal handler may write c->pw any more */
     free(c);                                              /* c is the ThArg (cpu is its first member) */
+    __atomic_sub_fetch(&g_nthreads, 1, __ATOMIC_SEQ_CST);
     host_thread_exit();
+}
+/* exit(2) of the main thread: the process (and a namespace whose init it is) lives on while it has other threads (kernel/exit.c, signal->live).
+ * The host leader must not exit, pemu reads /proc/self: it stops running guest code, waits for the last thread and then leaves with its own status.
+ * SIGSEGV / SIGBUS stay unblocked: pns_sig_wanted() reads SigBlk of this thread. */
+static void main_exit_wait(void) {
+    if (!__atomic_load_n(&g_nthreads, __ATOMIC_SEQ_CST)) return;
+    sigset_t m; sigfillset(&m); sigdelset(&m, SIGSEGV); sigdelset(&m, SIGBUS); sigprocmask(SIG_BLOCK, &m, NULL);
+    pns_robust_exit(0);
+    if (g_clear_tid) {                                  /* pthread_join() of the main thread */
+        __atomic_store_n((u32*) g_clear_tid, 0, __ATOMIC_SEQ_CST);
+        host_syscall_e(HOP_futex, g_clear_tid, FUTEX_WAKE, 1, NULL, NULL, 0);
+        g_clear_tid = 0;
+    }
+    while (__atomic_load_n(&g_nthreads, __ATOMIC_SEQ_CST) > 0) usleep(5000);
 }
 static void*thread_main(void*p) {
     ThArg*t = p; CPU*c = &t->cpu;
@@ -61,8 +77,10 @@ static long clone_thread(CPU*c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 tl
     pthread_attr_t at; pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&at, 1UL << 20);
+    __atomic_add_fetch(&g_nthreads, 1, __ATOMIC_SEQ_CST);
     pthread_t th; int e = host_thread_create(&th, &at, thread_main, t);
     pthread_attr_destroy(&at);
+    if (e) __atomic_sub_fetch(&g_nthreads, 1, __ATOMIC_SEQ_CST);
     if (e) { pns_thread_cancel(t->rt); free(t); return -e; }
     int tid;
     while (!(tid = __atomic_load_n(&tidv, __ATOMIC_SEQ_CST))) sched_yield();
@@ -79,6 +97,7 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
         if (!(PEMU_CAPABLE(PCAP_SYS_ADMIN) || (!fakeroot && geteuid() == 0)) || !pns_dir[0]) return PLOG_REFUSE(EPERM, "clone: CLONE_NEWPID needs (fake) root (EPERM)");
         if (flags & (0x10000 /*CLONE_THREAD*/ | 0x8000 /*CLONE_PARENT*/)) return -EINVAL;
     }
+    if (isclone && (flags & 0x8000 /*CLONE_PARENT*/) && pns_am_init()) return -EINVAL;   /* copy_process(): an init makes no siblings */
     if (flags & 0x10000 /*CLONE_THREAD*/) return clone_thread(c, flags, stack, ptid, ctid, tls, want, nwant);
     struct pns_fork pf;
     { long pe = pns_fork_prepare(&pf, newpid, want, nwant); if (pe < 0) return pe; }
@@ -109,6 +128,7 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
         if (unk) sigprocmask(SIG_SETMASK, &unk_old, NULL);                      /* SIG_DFL is back: what arrived meanwhile is delivered now */
         pcap_pub();                                                             /* the child is a new thread id with the sets of the forking thread */
         if (flags & (1ULL << 35)) core_sct.nnp = 1;                             /* CLONE_NNP (clone3): the child starts with no_new_privs */
+        g_nthreads = 0; g_is_thread = 0;                                        /* the forking thread is the only one, and the leader, of the child */
         atfork_child();                                                         /* a lock (or half-done table edit) of another thread at fork time would stay locked in the child */
         ur_fork_done(1);
         if (isclone && stack) guest_set_sp(c, stack);
@@ -181,6 +201,7 @@ static long do_clone3(CPU*c, const u8*uargs, u64 size, int*noset) {
     if (ca.flags & 0x5e0200a0ULL) return PLOG_REFUSE(EPERM, "clone3: new namespaces other than PID are refused (EPERM)");                /* CLONE_NEW{NS,CGROUP,UTS,IPC,USER,NET,TIME}; NEWPID: clone_common */
     if ((ca.stack != 0) != (ca.stack_size != 0)) return -EINVAL;
     u64 sp = ca.stack ? ca.stack + ca.stack_size : 0;                          /* clone3 passes the lowest address, clone the top */
+    if ((ca.flags & 0x8000 /*CLONE_PARENT*/) && pns_am_init()) return -EINVAL;   /* before the thread path, as copy_process() */
     if (ca.flags & 0x10000 /*CLONE_THREAD*/) {
         if (ca.flags & 0x20000000ULL /*CLONE_NEWPID*/) return -EINVAL;
         if (ca.exit_signal || (ca.flags & 0x1000 /*CLONE_PIDFD*/)) return -EINVAL;

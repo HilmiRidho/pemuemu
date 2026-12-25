@@ -305,10 +305,8 @@ static long pns_setns(CPU*c, int*noset) {
     return ok ? 0 : -EINVAL;
 }
 /* kill(pid, sig) with pid <= 0 from inside a namespace: only its own tasks */
-static long pns_killmany(int pid, int sig) {
-    if (sig < 0 || sig > 64) return -EINVAL;
-    int self = (int) host_getpid(), pg = 0, hit = 0, own = 0;
-    if (pid != -1) { pg = pid == 0 ? (int) getpgrp() : pns_pg_v2h(-pid); if (pg <= 0) return -ESRCH; }
+static long pns_killgrp(int pg, int sig) {                  /* pg: host process group, 0 = every task but init and the caller (kill(-1)) */
+    int self = (int) host_getpid(), hit = 0, own = 0;
     for (int i = 0; i < pns_tab->hw; i++) {
         pns_lock();
         struct pns_task *t = &pns_tab->t[i];
@@ -316,13 +314,19 @@ static long pns_killmany(int pid, int sig) {
         int nr = h ? pns_nr_in(t, pns_me) : 0;
         pns_unlock();
         if (!h) continue;
-        if (pid == -1 ? (h == self || nr == 1) : (int) hs(HOP_getpgid, h, 0, 0, 0, 0, 0) != pg) continue;
+        if (!pg ? (h == self || nr == 1) : (int) hs(HOP_getpgid, h, 0, 0, 0, 0, 0) != pg) continue;
         if (h == self) { own = 1; hit = 1; continue; }
         if (pns_signal(h, sig)) { hit = 1; continue; }
         if (hs(HOP_kill, h, sig, 0, 0, 0, 0) == 0) hit = 1;
     }
     if (own && !pns_signal(self, sig)) hs(HOP_kill, self, sig, 0, 0, 0, 0);
     return hit ? 0 : -ESRCH;
+}
+static long pns_killmany(int pid, int sig) {
+    if (sig < 0 || sig > 64) return -EINVAL;
+    int pg = 0;
+    if (pid != -1) { pg = pid == 0 ? (int) getpgrp() : pns_pg_v2h(-pid); if (pg <= 0) return -ESRCH; }
+    return pns_killgrp(pg, sig);
 }
 static long pns_wait4(CPU*c, int*noset) {
     u64 a0 = c->r[RDI], a1 = c->r[RSI]; int pid = (int) a0, st = 0;
@@ -406,6 +410,17 @@ static long pns_pidfd_signal(CPU*c, int*noset) {
     u64 sig = c->r[RSI], info = c->r[RDX];
     int h = pns_pidfd_pid((int) c->r[RDI]), old = 0, nv = 0;
     if (h > 0 && pns_mylevel && !pns_h2v(h)) return -EINVAL;
+    /* a group may hold init: SIGKILL / SIGSTOP go member by member, so that init is left out (the other signals it does not handle are SIG_IGN in it) */
+    if (h > 0 && pns_mylevel && c->r[10] == 4 /*PIDFD_SIGNAL_PROCESS_GROUP*/ && ((int) sig == SIGKILL || (int) sig == SIGSTOP)) {
+        if (info) {                                      /* do_pidfd_send_signal(): the same signal, and no made-up siginfo for another */
+            int signo, code;
+            if (guest_copy(0, (void*) info, &signo, 4) < 0 || guest_copy(0, (void*)(info + 8), &code, 4) < 0) return -EFAULT;
+            if (signo != (int) sig) return -EINVAL;
+            if (h != (int) host_getpid() && (code >= 0 || code == -6 /*SI_TKILL*/)) return -EPERM;
+        }
+        int pg = (int) hs(HOP_getpgid, h, 0, 0, 0, 0, 0);
+        return pg > 0 ? pns_killgrp(pg, (int) sig) : -ESRCH;
+    }
     if (h > 0 && !(c->r[10] & 4 /*PIDFD_SIGNAL_PROCESS_GROUP*/) && pns_signal(h, (int) sig)) {
         c->r[RSI] = 0; c->r[RDX] = 0;                    /* dropped, but the usual errors still apply: probe with signal 0 */
         long r = gsys_raw(c, noset); c->r[RSI] = sig; c->r[RDX] = info; return r;
@@ -608,10 +623,13 @@ static long pns_inner(CPU*c, int*noset) {
     case 273: if (c->r[RSI] == 24) pns_robust_set(c->r[RDI]); break;
     case 99: r = gsys_raw(c, noset); if (r == 0) { u16 np = (u16) pns_count(NULL); guest_copy(1, (void*)(keep[0] + 80), &np, 2); } return r;
     case 128: r = gsys_raw(c, noset); if (r > 0 && keep[1]) pns_siginfo((void*) keep[1]); return r;
-    case 169: if ((u32) c->r[RDI] == 0xfee1deadu && pns_priv()) {
+    case 169:                                            /* SYSCALL reboot (kernel/reboot.c): CAP_SYS_BOOT first, then both magics, then the command */
+        if (PEMU_CAPABLE(PCAP_SYS_BOOT) || (!fakeroot && geteuid() == 0)) {
+            u32 m2 = (u32) c->r[RSI];
+            if ((u32) c->r[RDI] != 0xfee1deadu || (m2 != 672274793u && m2 != 85072278u && m2 != 369367448u && m2 != 537993216u)) return -EINVAL;
             return pns_reboot((unsigned) c->r[RDX]);
         }
-        break;
+        break;                                           /* EPERM */
     case 165: if (!c->r[RDX] && (c->r[10] & (0x20000ULL | 0x40000ULL | 0x80000ULL | 0x100000ULL)) && !(c->r[10] & 4096 /*MS_BIND*/))     /* a propagation change (MS_PRIVATE ...): unshare(1) makes `/` private; nothing is shared */
                   return pns_priv() ? 0 : -EPERM;
               { char t[8]; if (c->r[RDX] && pns_str(c->r[RDX], t, sizeof t) && !strcmp(t, "proc")) return pns_priv() ? 0 : -EPERM; break; }   /* /proc already shows the caller's namespace */

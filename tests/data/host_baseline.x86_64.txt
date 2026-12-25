@@ -68,6 +68,7 @@ e2e	arch_prctl (158)	2
 e2e	bind (49)	2
 e2e	clone (56)	2
 e2e	close (3)	57
+e2e	dup3 (292)	1
 e2e	execve (59)	1
 e2e	faccessat (269)	6
 e2e	fchmod (91)	1
