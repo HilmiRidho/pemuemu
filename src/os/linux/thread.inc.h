@@ -88,7 +88,14 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
     int svlk = sysv_fork_prepare();                 /* System V IPC: the table stays locked until the child's records are in (shm.inc.h) */
     lk_fork_prepare();                              /* image rootfs: parent and child share the lock descriptors (image_lock.inc.h) */
     ur_fork_prepare();                              /* io_uring: no ring is half-way through an operation */
+    /* An init that has no handler for a signal keeps it at SIG_IGN (pns_unkill_arm, init protection) and a child inherits that until pns_fork_child() puts SIG_DFL back; a
+     * SIGTERM that systemd sends to a unit it has just started (or at poweroff, to all of them) arrives in that window and the kernel throws an ignored signal away
+     * instead of queueing it, so the unit never stopped and systemd waited out its 90 s stop timeout.  Blocked, such a signal stays pending and is delivered, with the
+     * default action, when the child lets go of it below. */
+    sigset_t unk_old; int unk = 0;
+    if (pns_unkill) { sigset_t m; sigemptyset(&m); for (int sg = 1; sg <= 64; sg++) if (pns_unkill >> (sg - 1) & 1) sigaddset(&m, sg); unk = sigprocmask(SIG_BLOCK, &m, &unk_old) == 0; }
     long pid = host_fork(); int fe = errno;
+    if (unk && pid != 0) sigprocmask(SIG_SETMASK, &unk_old, NULL);              /* the parent (or the failed fork) takes its own mask back at once */
 #ifdef HAVE_JIT
     if (g_jit_on) jit_atfork(pid == 0 ? 2 : 1);
 #endif
@@ -99,6 +106,7 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
     long vpid = pid ? pns_fork_parent(&pf, pid) : 0;
     if (pid == 0) {
         pns_fork_child(&pf);
+        if (unk) sigprocmask(SIG_SETMASK, &unk_old, NULL);                      /* SIG_DFL is back: what arrived meanwhile is delivered now */
         pcap_pub();                                                             /* the child is a new thread id with the sets of the forking thread */
         if (flags & (1ULL << 35)) core_sct.nnp = 1;                             /* CLONE_NNP (clone3): the child starts with no_new_privs */
         atfork_child();                                                         /* a lock (or half-done table edit) of another thread at fork time would stay locked in the child */
