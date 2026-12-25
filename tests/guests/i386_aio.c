@@ -61,6 +61,18 @@ int main(void) {
     us.mask = (u32) &mask;
     line("io_pgetevents_time64 sigset", sc6(416, ctx, 0, 1, (long) &ev, (long) z64, (long) &us));    /* the time64 timeout is two s64 */
     line("io_cancel done request", sc(249, ctx, (long) &cb, (long) &ev, 0, 0) < 0 ? 1 : 0);
+    {   /* IOCB_CMD_PWRITEV / PREADV with i386 struct iovec; static: the kernel reads and writes these behind the compiler's back */
+        static char x[2], y[3]; static struct iocb vcb; static struct { u32 base, len; } v[2]; volatile struct ev *e = &ev;
+        v[0].base = (u32) msg; v[0].len = 2; v[1].base = (u32) msg + 6; v[1].len = 3;
+        vcb.data = 99; vcb.op = 8; vcb.fd = fd; vcb.buf = (u32) v; vcb.nbytes = 2; list[0] = &vcb;
+        line("io_submit writev", sc(248, ctx, 1, (long) list, 0, 0));
+        r = sc(247, ctx, 1, 1, (long) &ev, 0); line("writev res", r == 1 ? (long) e->res : -1);
+        yes("writev obj", e->obj == (u32) &vcb); yes("aio_buf restored", *(volatile u64*) &vcb.buf == (u32) v);
+        v[0].base = (u32) x; v[1].base = (u32) y; vcb.op = 7;
+        line("io_submit readv", sc(248, ctx, 1, (long) list, 0, 0));
+        r = sc(247, ctx, 1, 1, (long) &ev, 0); line("readv res", r == 1 ? (long) e->res : -1);
+        yes("readv data", x[0] == 'h' && x[1] == 'e' && y[0] == 'a' && y[1] == 'i' && y[2] == 'o');
+    }
     line("io_destroy", sc(246, ctx, 0, 0, 0, 0));
     line("io_destroy again", sc(246, ctx, 0, 0, 0, 0));
     line("io_getevents destroyed", sc(247, ctx, 0, 1, (long) &ev, (long) &zero));

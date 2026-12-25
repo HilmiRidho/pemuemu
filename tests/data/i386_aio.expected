@@ -17,6 +17,13 @@ io_pgetevents sigset 0
 io_pgetevents null sigmask 0
 io_pgetevents_time64 sigset 0
 io_cancel done request 1
+io_submit writev 1
+writev res 5
+writev obj ok
+aio_buf restored ok
+io_submit readv 1
+readv res 5
+readv data ok
 io_destroy 0
 io_destroy again -22
 io_getevents destroyed -22

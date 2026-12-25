@@ -33,7 +33,7 @@ static long do_execve(const char*path, char**argv, char**envp) {
         return he;
     }
     int n = 0; while (av && av[n]) n++;
-    char**nv = calloc((size_t) n + 8 + (size_t) reexec_count() + 2, sizeof *nv);
+    char**nv = calloc((size_t) n + 10 + (size_t) reexec_count() + 2, sizeof *nv);
     if (!nv) return -ENOMEM;
     int k = 0, keep = -1; char xs[16];
     nv[k++] = g_self;
@@ -56,6 +56,11 @@ static long do_execve(const char*path, char**argv, char**envp) {
     { long se = sc_export(&scfd);
       if (se < 0) { exec_ids_undo(&ids); if (keep >= 0) host_close(keep); free(nv); return se; }
       if (scfd >= 0) { snprintf(scs, sizeof scs, "%d", scfd); nv[k++] = "--seccomp-fd"; nv[k++] = scs; } }
+    char urs[2 * sizeof core_sct.ur + 1];                 /* task io_uring restrictions survive execve, with or without a rootfs */
+    if (core_sct.ur.op_on || core_sct.ur.reg_on) {
+        const unsigned char *b = (const unsigned char *) &core_sct.ur;
+        for (size_t i = 0; i < sizeof core_sct.ur; i++) snprintf(urs + 2 * i, 3, "%02x", b[i]);
+        nv[k++] = "--uring-res"; nv[k++] = urs; }
     nv[k++] = "-0"; nv[k++] = n ? av[0] : (char*) gp; nv[k++] = (char*) gp;
     for (int i = 1; i < n; i++) nv[k++] = av[i];
     /* g_self is a HOST binary (bionic on Android). If the guest's LD_LIBRARY_PATH / LD_PRELOAD

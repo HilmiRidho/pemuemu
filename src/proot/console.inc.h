@@ -1,4 +1,4 @@
-/* src/proot/console.inc.h - a pty of its own for /dev/console when the guest command is an init.  Fragment of proot.h (not self-contained).  SPDX-License-Identifier: Apache-2.0
+/* src/proot/console.inc.h - a pty of its own for /dev/console when the guest command is an init or login.  Fragment of proot.h (not self-contained).  SPDX-License-Identifier: Apache-2.0
  *
  * Why: the terminal pemu runs in is already the controlling terminal of the user's shell session, so a guest getty cannot take it (TIOCSCTTY: EPERM): no login
  * prompt, no job control.  As a container runtime does, pemu gives an init a fresh pty and the monitor of the PID namespace copies bytes between it and the
@@ -20,7 +20,7 @@ static long con_ioctl(int fd, unsigned long cmd, void *arg) { return hs(HOP_ioct
 static uint32_t con_ino(uint64_t rdev) { return 0xc0000000u | (uint32_t) (rdev & 0x3fffffffu); }
 static void con_resize(void) { uint16_t ws[4]; if (con_ioctl(0, CON_TIOCGWINSZ, ws) == 0) con_ioctl(con_m, CON_TIOCSWINSZ, ws); }
 
-static int con_is_init(const char *cmd) { const char *b = strrchr(cmd, '/'); b = b ? b + 1 : cmd; return !strcmp(b, "init") || !strcmp(b, "systemd"); }
+static int con_is_init(const char *cmd) { const char *b = strrchr(cmd, '/'); b = b ? b + 1 : cmd; return !strcmp(b, "init") || !strcmp(b, "systemd") || !strcmp(b, "login"); }
 
 /* make the pty and write its host path to path.  0: ok, -1: no pty here (the caller keeps the old binding) */
 static int con_open(char *path, size_t sz) {

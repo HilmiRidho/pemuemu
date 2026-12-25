@@ -174,6 +174,30 @@ static void img_write_if_missing(const char *path, const char *text, int replace
 }
 static int img_isdir(const char *path) { uint32_t ino; struct img_st st; return vfs_lookup(IMG_ROOT, path, 1, &ino) == 0 && img_stat(ino, &st) == 0 && S_ISDIR(st.mode); }
 static int img_exists(const char *path) { uint32_t ino; return vfs_lookup(IMG_ROOT, path, 1, &ino) == 0; }
+/* login(1) and init / systemd start the session with an environment of their own, so the -e variables (DISPLAY, GALLIUM_DRIVER ... from the APK) would be
+ * lost: they are also written where a login shell reads them.  The file is rewritten on every pemu login, and removed when there is no -e. */
+static void login_env_file(const char *img, const char *const *env, int ne) {
+    static const char path[] = "/etc/profile.d/zz-pemu-env.sh";
+    char t[8192]; size_t n = 0;
+    for (int k = 0; k < ne; k++) {
+        const char *e = env[k], *eq = strchr(e, '=');
+        if (!eq || eq == e || (*e >= '0' && *e <= '9') || strspn(e, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") != (size_t) (eq - e)) continue;
+        size_t at = n; int fit = 1;
+#define PUT(s, l) do { if (n + (l) < sizeof t) { memcpy(t + n, (s), (l)); n += (l); } else fit = 0; } while (0)
+        PUT("export ", 7); PUT(e, (size_t) (eq - e)); PUT("='", 2);
+        for (const char *p = eq + 1; *p; p++) if (*p == '\'') PUT("'\\''", 4); else PUT(p, 1);
+        PUT("'\n", 2);
+#undef PUT
+        if (!fit) n = at;                                       /* never half a line */
+    }
+    t[n] = 0;
+    if (img_peek(img) < 0) return;
+    if (img_isdir("/etc/profile.d")) {
+        (void) vfs_unlink(IMG_ROOT, path, 0);
+        if (n) img_write_if_missing(path, t, 0);
+    }
+    img_unpeek();
+}
 /* *shell: the first of bash / sh that exists (the last one when none does), *has_root: /root is a directory */
 static int login_img_prep(const char *img, const char **shell, int *has_root) {
     long r = img_peek(img);
@@ -263,6 +287,7 @@ static int core_login(int *pargc, char ***pargv) {
     for (int k = 0; k < ne; k++) { char *v = strdup(env[k]), *eq = strchr(v, '='); if (eq) { *eq = 0; setenv(v, eq + 1, 1); } }
     /* command */
     int cc = argc - i; const char *shell = NULL;
+    login_env_file(rr, env, ne);                          /* on every login, so that no login shell reads the values of an earlier one */
     if (cc <= 0) {
         shell = imgshell;                                 /* the first of bash / sh that the image has */
         setenv("SHELL", shell, 1);

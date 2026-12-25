@@ -4,6 +4,7 @@
  * names the call once and gives its x86_64 syscall number (core_policy looks it up here).  Numbers are GUEST numbers (they are never passed to the host).
  *
  *   PEMU_DN_ALWAYS     -EPERM always (as a container whose seccomp profile blocks the call).
+ *   PEMU_DN_NOSYS      -ENOSYS (the new mount API): libmount and systemd then fall back to mount(2), which is emulated.
  *   PEMU_DN_NEWNS      -EPERM when the flags in arg 0 ask for a new namespace (unshare); other flags pass through to the host.
  *   PEMU_DN_TRANSLATE  not refused: with a rootfs the path is translated (name_to_handle_at); without one it passes through unchanged.
  *   PEMU_DN_TIMEX0/1   adjtimex(buf) / clock_adjtime(clk, buf): only the READ-ONLY forms go to the host (modes == 0, or ADJ_OFFSET_SS_READ),
@@ -12,7 +13,7 @@
  *
  * The policy is applied with or without a rootfs, like the ptrace refusal it replaces: unshare / setns / the mount API would change the
  * emulator process or the host mount tree either way. */
-enum { PEMU_DN_ALWAYS, PEMU_DN_NEWNS, PEMU_DN_TRANSLATE, PEMU_DN_TIMEX0, PEMU_DN_TIMEX1 };
+enum { PEMU_DN_ALWAYS, PEMU_DN_NEWNS, PEMU_DN_TRANSLATE, PEMU_DN_TIMEX0, PEMU_DN_TIMEX1, PEMU_DN_NOSYS };
 
 /* unshare(2) knows CLONE_NEWTIME (0x80) as well; clone(2) has no such flag (that bit is the exit signal), see PEMU_CLONE_NEWMASK */
 #define PEMU_UNSHARE_NEWMASK (PEMU_CLONE_NEWMASK | 0x80ULL | 0x00100000ULL /* UNSHARE_EMPTY_MNTNS: a new mount namespace as well */)
@@ -26,14 +27,14 @@ static const struct core_deny deny_tab[] = {
     { "open_by_handle_at",      304,  PEMU_DN_ALWAYS },         /* a handle names an inode, not a rootfs path (the "shocker" escape) */
     { "name_to_handle_at",      303,  PEMU_DN_TRANSLATE },      /* takes a path: resolved in the rootfs */
     /* new mount API: it would mount / move / reconfigure on the host, bypassing the bind table */
-    { "open_tree",              428,  PEMU_DN_ALWAYS },
-    { "move_mount",             429,  PEMU_DN_ALWAYS },
-    { "fsopen",                 430,  PEMU_DN_ALWAYS },
-    { "fsconfig",               431,  PEMU_DN_ALWAYS },
-    { "fsmount",                432,  PEMU_DN_ALWAYS },
-    { "fspick",                 433,  PEMU_DN_ALWAYS },
-    { "mount_setattr",          442,  PEMU_DN_ALWAYS },
-    { "open_tree_attr",         467,  PEMU_DN_ALWAYS },
+    { "open_tree",              428,  PEMU_DN_NOSYS },
+    { "move_mount",             429,  PEMU_DN_NOSYS },
+    { "fsopen",                 430,  PEMU_DN_NOSYS },
+    { "fsconfig",               431,  PEMU_DN_NOSYS },
+    { "fsmount",                432,  PEMU_DN_NOSYS },
+    { "fspick",                 433,  PEMU_DN_NOSYS },
+    { "mount_setattr",          442,  PEMU_DN_NOSYS },
+    { "open_tree_attr",         467,  PEMU_DN_NOSYS },
     /* acting on other host processes, host kernel state or the host's mounts / keyrings: refused like a container's default seccomp profile does */
     { "process_vm_readv",       310,  PEMU_DN_ALWAYS },         /* reads another process's memory by host pid (the emulator's own, or any process of this user) */
     { "process_vm_writev",      311,  PEMU_DN_ALWAYS },         /* writes another process's memory by host pid (the emulator's own, or any process of this user) */
@@ -158,6 +159,7 @@ static int core_policy(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64
     }
     const struct core_deny *d = deny_find(n);
     if (!d) return 0;
+    if (d->how == PEMU_DN_NOSYS) { *res = -ENOSYS; return 1; }
     if (deny_row_refuses(d, a0)) { log_refuse(d->how == PEMU_DN_NEWNS ? "new namespace refused (EPERM)" : "refused on purpose (EPERM): pemu cannot provide it and it would act on the host or on the emulator itself"); *res = -EPERM; return 1; }
     if (d->how == PEMU_DN_TIMEX0) { *res = core_timex(0, 0, a0); return 1; }
     if (d->how == PEMU_DN_TIMEX1) { *res = core_timex(1, a0, a1); return 1; }

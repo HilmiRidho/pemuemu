@@ -354,7 +354,7 @@ struct ur {
     struct ur_bg *bg; u32 nbg;
     int evfd; u8 evfd_async;                          /* IORING_REGISTER_EVENTFD: a hidden dup */
     u32 pers_bits[8];                                 /* registered personalities (id 1..255) */
-    u8 restricted; u32 rs_reg[2]; u32 rs_op[8]; u8 rs_flags_allowed, rs_flags_required;
+    struct ur_res res; u8 res_inherited;
     u32 napi_to, napi_n, napi_cap, *napi_ids; u8 napi_pref, napi_mode;   /* IORING_REGISTER_NAPI: busy-poll time (us), prefer flag, tracking mode, the static ids (sorted) */
     int clock;                                        /* IORING_REGISTER_CLOCK: CLOCK_MONOTONIC (1) or CLOCK_BOOTTIME (7) */
     CPU *cx;                                          /* scratch CPU the operations run on (only its registers are used) */
@@ -877,6 +877,7 @@ static long ur_setup(u32 entries, u8 *pp) {
     r->no_sqarray = !!(flags & UR_SETUP_NO_SQARRAY);
     r->sq_array = r->no_sqarray ? NULL : (u32*) (r->rings + arr_off);
     r->enabled = !(flags & UR_SETUP_R_DISABLED); r->clock = 1; r->gen = 1;
+    r->res = core_sct.ur; r->res_inherited = core_sct.ur.reg_on;
     if (flags & UR_SETUP_SQPOLL) {
         u32 idle = *(u32*) (pr + 16);
         r->sq_idle = (idle ? idle : 1000) * 1000000LL; r->sq_idle_dl = ur_mono() + r->sq_idle;
@@ -1636,9 +1637,9 @@ static long ur_prep(struct ur *r, struct ur_req *q) {
     u8 op = QOP(q), fl = QFL(q);
     if (op >= UR_OP_LAST) return -EINVAL;
     if (fl & ~UR_SQE_ALL) return -EINVAL;
-    if (r->restricted) {
-        if (!(r->rs_op[op >> 5] >> (op & 31) & 1)) return -EACCES;
-        if ((fl & ~r->rs_flags_allowed) || (fl & r->rs_flags_required) != r->rs_flags_required) return -EACCES;
+    if (r->res.op_on) {
+        if (!(r->res.op[op >> 5] >> (op & 31) & 1)) return -EACCES;
+        if ((fl & r->res.req) != r->res.req || (fl & ~(r->res.allow | r->res.req))) return -EACCES;
     }
     if (!ur_op_ok(op)) return -EOPNOTSUPP;
     u16 pers = QPERS(q);
@@ -2057,25 +2058,40 @@ static long ur_reg_probe(u64 arg, u32 nr) {
     return e;
 }
 
-static long ur_reg_restrictions(struct ur *r, u64 arg, u32 nr) {
-    if (!(r->flags & UR_SETUP_R_DISABLED)) return -EBADFD;
-    if (r->restricted) return -EBUSY;
-    if (!nr || nr > 256) return -EINVAL;
-    u32 rreg[2] = {0, 0}, rop[8] = {0}; u8 allow = 0, req = 0;
+/* io_parse_restrictions(): no entry at all denies everything */
+static long ur_parse_res(u64 arg, u32 nr, struct ur_res *out) {
+    struct ur_res t; memset(&t, 0, sizeof t);
+    if (!arg || nr > 256) return -EINVAL;
     for (u32 i = 0; i < nr; i++) {
         u8 e16[16]; long e = ur_gin(e16, arg + 16ull * i, 16); if (e < 0) return e;
         u16 opc = *(u16*) e16; u8 v = e16[2];
         switch (opc) {
-        case 0: if (v >= UR_REG_LAST) return -EINVAL; rreg[v >> 5] |= 1u << (v & 31); break;           /* IORING_RESTRICTION_REGISTER_OP */
-        case 1: if (v >= UR_OP_LAST) return -EINVAL; rop[v >> 5] |= 1u << (v & 31); break;             /* SQE_OP */
-        case 2: allow = v; break;                                                                         /* SQE_FLAGS_ALLOWED */
-        case 3: req = v; break;                                                                           /* SQE_FLAGS_REQUIRED */
+        case 0: if (v >= UR_REG_LAST) return -EINVAL; t.reg[v >> 5] |= 1u << (v & 31); t.reg_on = 1; break;   /* REGISTER_OP */
+        case 1: if (v >= UR_OP_LAST) return -EINVAL; t.op[v >> 5] |= 1u << (v & 31); t.op_on = 1; break;      /* SQE_OP */
+        case 2: t.allow = v; t.op_on = 1; break;                                                              /* SQE_FLAGS_ALLOWED */
+        case 3: t.req = v; t.op_on = 1; break;                                                                /* SQE_FLAGS_REQUIRED */
         default: return -EINVAL;
         }
     }
-    memcpy(r->rs_reg, rreg, sizeof rreg); memcpy(r->rs_op, rop, sizeof rop);
-    r->rs_flags_allowed = allow; r->rs_flags_required = req; r->restricted = 1;
+    if (!nr) t.op_on = t.reg_on = 1;
+    *out = t;
     return 0;
+}
+
+static long ur_reg_restrictions(struct ur *r, u64 arg, u32 nr) {
+    if (!(r->flags & UR_SETUP_R_DISABLED)) return -EBADFD;
+    if (r->res.op_on || r->res.reg_on) return -EBUSY;
+    return ur_parse_res(arg, nr, &r->res);
+}
+
+/* fd == -1: restrictions of the task (io_register_restrictions_task), copied into every ring it sets up from now on */
+static long ur_reg_task_restrictions(u64 arg, u32 nr) {
+    if (core_sct.ur.op_on || core_sct.ur.reg_on) return -EPERM;
+    if (!sc_nnp() && !PEMU_CAPABLE(PCAP_SYS_ADMIN)) return -EACCES;
+    if (nr != 1) return -EINVAL;
+    u8 h[16]; long e = ur_gin(h, arg, sizeof h); if (e < 0) return e;       /* struct io_uring_task_restriction: flags, nr_res, resv[3] */
+    if (*(u16*) h || *(u32*) (h + 4) || *(u32*) (h + 8) || *(u32*) (h + 12)) return -EINVAL;
+    return ur_parse_res(arg + 16, *(u16*) (h + 2), &core_sct.ur);
 }
 
 static long ur_reg_ringfds(u64 arg, u32 nr, int unreg) {
@@ -2242,7 +2258,7 @@ static long ur_napi_unregister(struct ur *r, u64 arg, u32 nr) {
 }
 
 /* ---- IORING_REGISTER_QUERY (uapi/linux/io_uring/query.h) and the "blind" opcodes ----
- * With fd == -1 the kernel takes no ring: SEND_MSG_RING, QUERY, and the task-wide RESTRICTIONS / BPF_FILTER (these two are not emulated: EINVAL).
+ * With fd == -1 the kernel takes no ring: SEND_MSG_RING, QUERY, and the task-wide RESTRICTIONS / BPF_FILTER (BPF_FILTER is not emulated: EINVAL).
  * QUERY is a chain of struct io_uring_query_hdr { next_entry, query_data, query_op, size, result, resv[3] } (40 bytes); each entry is answered in place:
  * `result` gets the error of that entry, `size` the bytes written, the rest of the guest's buffer (up to its own `size`) is zeroed. */
 #define UR_QUERY_OPCODES 0
@@ -2317,7 +2333,9 @@ static long ur_send_msg_ring(u64 arg, u32 nr) {
     return 0;
 }
 static long ur_register_blind(u32 op, u64 arg, u32 nr) {
+    if (core_sct.ur.reg_on && !(core_sct.ur.reg[op >> 5] >> (op & 31) & 1)) return -EACCES;
     switch (op) {
+    case UR_REG_RESTRICTIONS: return ur_reg_task_restrictions(arg, nr);
     case UR_REG_SEND_MSG_RING: return ur_send_msg_ring(arg, nr);
     case UR_REG_QUERY: return ur_query(arg, nr);
     }
@@ -2326,7 +2344,8 @@ static long ur_register_blind(u32 op, u64 arg, u32 nr) {
 
 static long ur_register_op(struct ur *r, u32 op, u64 arg, u32 nr) {
     long e;
-    if (r->restricted && op != UR_REG_ENABLE_RINGS ? !(r->rs_reg[op >> 5] >> (op & 31) & 1) : 0) return -EACCES;
+    /* a disabled ring is exempt from its own register restrictions, not from inherited ones */
+    if (r->res.reg_on && (r->enabled || r->res_inherited) && !(r->res.reg[op >> 5] >> (op & 31) & 1)) return -EACCES;
     switch (op) {
     case UR_REG_BUFFERS: return ur_reg_bufs(r, arg, nr, 0);
     case UR_UNREG_BUFFERS:

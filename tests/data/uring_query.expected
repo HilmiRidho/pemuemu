@@ -23,7 +23,7 @@ zcrx q=0
 zcrx.result=-95
 op38=-22
 op39 badfd=-22
-blind restrictions=-22
+blind restrictions=-13
 blind bad fd op35 null=0
 setup1>=0=1
 setup2>=0=1
