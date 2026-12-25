@@ -318,7 +318,9 @@ static long fileattr_sys(CPU *c, u64 n, u64 dfd, u64 path, u64 uattr, u64 usize,
     if (af & ~0x1100ULL) return -EINVAL;                                              /* AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH only */
     if (usize < 24) return -EINVAL;                                                   /* FILE_ATTR_SIZE_VER0 */
     if (usize > 4096) return -E2BIG;
-    if (!uattr || !p) return -EFAULT;
+    char first = 0;                                                                   /* getname_maybe_null(): with AT_EMPTY_PATH, NULL counts as "" */
+    if (!uattr) return -EFAULT;
+    if (p ? guest_copy(0, (void*) p, &first, 1) < 0 : !(af & 0x1000)) return -EFAULT;
     memset(&fa, 0, sizeof fa);
     if (set) {
         if (guest_copy(0, (void*) uattr, tail, (size_t) usize) < 0) return -EFAULT;
@@ -326,9 +328,11 @@ static long fileattr_sys(CPU *c, u64 n, u64 dfd, u64 path, u64 uattr, u64 usize,
         memcpy(&fa, tail, 24);
         if (fa.xflags >> 32) return -EINVAL;
     }
-    if (!*p) { if (!(af & 0x1000)) return -ENOENT; fd = (long) dfd; }
+    if (!first && !(af & 0x1000)) return -ENOENT;
+    if (!first && (int) dfd != AT_FDCWD) fd = (long) (int) dfd;
     else {
-        fd = gsub(c, 257, dfd, path, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | ((af & 0x100) ? O_NOFOLLOW : 0), 0);
+        if (!first) p = ".";                                                          /* "" at AT_FDCWD: the current directory */
+        fd = gsub(c, 257, dfd, (u64) (uintptr_t) p, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC | ((af & 0x100) ? O_NOFOLLOW : 0), 0);
         if (fd == -ELOOP && (af & 0x100)) return -EOPNOTSUPP;
         if (fd < 0) return fd;
         opened = 1;

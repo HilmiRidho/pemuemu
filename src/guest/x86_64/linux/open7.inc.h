@@ -48,8 +48,17 @@ static int open7(CPU *c, u64 n, u64 a0, u64 a1, u64 a2, u64 a3, long *res) {
         memcpy(how, b, sizeof how);
         fl = how[0]; mode = how[1];
         if ((fl & ~(O7_VALID | O7_REGULAR)) || ((fl & O7_REGULAR) && (fl & (O_DIRECTORY | O_PATH)))) { *res = -EINVAL; return 1; }
+        /* build_open_flags(): the resolve checks, the same with a rootfs, an image or the host */
+        if ((how[2] & ~0x3fULL) || (how[2] & 0x18) == 0x18 /*RESOLVE_BENEATH | RESOLVE_IN_ROOT*/) { *res = -EINVAL; return 1; }
+        if ((how[2] & 0x20 /*RESOLVE_CACHED*/) && (fl & (O_CREAT | O_TRUNC | 020000000 /*__O_TMPFILE*/)) &&
+            !(mode & ~07777ULL) && (!mode || (fl & (O_CREAT | 020000000)))) { *res = -EAGAIN; return 1; }
     }
-    if (!(fl & (O7_EMPTYPATH | O7_REGULAR))) return 0;
+    if (!(fl & (O7_EMPTYPATH | O7_REGULAR))) {
+        if (n != 437 || a3 == sizeof how) return 0;
+        /* a longer struct with a zero tail (checked above) is valid up to a page: pass the known 24 bytes on, the paths below take no more than 64 */
+        *res = gsub(c, 437, dfd, path, (u64) (uintptr_t) how, sizeof how);
+        return 1;
+    }
     char first = 1, self[40];
     if ((fl & O7_EMPTYPATH) && (!path || guest_copy(0, (void*) (uintptr_t) path, &first, 1) < 0)) { *res = -EFAULT; return 1; }
     fl &= ~O7_EMPTYPATH;
