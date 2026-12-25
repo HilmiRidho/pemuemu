@@ -60,7 +60,8 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     case 93: { long r = force_acc(hs(HOP_fchown, (long) a0, (long) chown_id(a1, core_uid, getuid()), (long) chown_id(a2, core_gid, getgid()), 0, 0, 0));
                if (r == 0) { fcap_kill_fd((int) a0); own_chown(NULL, 0, (int) a0, a1, a2); }
                RET(r); }
-    case 91: RET(core_force_c(hs(HOP_fchmod, (long) a0, (long) a1, 0, 0, 0, 0), PCM(PCAP_FOWNER)));
+    case 91: { long r = hs(HOP_fchmod, (long) a0, (long) a1, 0, 0, 0, 0);    /* Android: EACCES for /dev/pts/N, fatal to login(1) */
+        RET((r == -EPERM || r == -EACCES) && PEMU_CAPABLE(PCAP_FOWNER) ? 0 : r); }
     case 190: { const char *xn; long e = fcap_xname(a1, &xn, 1, a2, a3); if (e) RET(e);      /* security.capability of a host file: PEMU_FCAP_XA (fake_cap.inc.h) */
                 RET(core_force_c(hs(HOP_fsetxattr, (long) a0, (long) xn, (long) a2, (long) a3, (long) a4, 0), PCAP_XATTR_MASK)); }
     case 193: { if (core_fuse_sys(n, a0, a1, a2, a3, res)) return 1;    /* an fd of a FUSE mount: its server answers */
