@@ -21,6 +21,7 @@ int main(int argc, char**argv) {
     if (a >= argc) return usage_brief();
     { const char *ht = getenv(PEMU_HOST_TMP_ENV);        /* from `pemu login`: kept here, not in the environment the guest gets */
       if (ht) { if (!core_htmp[0]) snprintf(core_htmp, sizeof core_htmp, "%s", ht); unsetenv(PEMU_HOST_TMP_ENV); } }
+    con_want = core_pidns && !core_reexec && con_is_init(argv[a]);   /* an init gets a console pty (console.inc.h) */
     if (core_finish() < 0) return 1;
     sysv_start();                                   /* System V IPC session (shm.inc.h): the launching pemu makes it, an execve'd one joins it; with or without a rootfs */
     pns_start();                                    /* PID namespaces: the session's table (pidns.inc.h) */

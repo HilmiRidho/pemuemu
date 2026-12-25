@@ -138,6 +138,9 @@ static long core_name_to_handle_at(uint64_t dirfd, const char *path, uint64_t ha
         if (pr < 0) return pr;
         if (pr == 0 && img_is(host)) { struct img_st st; long r = vfs_stat(IMG_ROOT, img_gp(host), fol, &st); return r < 0 ? r : -EOPNOTSUPP; }
     }
+    /* AT_EMPTY_PATH on an fd of the image: the same answer as by name.  The host would make a handle of pemu's placeholder, and systemd takes "the directory
+     * has a handle, the entry in it has none" for a mount point, then fails on umount2 (status 243/CREDENTIALS) */
+    { struct vfs_rec rc; if (img_on && path && !*path && (flags & 0x1000) && vfs_rec((long) (int) dirfd, &rc)) return -EOPNOTSUPP; }
 #ifdef HOP_name_to_handle_at
     return core_callat(HOP_name_to_handle_at, (long) dirfd, path, !!(flags & 0x400), (long) handle, (long) mount_id, (long) flags, 0);
 #else

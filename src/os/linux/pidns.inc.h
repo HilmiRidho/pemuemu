@@ -552,6 +552,12 @@ static void pns_init_fwd(int s, siginfo_t *si, void *uc) {     /* only the monit
     (void) uc;
     if (pns_init_first > 0 && si->si_pid == pns_session_init_parent) host_kill(pns_init_first, s);
 }
+/* the console relay's view of the wait loop below */
+static pid_t con_first; static int con_status;
+static void pns_con_reaped(pid_t w, int *st) {
+    pns_reaped((int) w, st);
+    if (w == con_first) { con_status = *st; con_first = 0; pns_init_first = 0; if (killall) pns_exit(); }
+}
 /* Returns 0 only in the new guest process (number 1); the caller of this never leaves it. */
 static int pns_session(void) {
     if (!pns_dir[0]) { core_err("pemu: PID namespace: no session directory (set PEMU_TMPDIR, or use --host-pids)\n"); return -1; }
@@ -570,6 +576,7 @@ static int pns_session(void) {
         core_top = host_getpid();
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != self) host_exit(1);
+        con_child();
         return 0;
     }
     pns_fork_parent(&f, g);
@@ -579,7 +586,8 @@ static int pns_session(void) {
     sa.sa_sigaction = pns_init_fwd; sa.sa_flags = SA_SIGINFO;
     sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL); sigaction(SIGUSR1, &sa, NULL); sigaction(SIGUSR2, &sa, NULL);
     int st, done = 0; pid_t w;
-    for (;;) {
+    if (con_m >= 0) { con_first = g; con_status = 0; con_relay(g, pns_con_reaped); fst = con_status; }
+    else for (;;) {
         w = host_waitpid(-1, &st, 0);
         if (w < 0) { if (errno == EINTR) continue; break; }
         pns_reaped((int) w, &st);
