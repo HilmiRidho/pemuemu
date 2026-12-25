@@ -28,7 +28,7 @@ static long cpuinfo_fd(long hostflags) {
         }
     }
     free(b);
-    return fd >= 0 ? fd : -EACCES;
+    return fd >= 0 ? fake_ro(fd, hostflags) : -EACCES;
 }
 /* files the emulator serves itself: /proc/cpuinfo and the guest's own /proc/self/cmdline and /proc/self/auxv */
 static int is_cpuinfo(const char*p, long hostflags) { return p && (hostflags & O_ACCMODE) == O_RDONLY && (!strcmp(p, "/proc/cpuinfo") || is_cmdline(p) || is_auxv(p) || is_maps(p)); }

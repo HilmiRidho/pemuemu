@@ -4,6 +4,7 @@ static void deliver_sig(CPU*c, int s);
 static void pns_unkill_set(int s, int dfl);             /* a guest init ignores what it leaves at SIG_DFL (pidns.inc.h) */
 static void pns_unkill_arm(void);
 static void pns_unkill_disarm(void);
+static int pns_am_init(void);
 static void pns_robust_exit(int all);                   /* robust futexes of a dying process (pidns_futex.inc.h) */
 static void pns_siginfo(void *info);                    /* si_pid in the numbering of the PID namespace (pidns.inc.h) */
 struct gsa { u64 handler, flags, restorer, mask; };
@@ -131,6 +132,8 @@ static void fault_detail(siginfo_t *si, u64 pc) {
     log_ev("guest-fault", 0, "  %s", rg);
 }
 static void hsegv(int s, siginfo_t*si, void*u) {
+    /* sent by a process (si_code <= 0), not raised by the CPU: a PID namespace init that left it at SIG_DFL never gets it (sig_task_ignored) */
+    if (si && si->si_code <= 0 && gsa[s].handler == 0 && pns_am_init()) return;
 #ifdef HAVE_JIT
     if (g_jit_on) jit_fault(u, g_cur);                                     /* fault inside translated code: recover the guest rip */
 #else

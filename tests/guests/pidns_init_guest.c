@@ -13,6 +13,10 @@
 #include <unistd.h>
 static void nap(int s) { struct timespec t = { s, 0 }; while (nanosleep(&t, &t) < 0) ; }
 static int fail(const char *w) { printf("pid1: FAIL %s\n", w); return 1; }
+static volatile int caught;
+static void on_fault(int s) { (void) s; caught++; }
+/* a child sends s to init */
+static void from_child(int s) { pid_t c = fork(); if (c == 0) { kill(1, s); syscall(SYS_tgkill, 1, 1, s); _exit(0); } waitpid(c, 0, 0); }
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "wait")) { printf("up\n"); fflush(stdout); nap(3); return 9; }
     if (argc > 1 && !strcmp(argv[1], "reboot")) { syscall(SYS_reboot, 0xfee1dead, 672274793, 0x01234567, 0); nap(5); return 0; }
@@ -20,6 +24,12 @@ int main(int argc, char **argv) {
     if (getppid() != 0) return fail("getppid is not 0");
     if (kill(1, SIGUSR1) != 0) return fail("kill(1, SIGUSR1)");               /* no handler: dropped, we are still here */
     nap(1);
+    const int fs[2] = { SIGSEGV, SIGBUS };
+    for (int i = 0; i < 2; i++) {                                              /* sent, not a CPU fault: dropped at SIG_DFL, delivered to a handler */
+        from_child(fs[i]); raise(fs[i]);
+        signal(fs[i], on_fault); caught = 0; from_child(fs[i]); raise(fs[i]); if (!caught) return fail("a sent SIGSEGV / SIGBUS does not reach init's handler");
+        signal(fs[i], SIG_DFL); from_child(fs[i]); raise(fs[i]);
+    }
     int pf[2]; if (pipe(pf)) return fail("pipe");
     pid_t c = fork();
     if (c == 0) {                                                              /* child: forks a grandchild and exits at once */

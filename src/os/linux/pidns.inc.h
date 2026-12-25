@@ -23,7 +23,7 @@
 #define PNS_PID_MAX 4194304
 #define PNS_INO_BASE 0xf0000000u
 
-struct pns_ns { int used, parent, level, init, next, dead, reboot, noexec, pid_max; uint32_t serial; };   /* pid_max: 0 = PNS_PID_MAX */   /* init: host pid, 0 before the first task */
+struct pns_ns { int used, parent, level, init, next, dead, reboot, noexec, pid_max, fault_h; uint32_t serial; };   /* fault_h: PNS_FH_* of init */   /* pid_max: 0 = PNS_PID_MAX */   /* init: host pid, 0 before the first task */
 struct pns_task {
     int used, htid, htgid, ns, child_ns, reaped;   /* ns: active namespace; child_ns: pid_for_children, -1 = same as ns */
     int nr[PNS_MAX_LEVEL + 1];                     /* nr[1 .. level of ns]; level 0 is htid */
@@ -358,7 +358,11 @@ static int pns_exists(void) {
 /* ---- a guest init and default signals (SIGNAL_UNKILLABLE, kernel/signal.c): a signal it left at SIG_DFL is dropped, whoever sends it (terminal, host, ancestor).
  * Guest-sent ones are dropped by pns_signal(); for the others the host disposition is SIG_IGN, which, unlike an empty handler, causes no EINTR.
  * pns_unkill records what was changed, so that a forked child and an execve (the new image arms itself again) get SIG_DFL back.
- * Not covered: SIGCHLD (SIG_IGN would auto-reap), the signals whose default does nothing, and the fault signals (the kernel forces those on init too). */
+ * Not covered: SIGCHLD (SIG_IGN would auto-reap), the signals whose default does nothing, and the fault signals.  A real fault is forced on init too, but one
+ * that is only SENT (kill, tgkill, sigqueue) is dropped like any other.  SIGILL / SIGFPE / SIGTRAP / SIGSYS need nothing here.  SIGSEGV / SIGBUS do: pemu's own
+ * host handler (hsegv) is installed whatever the guest chose, so SigCgt says nothing about them.  init records in the table whether it left them at SIG_DFL
+ * (pns_signal drops them at the sender: no EINTR in init), and hsegv drops one that came from outside the guest. */
+#define PNS_FH_BIT(s) ((s) == SIGSEGV ? 1 : (s) == SIGBUS ? 2 : 0)
 static u64 pns_unkill;
 static int pns_unkill_sig(int s) {
     return s >= 1 && s <= 64 && s != SIGKILL && s != SIGSTOP && s != SIGCHLD && s != SIGCONT && s != SIGURG && s != SIGWINCH
@@ -372,9 +376,18 @@ static void pns_unkill_set_as(int s, int dfl, int init) {   /* init: the caller 
     if (dfl && init) { pns_disp(s, SIG_IGN); pns_unkill |= 1ULL << (s - 1); }
     else pns_unkill &= ~(1ULL << (s - 1));
 }
-static void pns_unkill_set(int s, int dfl) { if (pns_unkill_sig(s)) pns_unkill_set_as(s, dfl, dfl && pns_am_init()); }
+static void pns_unkill_set(int s, int dfl) {
+    if (pns_unkill_sig(s)) { pns_unkill_set_as(s, dfl, dfl && pns_am_init()); return; }
+    if (!PNS_FH_BIT(s) || !pns_am_init()) return;
+    pns_lock();
+    if (dfl) pns_tab->ns[pns_me].fault_h &= ~PNS_FH_BIT(s); else pns_tab->ns[pns_me].fault_h |= PNS_FH_BIT(s);
+    pns_unlock();
+}
 static void pns_unkill_arm(void) {                         /* every signal still at the host default */
     if (!pns_am_init()) return;
+    pns_lock();                                            /* from gsa[]: inherited by fork, all SIG_DFL after execve */
+    pns_tab->ns[pns_me].fault_h = (gsa[SIGSEGV].handler ? PNS_FH_BIT(SIGSEGV) : 0) | (gsa[SIGBUS].handler ? PNS_FH_BIT(SIGBUS) : 0);
+    pns_unlock();
     for (int s = 1; s <= 64; s++) {
         struct sigaction old;
         if (pns_unkill_sig(s) && sigaction(s, NULL, &old) == 0 && old.sa_handler == SIG_DFL) pns_unkill_set_as(s, 1, 1);
@@ -601,13 +614,17 @@ static int pns_session(void) {
 }
 
 /* ---- signals */
-static int pns_sig_wanted(int pid, int sig) {              /* the target has a handler for sig, or blocks it (sigwait / signalfd) */
+static int pns_sig_wanted(int pid, int ns, int sig) {              /* the target has a handler for sig, or blocks it (sigwait / signalfd) */
     char p[40], b[4096]; snprintf(p, sizeof p, "/proc/%d/status", pid);
     int fd = host_open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) return 0;
     ssize_t k = host_read(fd, b, sizeof b - 1); host_close(fd); if (k <= 0) return 0;
     b[k] = 0;
     unsigned long long m = 0;
-    for (int w = 0; w < 2; w++) {
+    if (PNS_FH_BIT(sig)) {                                 /* SigCgt shows pemu's hsegv: ask the table instead */
+        pns_lock(); int h = pns_tab->ns[ns].fault_h & PNS_FH_BIT(sig); pns_unlock();
+        if (h) return 1;
+    }
+    for (int w = PNS_FH_BIT(sig) ? 1 : 0; w < 2; w++) {
         char *l = strstr(b, w ? "\nSigBlk:" : "\nSigCgt:");
         if (l) m |= strtoull(l + 8, NULL, 16);
     }
@@ -628,7 +645,7 @@ static int pns_signal(int h, int sig) {
         return 0;
     }
     if (sig == SIGCONT) return 0;
-    return !pns_sig_wanted(tgid, sig);
+    return !pns_sig_wanted(tgid, ns, sig);
 }
 /* reboot(2) inside a namespace (reboot_pid_ns): -EINVAL for an unknown command, else does not return */
 static long pns_reboot(unsigned cmd) {

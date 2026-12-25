@@ -340,6 +340,18 @@ static long mi_epoll_wait(int ep, uint8_t *out, int max, int tmo_ms, long sm) {
     free(h);
     return ret;
 }
+/* A memfd is always read-write, the /proc file it stands for was opened read-only: open it again with O_RDONLY, so that F_GETFL says so and a write is EBADF.
+ * The descriptor keeps its number (the lowest free one, as open() promises).  When the reopen fails the read-write one stays (is_fake_ro answers F_GETFL). */
+static long fake_ro(long fd, long hf) {
+    struct stat st;
+    if (fd < 0 || (hf & (O_WRONLY | O_RDWR)) || host_fstat((int) fd, &st) != 0 || !S_ISREG(st.st_mode)) return fd;     /* a pipe (no memfd) is left alone */
+    char p[40]; snprintf(p, sizeof p, "/proc/self/fd/%ld", fd);
+    int r = host_open(p, O_RDONLY | O_CLOEXEC);
+    if (r < 0) return fd;
+    hs(HOP_dup3, r, fd, (hf & O_CLOEXEC) ? O_CLOEXEC : 0, 0, 0, 0);
+    host_close(r);
+    return fd;
+}
 /* memfd with the fake content; LONG_MIN = `g` is not a fake file */
 static long fakeproc_open(const char *g, long hf) {
     if (strncmp(g, "/proc/", 6)) return LONG_MIN;
@@ -352,5 +364,5 @@ static long fakeproc_open(const char *g, long hf) {
     if (fd < 0) return fd;
     if (host_write((int) fd, b, (size_t) n) != n || host_lseek((int) fd, 0, SEEK_SET) < 0) { host_close((int) fd); return -EIO; }
     if (wr && pns_wopen_view) pns_wopen_view(g, (int) fd);
-    return fd;
+    return fake_ro(fd, hf);
 }

@@ -30,7 +30,7 @@ static long bytes_fd(const char*name, const void*b, size_t len, long hostflags) 
             if (host_write(pp[1], b, len) == (ssize_t) len) { host_close(pp[1]); fd = pp[0]; } else { host_close(pp[0]); host_close(pp[1]); }
         }
     }
-    return fd >= 0 ? fd : -EACCES;
+    return fd >= 0 ? fake_ro(fd, hostflags) : -EACCES;
 }
 static long auxv_fd(long hostflags) { return bytes_fd("pemu-auxv", g_auxv, g_auxv_n * 16, hostflags); }
 static long cmdline_fd(long hostflags) { return bytes_fd("pemu-cmdline", (const void*) g_arg_lo, (size_t)(g_arg_hi - g_arg_lo), hostflags); }
@@ -271,5 +271,5 @@ static long maps_fd(const char *p, long hostflags, int code) {
     }
 #endif
     free(in); free(out);
-    return fd >= 0 ? fd : -EACCES;
+    return fd >= 0 ? fake_ro(fd, hostflags) : -EACCES;
 }
