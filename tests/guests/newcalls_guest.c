@@ -11,6 +11,22 @@
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+/* the headers of an older libc (Debian 12: linux-libc-dev 6.1) lack these numbers; they are the same on every architecture */
+#ifndef SYS_cachestat
+#define SYS_cachestat 451
+#endif
+#ifndef SYS_futex_waitv
+#define SYS_futex_waitv 449
+#endif
+#ifndef SYS_futex_wake
+#define SYS_futex_wake 454
+#endif
+#ifndef SYS_futex_wait
+#define SYS_futex_wait 455
+#endif
+#ifndef SYS_futex_requeue
+#define SYS_futex_requeue 456
+#endif
 #define S(...) syscall(__VA_ARGS__)
 #define BAD ((void*) 0x1000)
 #define U32 0x02

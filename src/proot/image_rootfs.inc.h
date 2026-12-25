@@ -201,15 +201,38 @@ static long img_lockb1(int type, int wait) { struct img_flock fl = { (short) typ
 static void pn_reset(void);                                                  /* image_notify.inc.h, which comes later */
 static void wm_clear(void);                                                  /* image_wmap.inc.h, which comes later */
 static void lk_clear(void);                                                  /* image_lock.inc.h, which comes later */
+/* AF_UNIX sockets of the image live as host files below img_run (socket.inc.h).  Nothing removes one when its server dies (a killed init, a crashed dbus), and on
+ * a real system /run and /tmp start empty at every boot, so the next boot found them and bind() answered "Address already in use": systemd's /run/systemd/private,
+ * journald's and creds' sockets all failed that way (systemd does not unlink an old socket before bind).  Whoever has the image alone calls this: no server can be
+ * alive, so every socket below img_run is a leftover.  Only sockets are removed, and only on the run directory's own device; the pemu-internal directories are skipped. */
+static void img_sock_sweep(int dfd, dev_t dev, int depth, int top) {          /* consumes dfd */
+    DIR *dp = fdopendir(dfd); if (!dp) { host_close(dfd); return; }
+    int fd = dirfd(dp); struct dirent *e;
+    while ((e = readdir(dp))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || (top && !strncmp(e->d_name, ".pemu-", 6))) continue;
+        struct stat st; if (host_fstatat(fd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) continue;
+        if (S_ISSOCK(st.st_mode)) (void) unlinkat(fd, e->d_name, 0);
+        else if (S_ISDIR(st.st_mode) && st.st_dev == dev && depth < 64) {
+            int sub = host_openat(fd, e->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub >= 0) img_sock_sweep(sub, dev, depth + 1, 0);
+        }
+    }
+    closedir(dp);
+}
+static void img_sock_clear(void) {
+    struct stat st; if (!img_run[0] || host_lstat(img_run, &st) < 0 || !S_ISDIR(st.st_mode)) return;
+    int fd = host_open(img_run, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); if (fd < 0) return;
+    img_sock_sweep(fd, st.st_dev, 0, 1);
+}
 static void img_session_begin(void) {
     img_sess = host_getpid();
-    if (img_lockb1(1 /* F_WRLCK */, 0) == 0) { wm_clear(); (void) img_sweep(); pn_reset(); img_mc_clear(); lk_clear(); }   /* nobody else is running: what an earlier crashed session left is freed (shared maps are written back first), and its inotify watches are dead */
+    if (img_lockb1(1 /* F_WRLCK */, 0) == 0) { wm_clear(); (void) img_sweep(); pn_reset(); img_mc_clear(); lk_clear(); img_sock_clear(); }   /* nobody else is running: what an earlier crashed session left is freed (shared maps are written back first), and its inotify watches are dead */
     img_lockb1(0 /* F_RDLCK */, 1);                                          /* waits for a sweep of another session, then stays a reader */
 }
 static void img_session_end(void) {
     if (!img_on || img_sess != host_getpid()) return;
     img_sess = 0;
-    if (img_lockb1(1, 0) == 0) { wm_clear(); (void) img_sweep(); img_mc_clear(); lk_clear(); }      /* the last guest of the last session: shared maps are written back */
+    if (img_lockb1(1, 0) == 0) { wm_clear(); (void) img_sweep(); img_mc_clear(); lk_clear(); img_sock_clear(); }      /* the last guest of the last session: shared maps are written back */
     img_lockb1(2 /* F_UNLCK */, 0);
 }
 #endif /* IMG_GLUE_H */

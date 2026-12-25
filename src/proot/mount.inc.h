@@ -29,13 +29,45 @@ static long core_fuse_mount(const char *src, const char *tgt, const char *fstype
     if (e < 0) { fuse_teardown(root); return e == -ENOSPC ? -ENOSPC : -ENOENT; }
     return 0;
 }
+/* mount --bind FILE FILE with both files in the image (systemd: /run/machine-id over /etc/machine-id, "Failed to mount /run/machine-id (MS_BIND): Operation not
+ * permitted").  The bind table maps host paths, and a path of the image is not one, so the file cannot be mounted over; the target gets the content of the source
+ * instead, which is what a reader of /etc/machine-id sees through the mount.  Later writes to the source do not show in the target (a snapshot), and there is
+ * nothing to unmount.  Small regular files only; directories and everything else stay EPERM. */
+static long core_img_filebind(const char *gs, const char *gt) {
+    uint32_t si, ti; struct img_st a, b; long r;
+    if ((r = vfs_lookup(IMG_ROOT, gs, 1, &si)) < 0 || (r = vfs_lookup(IMG_ROOT, gt, 1, &ti)) < 0) return r;
+    if ((r = img_stat(si, &a)) < 0 || (r = img_stat(ti, &b)) < 0) return r;
+    if (!S_ISREG(a.mode) || !S_ISREG(b.mode)) return PLOG_REFUSE(EPERM, "mount --bind: only a regular file of the image can be bound over another one (directories cannot: they are not host paths)");
+    if (a.size > (1u << 20)) return PLOG_REFUSE(EPERM, "mount --bind: the file of the image is too large to stand in for a bind (1 MiB)");
+    if (si == ti) return 0;
+    if (b.iflags & 0x30) return -EPERM;                           /* chattr +i / +a */
+    if ((r = vfs_perm(ti, 2)) < 0) return r;
+    if ((r = img_truncate(ti, 0)) < 0) return r;
+    unsigned char buf[8192]; uint64_t off = 0;
+    for (;;) {
+        long n = img_read(si, off, buf, sizeof buf); if (n < 0) return n; if (n == 0) break;
+        long w = img_write(ti, off, buf, (size_t) n); if (w != n) return w < 0 ? w : -EIO;
+        off += (uint64_t) n;
+    }
+    vfs_killpriv(ti);
+    return 0;
+}
 static long core_mount(const char *src, const char *tgt, unsigned long flags) {
     if (!core_on || !PEMU_CAPABLE(PCAP_SYS_ADMIN)) return PLOG_REFUSE(EPERM, "mount: needs a rootfs and fake root");
+    if ((flags & PEMU_MS_BIND) && (flags & PEMU_MS_REMOUNT) && tgt) {     /* mount(NULL, T, NULL, MS_BIND|MS_REMOUNT|MS_RDONLY ...): the flags are not enforced, so only the target has to exist */
+        char ht0[PEMU_HP], gt0[PATH_MAX]; long q = core_path(AT_FDCWD, tgt, 1, ht0, sizeof ht0, gt0); if (q < 0) return q;
+        struct stat s0; if (q == 0 && img_on && img_is(ht0)) { struct img_st is0; uint32_t i0; if ((q = vfs_lookup(IMG_ROOT, gt0, 1, &i0)) < 0 || (q = img_stat(i0, &is0)) < 0) return q; return 0; }
+        return host_stat(ht0, &s0) < 0 ? -errno : 0;
+    }
     if (!(flags & PEMU_MS_BIND) || !src || !tgt) return PLOG_REFUSE(EPERM, "mount: only MS_BIND is supported, other mount types are refused");
     char hs_[PEMU_HP], ht[PEMU_HP], gs[PATH_MAX], gt[PATH_MAX]; struct stat a, b;
     long r = core_path(AT_FDCWD, src, 1, hs_, sizeof hs_, gs); if (r < 0) return r;
     if (r == 1) { snprintf(hs_, sizeof hs_, "%s", src); }
-    if (img_on && img_is(hs_)) return PLOG_REFUSE(EPERM, "mount --bind: a path of the image cannot be bound somewhere else (it is not a host path)");
+    if (img_on && img_is(hs_)) {
+        long q = core_path(AT_FDCWD, tgt, 1, ht, sizeof ht, gt); if (q < 0) return q;
+        if (q == 0 && img_is(ht)) return core_img_filebind(gs, gt);
+        return PLOG_REFUSE(EPERM, "mount --bind: a path of the image cannot be bound somewhere else (it is not a host path)");
+    }
     r = core_path(AT_FDCWD, tgt, 1, ht, sizeof ht, gt); if (r < 0) return r;
     if (r == 1) return PLOG_REFUSE(EPERM, "mount: target is a raw bind (/dev /proc /sys)");
     if (host_stat(hs_, &a) < 0) return -errno;

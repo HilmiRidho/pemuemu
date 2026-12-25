@@ -367,16 +367,17 @@ static int pns_unkill_sig(int s) {
 static int pns_am_init(void) { return pns_mylevel && pns_tab && pns_tab->ns[pns_me].init == (int) host_getpid(); }
 static void pns_disp(int s, void (*h)(int)) { struct sigaction sa; memset(&sa, 0, sizeof sa); sigemptyset(&sa.sa_mask); sa.sa_handler = h; sigaction(s, &sa, NULL); }
 /* the guest set signal s to SIG_DFL (dfl) or to something else */
-static void pns_unkill_set(int s, int dfl) {
+static void pns_unkill_set_as(int s, int dfl, int init) {   /* init: the caller knows whether this process is the init (one getpid for a whole loop, not one per signal) */
     if (!pns_unkill_sig(s)) return;
-    if (dfl && pns_am_init()) { pns_disp(s, SIG_IGN); pns_unkill |= 1ULL << (s - 1); }
+    if (dfl && init) { pns_disp(s, SIG_IGN); pns_unkill |= 1ULL << (s - 1); }
     else pns_unkill &= ~(1ULL << (s - 1));
 }
+static void pns_unkill_set(int s, int dfl) { if (pns_unkill_sig(s)) pns_unkill_set_as(s, dfl, dfl && pns_am_init()); }
 static void pns_unkill_arm(void) {                         /* every signal still at the host default */
     if (!pns_am_init()) return;
     for (int s = 1; s <= 64; s++) {
         struct sigaction old;
-        if (pns_unkill_sig(s) && sigaction(s, NULL, &old) == 0 && old.sa_handler == SIG_DFL) pns_unkill_set(s, 1);
+        if (pns_unkill_sig(s) && sigaction(s, NULL, &old) == 0 && old.sa_handler == SIG_DFL) pns_unkill_set_as(s, 1, 1);
     }
 }
 static void pns_unkill_disarm(void) {

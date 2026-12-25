@@ -188,6 +188,31 @@ static long pns_statfd(const char *path, int status, long hostflags) {
     }
     return bytes_fd("pemu-procstat", out, o, hostflags);
 }
+/* /proc/<pid>/fdinfo/<fd> of a pidfd with the numbers of the reader's namespace.  The kernel prints "Pid:" and "NSpid:" as seen from the reader's PID namespace
+ * (0 = not visible from it, -1 = the process is gone); the host prints host numbers.  systemd (pidref_verify, pidref_is_my_child: "Can't determine if process N
+ * is our child, assuming it is not: No such process") reads the "Pid:" line of a pidfd and compares it with the number fork() returned, so a host number made
+ * every child of init look like somebody else's, and units whose service process systemd had to track never started.  Other fdinfo files have neither line
+ * and pass unchanged.  -errno or an fd */
+static long pns_fdinfofd(const char *path, long hostflags) {
+    char in[4096], out[4800];
+    int fd = host_open(path, O_RDONLY | O_CLOEXEC); if (fd < 0) return -errno;
+    size_t len = 0, o = 0; ssize_t r;
+    while (len < sizeof in - 1 && (r = host_read(fd, in + len, sizeof in - 1 - len)) > 0) len += (size_t) r;
+    host_close(fd); in[len] = 0;
+    for (char *l = in; *l && o + 450 < sizeof out; ) {
+        char *e = strchr(l, '\n'); size_t ll = e ? (size_t) (e - l) : strlen(l);
+        int pid = !strncmp(l, "Pid:", 4), nspid = !strncmp(l, "NSpid:", 6);
+        int h = (pid || nspid) ? (int) strtol(l + (pid ? 4 : 6), NULL, 10) : 0;
+        if ((pid || nspid) && h > 0) {
+            if (pid) o += (size_t) snprintf(out + o, sizeof out - o, "Pid:\t%d", pns_h2v(h));
+            else { char v[400]; pns_levels(h, v, sizeof v); o += (size_t) snprintf(out + o, sizeof out - o, "NSpid:\t%s", v); }
+        } else { memcpy(out + o, l, ll); o += ll; }
+        out[o++] = '\n';
+        if (!e) break;
+        l = e + 1;
+    }
+    return bytes_fd("pemu-fdinfo", out, o, hostflags);
+}
 /* /proc/<pid>/cmdline of another process: the host's is the command line of pemu (host paths, internal options); serve the guest's.
  * Every task is an image made by do_execve(): ... -0 ARGV0 PROGRAM ARGS (or a fork of one). */
 static long pns_cmdfd(int hpid, const char *path, long hostflags) {
@@ -645,6 +670,7 @@ static long pns_inner(CPU*c, int*noset) {
                     if (ns >= 0) { r = pns_nsfd(ns, hf); goto out; }
                     if (!strcmp(pp.leaf, "cmdline") && pp.hpid != (int) host_getpid()) { r = pns_cmdfd(pp.hpid, pp.path, hf); goto out; }
                     if (!strcmp(pp.leaf, "stat") || !strcmp(pp.leaf, "status")) { r = pns_statfd(pp.path, pp.leaf[4] == 'u', hf); goto out; }
+                    if (!strncmp(pp.leaf, "fdinfo/", 7)) { r = pns_fdinfofd(pp.path, hf); goto out; }
                 }
                 c->r[preg] = (u64)(uintptr_t) pp.path;           /* absolute: a dirfd is ignored */
             }
