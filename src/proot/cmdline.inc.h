@@ -221,7 +221,8 @@ static int core_finish(void) {
          * (and a user cannot open it), while systemd as PID 1 opens it for its status lines and its console getty.  A -b HOST:/dev/console wins (later binds do). */
         { char l[32], tt[PEMU_HP]; long n; int fd = isatty(0) ? 0 : isatty(1) ? 1 : isatty(2) ? 2 : -1;
           snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
-          if (con_want && !core_reexec && con_open() == 0) { }        /* pemu's own TTY answers for /dev/console (console.inc.h) */
+          if (con_want && !core_reexec && con_open() == 0) {         /* pemu's own TTY answers for /dev/console (console.inc.h) */
+              char cn[PEMU_HP]; if (con_node(cn, sizeof cn) == 0) add_bind(cn, "/dev/console"); }
           else if (fd >= 0 && (n = hs(HOP_readlinkat, AT_FDCWD, (long) l, (long) tt, (long) sizeof tt - 1, 0, 0)) > 5) {
               tt[n] = 0;
               if (!strncmp(tt, "/dev/", 5) && access(tt, R_OK | W_OK) == 0) add_bind(tt, "/dev/console");

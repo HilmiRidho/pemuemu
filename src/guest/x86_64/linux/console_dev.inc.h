@@ -13,6 +13,7 @@ static int cdev_path(CPU *c, u64 dfd, u64 path, int flags) {
     if (gsub(c, 262, dfd, path, (u64) (uintptr_t) &st, (u64) flags) != 0) return 0;
     u32 mode = (u32) st.q[3];
     if (S_ISSOCK(mode)) return st.q[1] == con_st->ino;
+    if (S_ISREG(mode)) return con_st->nino && st.q[1] == con_st->nino && st.q[0] == con_st->ndev;
     if (!S_ISCHR(mode)) return 0;
     if (st.q[5] == CON_RDEV) return 1;
     return st.q[5] == 0x500u && con_st->sid && cdev_sid() == con_st->sid ? 2 : 0;
@@ -111,15 +112,17 @@ static void cdev_fix_stat(u64 ub) {
     u64 q[6];
     if (guest_copy(0, (void*) ub, q, sizeof q)) return;
     u32 mode = (u32) q[3];
-    if (!((S_ISSOCK(mode) && q[1] == con_st->ino) || (S_ISCHR(mode) && q[5] == CON_RDEV))) return;
+    if (!((S_ISSOCK(mode) && q[1] == con_st->ino) || (S_ISCHR(mode) && q[5] == CON_RDEV)
+          || (S_ISREG(mode) && con_st->nino && q[1] == con_st->nino && q[0] == con_st->ndev))) return;
     q[0] = 5; q[1] = 6; q[2] = 1; q[3] = S_IFCHR | 0600u; q[4] = 0; q[5] = CON_RDEV;             /* dev, ino, nlink, mode | uid, gid, rdev */
     guest_copy(1, (void*) ub, q, sizeof q);
 }
 static void cdev_fix_statx(u64 ub) {
-    u8 x[256]; u16 mode; u32 rd[2]; u64 ino;
+    u8 x[256]; u16 mode; u32 rd[4]; u64 ino;
     if (guest_copy(0, (void*) ub, x, sizeof x)) return;
-    memcpy(&mode, x + 28, 2); memcpy(&ino, x + 32, 8); memcpy(rd, x + 128, 8);
-    if (!((S_ISSOCK(mode) && ino == con_st->ino) || (S_ISCHR(mode) && rd[0] == 5 && rd[1] == 1))) return;
+    memcpy(&mode, x + 28, 2); memcpy(&ino, x + 32, 8); memcpy(rd, x + 128, 16);
+    if (!((S_ISSOCK(mode) && ino == con_st->ino) || (S_ISCHR(mode) && rd[0] == 5 && rd[1] == 1)
+          || (S_ISREG(mode) && con_st->nino && ino == con_st->nino && ((u64) (rd[3] & 0xff) | ((u64) rd[2] << 8) | ((u64) (rd[3] & ~0xffu) << 12)) == con_st->ndev))) return;
     u32 one = 1, zero[2] = { 0, 0 }, dv[2] = { 0, 5 }; mode = S_IFCHR | 0600; ino = 6; rd[0] = 5; rd[1] = 1;
     memcpy(x + 16, &one, 4); memcpy(x + 20, zero, 8); memcpy(x + 28, &mode, 2); memcpy(x + 32, &ino, 8); memcpy(x + 128, rd, 8); memcpy(x + 136, dv, 8);
     guest_copy(1, (void*) ub, x, sizeof x);

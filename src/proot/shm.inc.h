@@ -62,11 +62,13 @@
 static int ur_mode;                                     /* io_uring: 0 emulated (default), 1 --host-uring, 2 --no-uring */
 static int shm_host;                                    /* --host-shm: /dev/shm is the host's (the old behaviour) */
 static char shm_base[PATH_MAX];                         /* "<tmp>/.pemu-shm-<uid>-<pid>"; "" = nothing made */
+static char con_base[PATH_MAX];                         /* the same for the console's file (console.inc.h) */
 static pid_t shm_owner;                                 /* the launching pemu: removes shm_base when the session ends */
 static void shm_cleanup(void) {
-    if (!shm_base[0] || shm_owner != host_getpid()) return;
-    fuse_rmrf(shm_base);
-    shm_base[0] = 0;
+    if (shm_owner != host_getpid()) return;
+    if (shm_base[0]) fuse_rmrf(shm_base);
+    if (con_base[0]) fuse_rmrf(con_base);
+    shm_base[0] = con_base[0] = 0;
 }
 /* A private (0700) directory of this session, .pemu-<what>-<uid>-<pid>, in the first place that accepts it: host_tmp() (~/.pemu/tmp, PEMU_TMPDIR), then the
  * run folder of the image.  Never the host's TMPDIR or /tmp.  (`pemu login` sets TMPDIR=/tmp for the GUEST; that is not read here.)

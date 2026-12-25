@@ -20,6 +20,7 @@ struct con_termios { uint32_t iflag, oflag, cflag, lflag; uint8_t line, cc[19]; 
 /* in the PID namespace table: shared by the monitor and every guest process.  ids are the host's */
 struct con_state {
     uint64_t ino;                          /* inode of the guest end; 0: no console */
+    uint64_t ndev, nino;                   /* the file bound at /dev/console (con_node); 0: none */
     volatile int sid, fg;                  /* the session that has it as controlling terminal, its foreground group */
     volatile int eof;                      /* the byte on the way is an end of file (VEOF on an empty line), not data */
     volatile int flush;                    /* the guest flushed its input */
@@ -61,6 +62,21 @@ static int con_open(void) {
     }
     con_boot.ino = (uint64_t) st.st_ino;
     con_m = con_up(sv[0]); con_s = con_up(sv[1]); con_l = con_up(l);
+    return 0;
+}
+/* A file of our own for the path /dev/console, so that stat() of it never reaches the host's console: Android denies that (EACCES), and then
+ * open() went to the host too.  The guest sees it as device 5:1 (console_dev.inc.h).  0: path in out */
+static int con_node(char *out, size_t osz) {
+    char rb[PATH_MAX]; struct stat st;
+    if (ses_dir("con", rb, sizeof rb) != 0) return -1;
+    snprintf(con_base, sizeof con_base, "%s", rb); shm_owner = host_getpid();
+    if (snprintf(out, osz, "%s/console", rb) >= (int) osz) return -1;
+    int fd = host_open(out, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    int r = host_fstat(fd, &st);
+    host_close(fd);
+    if (r != 0) return -1;
+    con_boot.ndev = (uint64_t) st.st_dev; con_boot.nino = (uint64_t) st.st_ino;
     return 0;
 }
 /* in the first guest process: leave the user's session and put the standard streams that were terminals on the console */
