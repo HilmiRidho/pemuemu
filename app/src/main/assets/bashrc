@@ -47,7 +47,7 @@ virgl() {
   fi
 }
 
-# pulse: starts the PulseAudio server (sound of guests through OpenSL ES), `pulse stop` stops it. It listens on 127.0.0.1:4713 only.
+# pulse: starts the PulseAudio server (sound of guests through OpenSL ES), `pulse stop` stops it (it also stops with the app). It listens on 127.0.0.1:4713 only.
 # Start it before `pemu login`; the guest then gets PULSE_SERVER (see pemu below).
 _pulse_running() {
   local _p
@@ -55,7 +55,7 @@ _pulse_running() {
 }
 
 pulse() {
-  local _d=$PEMU_PULSE_DIR
+  local _d=$PEMU_PULSE_DIR _p
   if [ "$1" = stop ]; then
     _pulse_running && kill "$(cat "$_d/pid")" 2>/dev/null
     rm -f "$_d/pid"
@@ -70,7 +70,15 @@ pulse() {
     "$PEMU_PULSE_BIN" -n --daemonize=no --use-pid-file=no --exit-idle-time=-1 --disable-shm=true --dl-search-path="$_d/modules" \
       -L module-sles-sink -L "module-native-protocol-tcp listen=127.0.0.1 port=4713 auth-ip-acl=127.0.0.1 auth-anonymous=1" \
       > "$_d/log" 2>&1 < /dev/null &
-    echo $! > "$_d/pid" )
+    _p=$!
+    echo "$_p" > "$_d/pid"
+    # watchdog: stops the server when this shell ($$) or the app ($PPID) is gone (Exit, `exit`, crash).
+    # It ignores SIGHUP and does not hold the terminal.
+    ( trap '' HUP
+      while kill -0 "$$" && kill -0 "$PPID" && kill -0 "$_p"; do sleep 2; done
+      if kill "$_p"; then sleep 1; kill -9 "$_p"; fi
+      [ "$(cat "$_d/pid")" = "$_p" ] && rm -f "$_d/pid"
+    ) > /dev/null 2>&1 < /dev/null & )
   sleep 1
   if _pulse_running; then
     echo "pulse: running on 127.0.0.1:4713"

@@ -7,6 +7,6 @@ skip() { echo "procro: $1, skipping"; [ -z "$PEMU_REQUIRE_TESTS" ] || exit 1; ex
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir -p "$T/rf/bin" "$T/rf/proc" "$T/home"
 gcc -O1 -static -o "$T/rf/bin/g" tests/guests/procro_guest.c 2>/dev/null || skip "cannot build a static guest"
 tar -C "$T/rf" -cf "$T/rf.tar" . && HOME="$T/home" "$B/pemu" install t "$T/rf.tar" 64M >/dev/null 2>&1 || skip "cannot build the image"
-out=$(HOME="$T/home" timeout 60 "$B/pemu" login t /bin/g 2>&1)
+out=$(HOME="$T/home" timeout 60 "$B/pemu" login t --no-init /bin/g 2>&1)
 [ "$out" = "procro: ok" ] || { echo "procro: FAILED"; echo "$out"; exit 1; }
 echo "procro: ok"

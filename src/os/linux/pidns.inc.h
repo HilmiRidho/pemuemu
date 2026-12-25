@@ -575,8 +575,37 @@ static void pns_con_reaped(pid_t w, int *st) {
     pns_reaped((int) w, st);
     if (w == con_first) { con_status = *st; con_first = 0; pns_init_first = 0; if (killall) pns_exit(); }
 }
-/* Returns 0 only in the new guest process (number 1); the caller of this never leaves it. */
-static int pns_session(void) {
+/* A minimal init (as tini / docker --init), used unless the command is an init itself: number 1 stays here, reaps orphans and passes the
+ * monitor's signals on; the command runs as number 2, an ordinary process.  As number 1 a shell or startxfce4 had init's rules (signals at
+ * SIG_DFL dropped) and its children saw getppid() == 1, which desktop components take for "my parent died".  Returns 0 in number 2 only. */
+static int pns_reaper(void) {
+    struct pns_fork f;
+    long e = pns_fork_prepare(&f, 0, NULL, 0);
+    if (e < 0) { core_err("pemu: PID namespace: %s\n", strerror((int) -e)); host_exit(1); }
+    pid_t c = host_fork();
+    if (c < 0) { core_err("pemu: fork: %s\n", strerror(errno)); host_exit(1); }
+    if (c == 0) { pns_fork_child(&f); core_top = host_getpid(); return 0; }
+    pns_fork_parent(&f, c);
+    pns_init_first = c;
+    struct sigaction sa; memset(&sa, 0, sizeof sa); sigemptyset(&sa.sa_mask);
+    sa.sa_handler = SIG_IGN; sigaction(SIGINT, &sa, NULL); sigaction(SIGQUIT, &sa, NULL); sigaction(SIGTSTP, &sa, NULL); sigaction(SIGTTOU, &sa, NULL); sigaction(SIGTTIN, &sa, NULL);
+    sa.sa_sigaction = pns_init_fwd; sa.sa_flags = SA_SIGINFO;
+    sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL); sigaction(SIGUSR1, &sa, NULL); sigaction(SIGUSR2, &sa, NULL);
+    hs(HOP_prctl, 15 /*PR_SET_NAME*/, (long) "pemu-init", 0, 0, 0, 0);
+    int st = 0; pid_t w;
+    for (;;) {
+        w = host_waitpid(-1, &st, 0);
+        if (w < 0) { if (errno == EINTR) continue; host_exit(1); }
+        pns_reaped((int) w, &st);
+        if (w == c) break;
+    }
+    pns_init_first = 0;
+    pns_exit();                                    /* as before: the namespace ends with the command */
+    host_exit(WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st));
+}
+
+/* Returns 0 only in the new guest process (number 1, or 2 below pns_reaper); the caller of this never leaves it. */
+static int pns_session(int reap) {
     if (!pns_dir[0]) { core_err("pemu: PID namespace: no session directory (set PEMU_TMPDIR, or use --host-pids)\n"); return -1; }
     long e = pns_map();
     if (e < 0) { core_err("pemu: PID namespace: %s (or use --host-pids)\n", strerror((int) -e)); return -1; }
@@ -595,7 +624,7 @@ static int pns_session(void) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != self) host_exit(1);
         con_child();
-        return 0;
+        return reap ? pns_reaper() : 0;
     }
     pns_fork_parent(&f, g);
     pns_init_first = g;

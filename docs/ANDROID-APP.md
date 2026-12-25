@@ -31,6 +31,7 @@ The APK is signed with the public debug key `app/pemuemu.keystore`; replace it f
     pemu login debian
     apt install pulseaudio-utils && pactl info    # in the guest
 
+- The server also stops when the terminal session ends (Exit, `exit`) or the app dies.
 - `PULSE_SERVER=tcp:127.0.0.1:4713` is set in the guest automatically. Playback only.
 - No password: any app on the phone can connect to this port while the server runs.
 - Server log: `~/.pemu/pulse/log`. Build: `app/build-pulse.sh`.

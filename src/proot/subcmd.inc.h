@@ -67,6 +67,7 @@ static void core_usage(FILE *f) {
           "      --no-root-id           do not fake root\n"
           "      --no-default-binds     do not share /dev, /proc, /sys\n"
           "      --kill-on-exit         kill leftover processes on exit\n"
+          "      --no-init              the command is PID 1, not PID 2\n"
           "      --host-pids            no PID namespace: the guest sees host PIDs\n"
           "      --host-shm             /dev/shm is the host's\n"
           "      --host-ipc             System V IPC goes to the host\n"
@@ -220,6 +221,7 @@ static int login_img_prep(const char *img, const char **shell, int *has_root) {
     return 0;
 }
 
+static int pns_no_init;                                   /* --no-init: the command is PID 1 (pidns.inc.h pns_reaper) */
 /* "pemu login NAME [options] [command...]" -> rewrite argv into the internal form (also what a re-exec'd pemu receives);
  * returns -1 = continue with the new argc/argv, else the exit code */
 static int core_login(int *pargc, char ***pargv) {
@@ -252,6 +254,7 @@ static int core_login(int *pargc, char ***pargv) {
         else if (!strcmp(o, "--no-root-id")) rootid = 0;
         else if (!strcmp(o, "--no-default-binds")) nodef = 1;
         else if (!strcmp(o, "--host-pids")) hostpids = 1;
+        else if (!strcmp(o, "--no-init")) pns_no_init = 1;
         else if (!strcmp(o, "-l") || !strcmp(o, "--link2symlink") || !strcmp(o, "--kill-on-exit")
                  || !strcmp(o, "--host-shm") || !strcmp(o, "--host-ipc") || !strcmp(o, "--no-uring") || !strcmp(o, "--host-uring")
                  || !strcmp(o, "-strace") || !strcmp(o, "-nojit")) { if (nx + 1 > 96) return 2; xo[nx++] = o; }

@@ -48,8 +48,8 @@ int main(int argc, char**argv) {
         char rp[PATH_MAX];
         if (realpath(prog, rp)) { snprintf(core_exe, sizeof core_exe, "%s", rp); g_exe_ok = 1; }
     }
-    if (core_pidns && !core_reexec && core_on) {         /* login: PID namespace; pns_session returns in the guest process only (PID 1) */
-        if (pns_session() < 0) return 1;
+    if (core_pidns && !core_reexec && core_on) {         /* login: PID namespace; pns_session returns in the guest process only (PID 2, or 1: init / --no-init) */
+        if (pns_session(!con_want && !pns_no_init) < 0) return 1;
         if (argv0) pav[0] = (char*) argv0;
         long e = do_execve(prog, pav, environ);          /* a pemu image like any other exec'd one: its host command line and environment are the guest's */
         core_err("pemu: %s: %s\n", prog, strerror((int) (e < 0 ? -e : errno))); return 127;

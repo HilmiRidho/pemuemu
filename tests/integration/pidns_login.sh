@@ -1,6 +1,6 @@
 #!/bin/sh
-# `pemu login` runs in its own PID namespace (pns_session, src/os/linux/pidns.inc.h): the guest sees no host process, the command is
-# number 1; --host-pids restores host numbering.  usage: tests/integration/pidns_login.sh [BUILD_DIR]
+# `pemu login` runs in its own PID namespace (pns_session, src/os/linux/pidns.inc.h): the guest sees no host process, a small init is
+# number 1 and the command number 2 (--no-init: the command is number 1); --host-pids restores host numbering.  usage: tests/integration/pidns_login.sh [BUILD_DIR]
 cd "$(dirname "$0")/../.."
 B=${1:-build}; B=$(cd "$B" && pwd)
 skip() { echo "pidns_login: skipping, $1"; [ -z "$PEMU_REQUIRE_TESTS" ] || exit 1; exit 0; }
@@ -24,11 +24,14 @@ cd /proc/self; cat ../$V/status >/dev/null 2>&1 && echo "FAIL host pid through .
 kill -9 1; kill -TERM $$; echo alive
 exit 7
 EOS
-out=$(HOME="$T/home" timeout 90 "$B/pemu" login t -b "$T:/mnt" /bin/sh /mnt/rf.sh $V 2>/dev/null); st=$?
+out=$(HOME="$T/home" timeout 90 "$B/pemu" login t --no-init -b "$T:/mnt" /bin/sh /mnt/rf.sh $V 2>/dev/null); st=$?
 want='self=1 ppid=0
 alive'
 rc=0
 [ "$st" = 7 ] && [ "$out" = "$want" ] || { echo "pidns_login: FAILED (exit $st)"; echo "$out"; rc=1; }
+# default: a small init is number 1, the command is number 2 and an ordinary process (SIGTERM at SIG_DFL ends it)
+out=$(HOME="$T/home" timeout 60 "$B/pemu" login t /bin/sh -c 'echo $$ $PPID; kill -TERM $$; echo alive' 2>/dev/null); st=$?
+[ "$st" = 143 ] && [ "$out" = "2 1" ] || { echo "pidns_login: default init: FAILED (exit $st, $out)"; rc=1; }
 out=$(HOME="$T/home" timeout 60 "$B/pemu" login t --host-pids /bin/sh -c 'echo $$' 2>/dev/null)
 [ "${out:-0}" -gt 2 ] || { echo "pidns_login: --host-pids: FAILED ($out)"; rc=1; }
 # PI / robust mutexes, loadavg, sysinfo, environment
@@ -39,18 +42,18 @@ out=$(HOME="$T/home" timeout 60 "$B/pemu" login t -b "$T:/mnt" /mnt/um 2>&1)
 [ "$out" = "unshare_mnt: ok" ] || { echo "pidns_login: unshare(CLONE_NEWNS): FAILED"; echo "$out"; rc=1; }
 # the rules for the command as init
 gcc -O1 -static -pthread -o "$T/p1" tests/guests/pidns_init_guest.c 2>/dev/null || skip "cannot build a static guest"
-out=$(HOME="$T/home" timeout 60 "$B/pemu" login t -b "$T:/mnt" /mnt/p1 2>&1); st=$?
+out=$(HOME="$T/home" timeout 60 "$B/pemu" login t --no-init -b "$T:/mnt" /mnt/p1 2>&1); st=$?
 [ "$st" = 0 ] && [ "$out" = "pid1: ok" ] || { echo "pidns_login: init rules: FAILED (exit $st)"; echo "$out"; rc=1; }
 # a host SIGTERM (forwarded by the waiting pemu) is dropped by an init without a handler; the command's exit status comes through
-HOME="$T/home" timeout 60 "$B/pemu" login t -b "$T:/mnt" /mnt/p1 wait >"$T/up" 2>/dev/null & W=$!
+HOME="$T/home" timeout 60 "$B/pemu" login t --no-init -b "$T:/mnt" /mnt/p1 wait >"$T/up" 2>/dev/null & W=$!
 i=0; while [ $i -lt 300 ] && ! grep -q up "$T/up" 2>/dev/null; do sleep 0.1; i=$((i+1)); done
 # $W is timeout(1): it passes the SIGTERM on to pemu
 kill -TERM $W 2>/dev/null; wait $W; st=$?
 [ "$st" = 9 ] || { echo "pidns_login: init with host SIGTERM: FAILED (exit $st)"; rc=1; }
-HOME="$T/home" timeout 60 "$B/pemu" login t -b "$T:/mnt" /mnt/p1 reboot >/dev/null 2>&1; st=$?
+HOME="$T/home" timeout 60 "$B/pemu" login t --no-init -b "$T:/mnt" /mnt/p1 reboot >/dev/null 2>&1; st=$?
 [ "$st" = 129 ] || { echo "pidns_login: reboot by init: FAILED (exit $st)"; rc=1; }
 for m in mainexit:11 lastexit:5; do
-    HOME="$T/home" timeout 60 "$B/pemu" login t -b "$T:/mnt" /mnt/p1 ${m%:*} >/dev/null 2>&1; st=$?
+    HOME="$T/home" timeout 60 "$B/pemu" login t --no-init -b "$T:/mnt" /mnt/p1 ${m%:*} >/dev/null 2>&1; st=$?
     [ "$st" = ${m#*:} ] || { echo "pidns_login: init ${m%:*}: FAILED (exit $st)"; rc=1; }
 done
 [ $rc = 0 ] && echo "pidns_login: ok"
