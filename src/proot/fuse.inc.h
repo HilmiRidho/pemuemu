@@ -137,7 +137,7 @@ struct fuse_tab_e { volatile uint32_t used; char g[PATH_MAX], h[PATH_MAX]; char 
 struct fuse_minfo { char fs[64], src[128]; uint32_t flags, uid, gid, opts; int idx; };
 #define SQ_NLOOP 32                                         /* loop devices of a session (loopdev.inc.h) */
 struct sq_loop { volatile uint32_t used, kind, ino, flags, mounts; uint64_t off, szlimit, size; char h[PATH_MAX], name[64]; };      /* kind: 0 = no backing file, 1 = a host file (h), 2 = a file of the image (ino) */
-struct fuse_tab { volatile uint32_t gen, lpseen; struct fuse_tab_e e[FUSE_NTAB]; struct sq_loop lp[SQ_NLOOP]; };       /* lpseen: a loop device was ever opened (loopdev.inc.h) */       /* the shared table of mounts: gen is odd while an edit runs */
+struct fuse_tab { volatile uint32_t gen, lpseen; struct fuse_tab_e e[FUSE_NTAB]; struct sq_loop lp[SQ_NLOOP]; volatile uint32_t no_mntns; };       /* lpseen: a loop device was ever opened (loopdev.inc.h) */       /* the shared table of mounts: gen is odd while an edit runs */
 static char fuse_base[PATH_MAX];                        /* "<tmp>/.pemu-fuse-<uid>-<pid>/" (trailing slash, a real path); "" = FUSE off */
 static size_t fuse_bl;
 static pid_t fuse_owner;                                /* the launching pemu: removes fuse_base when the session ends */

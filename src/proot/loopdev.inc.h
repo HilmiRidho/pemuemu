@@ -374,7 +374,15 @@ static long sqm_visible(const char *src, const char *tgt, const char *fstype, un
     char ht[PEMU_HP], g[PATH_MAX]; long r = core_path(AT_FDCWD, tgt, 1, ht, sizeof ht, g); if (r < 0) return r;
     const char *s = src && *src ? src : fstype;
     if (r == 1) {
-        struct stat b; if (host_stat(tgt, &b) < 0) return -errno;
+        struct stat b;
+        if (host_stat(tgt, &b) < 0) {
+            if (errno != EACCES && errno != EPERM) return -errno;
+            /* the host hides the directory (Android: /sys/kernel/debug, tracing, config ...).  The kernel would mount there all the same: put an empty
+             * directory of the session over it, so the mount is listed and can be looked at. */
+            char dir[PATH_MAX]; if ((r = sqm_new(dir, sizeof dir)) < 0) return r;
+            if ((r = sqm_register(tgt, dir, fstype, s, (uint32_t) flags & 15u)) < 0) fuse_rmrf(dir);
+            return r;
+        }
         if (!S_ISDIR(b.st_mode)) return -ENOTDIR;
         long e = sqm_register(tgt, tgt, fstype, s, (uint32_t) flags & 15u);
         return e == -ENOSPC ? e : 0;

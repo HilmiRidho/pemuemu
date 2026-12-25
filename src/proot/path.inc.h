@@ -110,6 +110,19 @@ static long canon(const char *base, const char *path, int follow, char *cur, uns
 
 /* Guest (dirfd, path) -> host absolute path. 0 = translated into `host`, 1 = pass the call through
  * unchanged (no rootfs, empty path, dirfd outside the rootfs), <0 = -errno. gout: canonical guest path. */
+/* /proc/<pid>/loginuid and sessionid (also as self / thread-self and below task/<tid>/) belong to the HOST's audit subsystem.  Where the host refuses the write
+ * (an unprivileged user, Android), pam_loginuid ("session required") fails and login(1) goes straight back to the getty.  A rootfs sees a kernel built without
+ * CONFIG_AUDIT, where fs/proc/base.c has neither file: ENOENT, which pam_loginuid ignores. */
+static int audit_proc_file(const char *g) {
+    if (strncmp(g, "/proc/", 6)) return 0;
+    const char *b = strrchr(g, '/') + 1;
+    if (strcmp(b, "loginuid") && strcmp(b, "sessionid")) return 0;
+    const char *p = g + 6;
+    if (!strncmp(p, "self/", 5) || !strncmp(p, "thread-self/", 12)) p = strchr(p, '/') + 1;
+    else { const char *d = p; while (*d >= '0' && *d <= '9') d++; if (d == p || *d != '/') return 0; p = d + 1; }
+    if (!strncmp(p, "task/", 5)) { p += 5; while (*p >= '0' && *p <= '9') p++; if (*p != '/') return 0; p++; }
+    return p == b;
+}
 static long path_r(long dfd, const char *p, int follow, char *host, size_t hsz, char *gout, unsigned rf) {
     if (!core_on || !p || !*p) return 1;
     fuse_sync_check();                                   /* a FUSE mount made or removed by another process (fuse.inc.h) */
@@ -120,6 +133,7 @@ static long path_r(long dfd, const char *p, int follow, char *host, size_t hsz, 
     else if (core_fd2g((int) dfd, base) < 0) return 1;
     long r = canon(base, p, follow, gc, rf);
     if (r < 0) return r;
+    if (audit_proc_file(gc)) return -ENOENT;
     if (img_on && in_rootfs(gc)) { snprintf(host, hsz, IMG_PFX "%s", gc); if (gout) strcpy(gout, gc); return 0; }    /* the image serves it: a pseudo host path (image_rootfs.inc.h) */
     if (core_g2h(gc, host, NULL) < 0) return -ENAMETOOLONG;
     size_t pl = strlen(p), hl = strlen(host);

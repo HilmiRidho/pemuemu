@@ -23,6 +23,7 @@ int main(int argc, char**argv) {
       if (ht) { if (!core_htmp[0]) snprintf(core_htmp, sizeof core_htmp, "%s", ht); unsetenv(PEMU_HOST_TMP_ENV); } }
     con_want = core_pidns && !core_reexec && con_is_init(argv[a]);   /* an init gets a console pty (console.inc.h) */
     if (core_finish() < 0) return 1;
+    if (con_want && fuse_tab) fuse_tab->no_mntns = 1;   /* init session: unshare(CLONE_NEWNS) is refused (pidns_sys.inc.h); shared, so it survives execve */
     sysv_start();                                   /* System V IPC session (shm.inc.h): the launching pemu makes it, an execve'd one joins it; with or without a rootfs */
     pns_start();                                    /* PID namespaces: the session's table (pidns.inc.h) */
     pcap_pub();                                     /* the capability sets of this image in the shared table (fake_cap.inc.h) */

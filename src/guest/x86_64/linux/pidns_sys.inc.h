@@ -266,6 +266,10 @@ static long pns_unshare(CPU*c, int*noset) {
     u64 flags = c->r[RDI];
     if (flags & ~(PNS_CLONE_NEWPID | PNS_CLONE_NEWNS | 0x200 | 0x400 | 0x40000 /*FS, FILES, SYSVSEM*/)) return gsys_raw(c, noset);    /* other namespaces or unknown flags: refused as before */
     if (!pns_priv()) return -EPERM;
+    /* There is no mount namespace: the bind table is the session's.  Accepting CLONE_NEWNS lets systemd go on to build a service sandbox, which then fails at
+     * its first bind mount (226/NAMESPACE: logind, resolved, udevd).  In an init session answer as ksys_unshare() does without CAP_SYS_ADMIN
+     * (kernel/nsproxy.c: unshare_nsproxy_namespaces), so systemd starts those services without the sandbox, as in an unprivileged container. */
+    if ((flags & PNS_CLONE_NEWNS) && !(flags & PNS_CLONE_NEWPID) && fuse_tab && fuse_tab->no_mntns) return -EPERM;
     if ((flags & PNS_CLONE_NEWPID) && pns_kids >= 0 && pns_kids != pns_me) return -EINVAL;
     long e = pns_map(); if (e < 0) return e;
     if (flags & ~(PNS_CLONE_NEWPID | PNS_CLONE_NEWNS)) { c->r[RDI] = flags & ~(PNS_CLONE_NEWPID | PNS_CLONE_NEWNS); e = gsys_raw(c, noset); c->r[RDI] = flags; if (e < 0) return e; }
