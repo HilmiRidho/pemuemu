@@ -128,6 +128,16 @@ static void futex_tests(void) {
     nm[1] = 5; say("numa bad node", S(SYS_futex_wake, nm, 0xfffffffful, 1, U32 | PRIV | 0x04));
     say("numa unaligned", S(SYS_futex_wake, (char *) nm + 4, 0xfffffffful, 1, U32 | PRIV | 0x04));
     say("mpol wake", S(SYS_futex_wake, &w[0], 0xfffffffful, 1, U32 | PRIV | 0x08));
+    /* flags is an unsigned int: the upper half of the register is not looked at */
+    say("wake flags high bits", S(SYS_futex_wake, &w[0], 0xfffffffful, 1, (1ul << 32) | U32 | PRIV));
+    say("wait flags high bits", S(SYS_futex_wait, &w[0], 5, 0xfffffffful, (1ul << 32) | U32 | PRIV, NULL, 0));
+    /* futex2_setup_timeout() runs before the futex (or the waiter list) is looked at */
+    say("wait unaligned, bad timespec pointer", S(SYS_futex_wait, (char *) &w[0] + 1, 0, 0xfffffffful, U32 | PRIV, BAD, CLOCK_MONOTONIC));
+    say("wait unaligned, bad clock", S(SYS_futex_wait, (char *) &w[0] + 1, 0, 0xfffffffful, U32 | PRIV, &past, 5));
+    say("waitv bad pointer, bad clock", S(SYS_futex_waitv, BAD, 1, 0, &past, 7));
+    say("waitv bad pointer, bad timespec pointer", S(SYS_futex_waitv, BAD, 1, 0, BAD, CLOCK_MONOTONIC));
+    struct timespec neg = { -1, 0 };
+    say("waitv bad pointer, bad timespec", S(SYS_futex_waitv, BAD, 1, 0, &neg, CLOCK_MONOTONIC));
     (void) far;
 }
 int main(void) { setvbuf(stdout, NULL, _IONBF, 0); cachestat_tests(); futex_tests(); return 0; }

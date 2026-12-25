@@ -597,9 +597,9 @@ static long compat32_gsys(CPU *c, int *noset) {
     case 384: return a == 0x1011 ? 1 : a == 0x1012 ? (b ? 0 : -ENODEV) : -EINVAL;   /* arch_prctl: cpuid on/off as for x86_64; glibc probes other codes at start-up and takes EINVAL */
     case 420: return S(220, a, b, d, e, 0, 0);                             /* semtimedop_time64: struct sembuf and __kernel_timespec are the x86_64 layouts */
     case 423: return S(148, a, b, 0, 0, 0, 0);                             /* sched_rr_get_interval_time64 */
-    case 449: return S(449, a, b, d, e, f, 0);                             /* futex_waitv: struct futex_waitv holds u64 val / uaddr on every ABI; the timeout is a __kernel_timespec */
+    case 449: { s64 t[2]; return S(449, a, b, d, ts64_compat(t, e), f, 0); }   /* futex_waitv: struct futex_waitv holds u64 val / uaddr on every ABI; the timeout is a __kernel_timespec */
     case 454: return S(454, a, b, d, e, 0, 0);                             /* futex_wake (mask is an unsigned long: ~0UL = 0xffffffff, valid for a 32-bit futex) */
-    case 455: return S(455, a, b, d, e, f, g);                             /* futex_wait */
+    case 455: { s64 t[2]; return S(455, a, b, d, e, ts64_compat(t, f), g); }  /* futex_wait */
     case 456: return S(456, a, b, d, e, 0, 0);                             /* futex_requeue */
     case 463: case 464: return S(n, SX(a), b, d, e, f, g);                 /* setxattrat / getxattrat (dfd, path, at_flags, name, struct xattr_args *, usize): xattr_args is 16 bytes with a u64 value on every ABI */
     case 465: return S(465, SX(a), b, d, e, f, 0);                         /* listxattrat (dfd, path, at_flags, list, size) */

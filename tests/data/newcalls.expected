@@ -61,3 +61,10 @@ node word after: 0
 numa bad node: errno 22
 numa unaligned: errno 22
 mpol wake: 0
+wake flags high bits: 0
+wait flags high bits: errno 11
+wait unaligned, bad timespec pointer: errno 14
+wait unaligned, bad clock: errno 22
+waitv bad pointer, bad clock: errno 22
+waitv bad pointer, bad timespec pointer: errno 14
+waitv bad pointer, bad timespec: errno 22

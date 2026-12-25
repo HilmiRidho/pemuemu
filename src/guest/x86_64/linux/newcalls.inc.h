@@ -41,22 +41,30 @@ static long nc_f2_key(u64 uaddr, u32 f2) {
 }
 #define NC_FUTEX 202
 static long nc_futex_wake(CPU *c, u64 uaddr, u64 mask, u64 nr, u64 f2) {         /* SYSCALL_DEFINE4(futex_wake, void *uaddr, unsigned long mask, int nr, unsigned int flags) */
-    long e = nc_f2_check((u32) f2, mask); if (f2 >> 32) e = -EINVAL; if (e) return e;
+    long e = nc_f2_check((u32) f2, mask); if (e) return e;                        /* flags is an unsigned int: the upper half is dropped */
     if (!(u32) mask) return -EINVAL;                                              /* futex_wake(): an empty bitset */
     if ((e = nc_f2_key(uaddr, (u32) f2)) < 0) return e;
     if (!(int) nr) return 0;                                                      /* FLAGS_STRICT: waking none is done, whatever the futex */
     return nc_call6(c, NC_FUTEX, uaddr, 10 /*FUTEX_WAKE_BITSET*/ | ((u32) f2 & NC_F2_PRIV), (u64) (u32) (int) nr, 0, 0, (u32) mask);
 }
-/* the timeout of futex2 (futex2_setup_timeout): only CLOCK_REALTIME (0) and CLOCK_MONOTONIC (1); the classic call reads and checks the timespec itself */
+/* futex2_setup_timeout(): only CLOCK_REALTIME (0) and CLOCK_MONOTONIC (1), then the timespec is read and checked, all before the futex (or the waiter list)
+ * is looked at.  The classic call reads it again for the wait itself. */
+static long nc_f2_timeout(u64 timeout, u64 clockid) {
+    s64 ts[2];
+    if (!timeout) return 0;                                                       /* no timeout: the clock is not looked at */
+    if ((u32) clockid != 0 && (u32) clockid != 1) return -EINVAL;
+    if (guest_copy(0, (void *) (uintptr_t) timeout, ts, sizeof ts) < 0) return -EFAULT;
+    if (ts[0] < 0 || (u64) ts[1] >= 1000000000ull) return -EINVAL;                /* timespec64_valid() */
+    return 0;
+}
 static long nc_f2_wait(CPU *c, u64 uaddr, u64 val, u64 mask, u32 f2, u64 timeout, u64 clockid) {
     int clk = (u32) clockid;
-    if (timeout && clk != 0 && clk != 1) return -EINVAL;
     long e = nc_f2_key(uaddr, f2); if (e < 0) return e;
     u64 op = 9 /*FUTEX_WAIT_BITSET*/ | (f2 & NC_F2_PRIV) | (timeout && clk == 0 ? 256 /*FUTEX_CLOCK_REALTIME*/ : 0);
     return nc_call6(c, NC_FUTEX, uaddr, op, (u32) val, timeout, 0, (u32) mask);
 }
 static long nc_futex_wait(CPU *c, u64 uaddr, u64 val, u64 mask, u64 f2, u64 timeout, u64 clockid) {      /* SYSCALL_DEFINE6(futex_wait, ...) */
-    long e = nc_f2_check((u32) f2, val); if (!e) e = nc_f2_check((u32) f2, mask); if (f2 >> 32) e = -EINVAL; if (e) return e;
+    long e = nc_f2_check((u32) f2, val); if (!e) e = nc_f2_check((u32) f2, mask); if (!e) e = nc_f2_timeout(timeout, clockid); if (e) return e;
     return nc_f2_wait(c, uaddr, val, mask, (u32) f2, timeout, clockid);
 }
 /* struct futex_waitv { u64 val; u64 uaddr; u32 flags; u32 __reserved; } and futex_parse_waitv() */
@@ -84,8 +92,8 @@ static int nc_futex_waitv(CPU *c, u64 uw, u64 nr, u64 flags, u64 timeout, u64 cl
     if ((u32) flags) { *res = -EINVAL; return 1; }
     if (!(u32) nr || (u32) nr > 128 || !uw) { *res = -EINVAL; return 1; }
     if ((u32) nr != 1) return 0;
-    long e = nc_wv_parse(w, uw, 1);
-    if (!e && timeout && (u32) clockid != 0 && (u32) clockid != 1) e = -EINVAL;
+    long e = nc_f2_timeout(timeout, clockid);
+    if (!e) e = nc_wv_parse(w, uw, 1);
     if (e) { *res = e; return 1; }
     *res = nc_f2_wait(c, w[0].uaddr, w[0].val, 0xffffffffu /*FUTEX_BITSET_MATCH_ANY*/, w[0].flags, timeout, clockid);
     return 1;

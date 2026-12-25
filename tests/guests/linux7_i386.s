@@ -45,6 +45,13 @@ xattr:
     expect -11, 9
     sys $451, $999, $buf, $buf, $0                # cachestat of a descriptor that does not exist
     expect -9, 10
+    # the upper half of tv_nsec is padding for a 32-bit caller (get_timespec64): a past timeout is ETIMEDOUT, not EINVAL
+    sys $455, $word, $0, $0xffffffff, $0x82, $padts, $1   # futex_wait
+    expect -110, 11
+    sys $449, $wv, $1, $0, $padts, $1             # futex_waitv
+    expect -110, 12
+    sys $422, $word, $0x89, $0, $padts, $0, $0xffffffff   # futex_time64, WAIT_BITSET
+    expect -110, 13
     xorl %ebx, %ebx
 fail:
     movl $1, %eax
@@ -55,6 +62,10 @@ name:  .asciz "user.a"
 value: .ascii "v1"
     .align 8
 args:  .long value, 0, 2, 0
+    .align 8
+padts: .long 0, 0, 0, 0xdeadbeef
+wv:    .long 0, 0, word, 0, 0x82, 0
+word:  .long 0
     .bss
 page:  .long 0
 buf:   .skip 64

@@ -151,12 +151,18 @@ static long c32_flock(CPU *c, int *noset, u32 fd, u32 cmd, u32 g, int f64) {
     }
     return 0;
 }
+/* a __kernel_timespec from a 32-bit caller: the upper half of tv_nsec is padding and get_timespec64() drops it.  An unreadable one is passed on (EFAULT) */
+static u64 ts64_compat(s64 *t, u32 g) {
+    if (!g || guest_copy(0, PTR(g), t, 16) < 0) return g;
+    t[1] &= 0xffffffffll;
+    return (uintptr_t) t;
+}
 /* futex(uaddr, op, val, timeout, uaddr2, val3): the timeout is a timespec only for the WAIT-like operations (time64: already 64-bit) */
 static long c32_futex(CPU *c, int *noset, u32 uaddr, u32 op, u32 val, u32 to, u32 uaddr2, u32 val3, int time64) {
     u32 o = op & 127; s64 t[2];
     int wait = o == 0 || o == 9 || o == 6 || o == 11 || o == 14;
     if (!wait || !to) return S(202, uaddr, op, val, to, uaddr2, val3);
-    if (time64) return S(202, uaddr, op, val, (uintptr_t) PTR(to), uaddr2, val3);
+    if (time64) return S(202, uaddr, op, val, ts64_compat(t, to), uaddr2, val3);
     ts_in(t, to);
     return S(202, uaddr, op, val, (uintptr_t) t, uaddr2, val3);
 }
