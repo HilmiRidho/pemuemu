@@ -88,13 +88,30 @@ static int bios_setup(void) {
     int bad = bios_put("firmware/efi/fw_platform_size", "64\n", 3) | bios_put("firmware/dmi/tables/DMI", dmi, dl) | bios_put("firmware/dmi/tables/smbios_entry_point", ep, 24);
 
     const char *vendor = (const char *) rec + 26, *ver = vendor + strlen(vendor) + 1, *date = ver + strlen(ver) + 1;
-    char t[256], squeezed[72]; int l;
+    char t[272], squeezed[72]; int l;
     l = snprintf(t, sizeof t, "%s\n", vendor); bad |= bios_put("class/id/bios_vendor", t, (size_t) l);
     l = snprintf(t, sizeof t, "%s\n", ver); bad |= bios_put("class/id/bios_version", t, (size_t) l);
     l = snprintf(t, sizeof t, "%s\n", date); bad |= bios_put("class/id/bios_date", t, (size_t) l);
-    size_t o = 0; for (const char *c = vendor; *c && o < sizeof squeezed - 1; c++) if (*c != ' ' && *c != ':') squeezed[o++] = *c;
-    squeezed[o] = 0;
-    l = snprintf(t, sizeof t, "dmi:bvn%s:bvr%s:bd%s:\n", squeezed, ver, date); bad |= bios_put("class/id/modalias", t, (size_t) l);
+    /* BIOS release (offsets 0x14/0x15) and EC firmware release (0x16/0x17): as the kernel, no file when both are 0xff */
+    char br[8] = "", efr[8] = "";
+    if (rec[1] > 0x15 && (rec[0x14] != 0xff || rec[0x15] != 0xff)) {
+        snprintf(br, sizeof br, "%u.%u", rec[0x14], rec[0x15]);
+        l = snprintf(t, sizeof t, "%s\n", br); bad |= bios_put("class/id/bios_release", t, (size_t) l);
+    }
+    if (rec[1] > 0x17 && (rec[0x16] != 0xff || rec[0x17] != 0xff)) {
+        snprintf(efr, sizeof efr, "%u.%u", rec[0x16], rec[0x17]);
+        l = snprintf(t, sizeof t, "%s\n", efr); bad |= bios_put("class/id/ec_firmware_release", t, (size_t) l);
+    }
+    /* modalias as drivers/firmware/dmi-id.c: printable characters only, no space or ':' */
+    const char *const mv[] = { vendor, ver, date, br, efr }, *const mk[] = { "bvn", "bvr", "bd", "br", "efr" };
+    char mod[264]; size_t o = (size_t) snprintf(mod, sizeof mod, "dmi:");
+    for (int i = 0; i < 5; i++) {
+        if (!mv[i][0]) continue;
+        size_t q = 0; for (const char *c = mv[i]; *c && q < sizeof squeezed - 1; c++) if (*c > ' ' && *c != ':') squeezed[q++] = *c;
+        squeezed[q] = 0;
+        o += (size_t) snprintf(mod + o, sizeof mod - o, "%s%s:", mk[i], squeezed);
+    }
+    l = snprintf(t, sizeof t, "%s\n", mod); bad |= bios_put("class/id/modalias", t, (size_t) l);
     char ue[272]; l = snprintf(ue, sizeof ue, "MODALIAS=%s", t); bad |= bios_put("class/id/uevent", ue, (size_t) l);
     if (bad) { core_note(PEMU_WARNING, "could not write the firmware files: /sys stays the host's"); return 0; }
 
