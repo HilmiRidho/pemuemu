@@ -33,10 +33,47 @@ static int fsz_host(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a5, long *res) {
     return 1;
 }
 
+/* Android refuses apps the kernel's uevent socket (EACCES), and sd-device gives up on that: systemd-logind fails, so `poweroff` times out.  When the host
+ * refuses, the guest gets a unix socket that never receives anything (a container has no devices to report).  It is known by its abstract name, so the
+ * answer stays right after dup, fork and execve: bind(2) of the netlink address succeeds and getsockname(2) returns one. */
+#define UEV_NAME "\0pemu-uevent."
+static int uev_is(long fd) {
+    struct { uint16_t fam; char name[108]; } un; int len = sizeof un;
+    return hs(HOP_getsockname, fd, (long) &un, (long) &len, 0, 0, 0) == 0 && un.fam == 1 && len > 2 + (int) sizeof UEV_NAME - 1 && !memcmp(un.name, UEV_NAME, sizeof UEV_NAME - 1);
+}
+static int uev_sys(u64 n, u64 a0, u64 a1, u64 a2, long *res) {
+    if (n == 41 && (int) a0 == 16 && (int) a2 == 15) {                  /* socket(AF_NETLINK, , NETLINK_KOBJECT_UEVENT) */
+        long fd = hs(HOP_socket, 16, (long) a1, 15, 0, 0, 0);
+        if (fd != -EACCES && fd != -EPERM) { *res = fd; return 1; }
+        if ((fd = hs(HOP_socket, 1 /*AF_UNIX*/, 2 /*SOCK_DGRAM*/ | (long) (a1 & (O_NONBLOCK | O_CLOEXEC)), 0, 0, 0, 0)) < 0) { *res = fd; return 1; }
+        static unsigned seq;
+        struct { uint16_t fam; char name[64]; } un = { 1, { 0 } };
+        memcpy(un.name, UEV_NAME, sizeof UEV_NAME - 1);
+        int k = (int) sizeof UEV_NAME - 1;
+        k += snprintf(un.name + k, sizeof un.name - (size_t) k, "%d.%u", (int) host_getpid(), __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED));
+        long e = hs(HOP_bind, fd, (long) &un, 2 + k, 0, 0, 0);
+        if (e < 0) { host_close((int) fd); *res = e; return 1; }
+        *res = fd; return 1;
+    }
+    if (n == 49) {                                                      /* bind of a netlink address on the stand-in */
+        uint16_t fam;
+        if (a2 < 12 || guest_copy(0, (void*) a1, &fam, 2) < 0 || fam != 16 || !uev_is((long) a0)) return 0;
+        *res = 0; return 1;
+    }
+    if (n == 51 && uev_is((long) a0)) {                                 /* getsockname: struct sockaddr_nl */
+        struct { uint16_t fam, pad; uint32_t pid, groups; } nl = { 16, 0, (uint32_t) host_getpid(), 0 }; int len, out = sizeof nl;
+        if (guest_copy(0, (void*) a2, &len, 4) < 0 || len < 0 || guest_copy(1, (void*) a1, &nl, len < out ? (size_t) len : (size_t) out) < 0 ||
+            guest_copy(1, (void*) a2, &out, 4) < 0) { *res = -EFAULT; return 1; }
+        *res = 0; return 1;
+    }
+    return 0;
+}
+
 /* ---- built-in proot hook: guest x86_64 syscalls that name a path or an identity.
  * Returns 1 and sets *res when it handled the call, 0 to let the normal translation run. */
 static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *res) {
 #define RET(x) do { *res = (x); return 1; } while (0)
+    if ((n == 41 || n == 49 || n == 51) && uev_sys(n, a0, a1, a2, res)) return 1;   /* uevent socket refused by the host */
     if (fuse_nsrv && fuse_sys(n, a0, a1, a2, res)) return 1;          /* the server of a FUSE mount reading its requests / writing replies (fuse.inc.h) */
     if (img_on && img_sys(n, a0, a1, a2, a3, a4, a5, res)) return 1;   /* image rootfs: paths the image serves and image fds (image_syscalls.inc.h); 0 = the host code below */
     if (pns_mfd_sys(n, a0, a1, res)) return 1;                          /* memfd_create under a memfd_noexec scope */

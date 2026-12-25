@@ -28,7 +28,8 @@ struct pns_task {
     int used, htid, htgid, ns, child_ns, reaped;   /* ns: active namespace; child_ns: pid_for_children, -1 = same as ns */
     int nr[PNS_MAX_LEVEL + 1];                     /* nr[1 .. level of ns]; level 0 is htid */
 };
-struct pns_tab { volatile int lock; uint32_t serial; int hw; volatile int nlp;   /* nlp: some process opened ns_last_pid for writing */ struct pns_ns ns[PNS_NNS]; struct pns_task t[PNS_NTASK]; };
+struct pns_tab { volatile int lock; uint32_t serial; int hw; volatile int nlp;   /* nlp: some process opened ns_last_pid for writing */ struct pns_ns ns[PNS_NNS]; struct pns_task t[PNS_NTASK];
+    uint64_t con_rdev; volatile int con_sid, con_fg;   /* the console's job control where the host refuses it (below); host ids */ };
 
 static char pns_dir[PATH_MAX];
 static pid_t pns_owner;                            /* the launching pemu removes the directory */
@@ -40,6 +41,8 @@ static int pns_session_init_parent;
 static long pns_hide(const char *host);
 static int pns_h2v(int h);
 static int pns_v2h(int v);
+static int pns_pg_v2h(int v);
+static int guest_copy(int to_guest, void *guest, void *priv, size_t len);
 static void pns_set_dir(const char *d) { snprintf(pns_dir, sizeof pns_dir, "%s", d); }
 
 static int pns_alive(int pid) { long r = hs(HOP_kill, pid, 0, 0, 0, 0, 0); return r == 0 || r == -EPERM; }
@@ -565,6 +568,47 @@ static void pns_init_fwd(int s, siginfo_t *si, void *uc) {     /* only the monit
     (void) uc;
     if (pns_init_first > 0 && si->si_pid == pns_session_init_parent) host_kill(pns_init_first, s);
 }
+/* ---- job control of the console, emulated where the host refuses it (seen on Android: opening the console gives no controlling terminal, so ^C ^Z ^\ reach
+ * nobody).  The host is always asked first and nothing here acts while it says yes.  Where it says no: the session and its foreground group are kept in the
+ * table, and the pemu that sees the key typed sends the signal. */
+static int con_emu_ioctl(int fd, unsigned cmd, u64 arg, long *r) {
+    struct stat st;
+    if (!pns_tab || !pns_tab->con_rdev || (cmd != 0x540E && cmd != 0x540F && cmd != 0x5410 && cmd != 0x5422)) return 0;
+    if (host_fstat(fd, &st) != 0 || (uint64_t) st.st_rdev != pns_tab->con_rdev) return 0;
+    int self = (int) host_getpid(), sid = (int) hs(HOP_getsid, 0, 0, 0, 0, 0, 0), v = 0;
+    if (cmd == 0x5422 /*TIOCNOTTY*/) { if (sid == self && pns_tab->con_sid == sid) pns_tab->con_sid = 0; return 0; }
+    if (cmd == 0x540E /*TIOCSCTTY*/) {
+        *r = hs(HOP_ioctl, fd, cmd, (long) arg, 0, 0, 0);
+        if (*r < 0 && sid == self) { pns_tab->con_fg = (int) getpgrp(); pns_tab->con_sid = sid; *r = 0; }
+        return 1;
+    }
+    if (cmd == 0x540F /*TIOCGPGRP*/) {
+        *r = hs(HOP_ioctl, fd, cmd, (long) &v, 0, 0, 0);
+        if (*r < 0) {
+            if (sid == self && pns_tab->con_sid != sid) { pns_tab->con_fg = (int) getpgrp(); pns_tab->con_sid = sid; }   /* a new session leader takes it */
+            if (pns_tab->con_sid != sid) return 1;
+            v = pns_tab->con_fg; *r = 0;
+        }
+        v = pns_h2v(v);
+        if (guest_copy(1, (void*) arg, &v, 4) != 0) *r = -EFAULT;
+        return 1;
+    }
+    if (guest_copy(0, (void*) arg, &v, 4) != 0) { *r = -EFAULT; return 1; }              /* TIOCSPGRP */
+    int h = pns_pg_v2h(v);
+    if (h <= 0) { *r = -ESRCH; return 1; }
+    *r = hs(HOP_ioctl, fd, cmd, (long) &h, 0, 0, 0);
+    if (*r < 0 && pns_tab->con_sid == sid) { pns_tab->con_fg = h; *r = 0; }
+    return 1;
+}
+/* a byte typed on the console: 1 = it was a signal key and the signal has been sent */
+static int con_emu_key(const struct con_termios *t, unsigned char c) {
+    if (!pns_tab || !pns_tab->con_sid || !(t->lflag & 1u) /*ISIG*/ || !c) return 0;
+    int sig = c == t->cc[0] ? SIGINT : c == t->cc[1] ? SIGQUIT : c == t->cc[10] ? SIGTSTP : 0;
+    if (!sig || pns_tab->con_fg <= 1) return 0;
+    hs(HOP_kill, -pns_tab->con_fg, sig, 0, 0, 0, 0);
+    return 1;
+}
+
 /* the console relay's view of the wait loop below */
 static pid_t con_first; static int con_status;
 static void pns_con_reaped(pid_t w, int *st) {
@@ -599,6 +643,7 @@ static int pns_session(void) {
     sa.sa_sigaction = pns_init_fwd; sa.sa_flags = SA_SIGINFO;
     sigaction(SIGTERM, &sa, NULL); sigaction(SIGHUP, &sa, NULL); sigaction(SIGUSR1, &sa, NULL); sigaction(SIGUSR2, &sa, NULL);
     int st, done = 0; pid_t w;
+    if (con_m >= 0) { struct stat cs; if (host_fstat(con_s, &cs) == 0) pns_tab->con_rdev = (uint64_t) cs.st_rdev; con_key = con_emu_key; }
     if (con_m >= 0) { con_first = g; con_status = 0; con_relay(g, pns_con_reaped); fst = con_status; }
     else for (;;) {
         w = host_waitpid(-1, &st, 0);

@@ -41,6 +41,7 @@ int main(int argc, char**argv) {
     } else if (core_on) {
         char**nv; long e = exec_resolve_cmd(prog, pav, &nv, hostprog, gprog);
         if (e < 0) { core_err("pemu: %s: %s\n", prog, strerror((int) -e)); return 127; }
+        if (con_want && nv != pav) con_ctty = 1;           /* a #! script as init (console.inc.h) */
         pav = nv; pac = 0; while (pav[pac]) pac++;
         loadp = hostprog; prog = gprog; snprintf(core_exe, sizeof core_exe, "%s", gprog); g_exe_ok = 1;
     } else {                                             /* no rootfs: guest and host paths are the same; /proc/self/exe must name the program, not the emulator */

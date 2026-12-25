@@ -5,6 +5,7 @@
  * user's terminal (which is in raw mode meanwhile, so Ctrl-C, Ctrl-Z ... reach the guest's line discipline).  Ctrl-] three times within a second ends the session. */
 #define CON_TCGETS     0x5401
 #define CON_TCSETS     0x5402
+#define CON_TIOCSCTTY  0x540E
 #define CON_TIOCGWINSZ 0x5413
 #define CON_TIOCSWINSZ 0x5414
 #define CON_TIOCGPTN   0x80045430
@@ -12,6 +13,7 @@
 struct con_termios { uint32_t iflag, oflag, cflag, lflag; uint8_t line, cc[19]; };   /* the kernel's struct termios */
 
 static int con_want;                       /* set by main(): the guest command is an init */
+static int con_ctty;                       /* login, or an init that is a #! script: it gets the console as controlling terminal (con_child) */
 static int con_m = -1, con_s = -1;         /* the pty; the slave stays open here so that the master never reports a hangup between two gettys */
 static volatile sig_atomic_t con_winch;
 static void con_on_winch(int s) { (void) s; con_winch = 1; }
@@ -20,7 +22,9 @@ static long con_ioctl(int fd, unsigned long cmd, void *arg) { return hs(HOP_ioct
 static uint32_t con_ino(uint64_t rdev) { return 0xc0000000u | (uint32_t) (rdev & 0x3fffffffu); }
 static void con_resize(void) { uint16_t ws[4]; if (con_ioctl(0, CON_TIOCGWINSZ, ws) == 0) con_ioctl(con_m, CON_TIOCSWINSZ, ws); }
 
-static int con_is_init(const char *cmd) { const char *b = strrchr(cmd, '/'); b = b ? b + 1 : cmd; return !strcmp(b, "init") || !strcmp(b, "systemd") || !strcmp(b, "login"); }
+/* set by the monitor: a typed signal key that the host's tty cannot deliver (pidns.inc.h) */
+static int (*con_key)(const struct con_termios *t, unsigned char c);
+static int con_is_init(const char *cmd) { const char *b = strrchr(cmd, '/'); b = b ? b + 1 : cmd; con_ctty = !strcmp(b, "login"); return con_ctty || !strcmp(b, "init") || !strcmp(b, "systemd"); }
 
 /* make the pty and write its host path to path.  0: ok, -1: no pty here (the caller keeps the old binding) */
 static int con_open(char *path, size_t sz) {
@@ -45,6 +49,9 @@ static void con_child(void) {
     if (con_m < 0) return;
     hs(HOP_setsid, 0, 0, 0, 0, 0, 0);
     for (int fd = 0; fd < 3; fd++) if (isatty(fd)) host_dup2(con_s, fd);
+    /* login expects what getty hands it, a controlling terminal, and a script as init (`exec /bin/sh`) runs no getty that would take one: without it
+     * Ctrl-C, Ctrl-Z, Ctrl-\\ signal nobody.  Not for a binary init: its gettys must be able to take the console. */
+    if (con_ctty) con_ioctl(con_s, CON_TIOCSCTTY, NULL);
     host_close(con_s); host_close(con_m); con_s = con_m = -1;
 }
 /* all of b to the user's terminal */
@@ -104,6 +111,12 @@ static void con_relay(pid_t first, void (*reaped)(pid_t pid, int *st)) {
                 if (!esc || (now.tv_sec - last.tv_sec) * 1000 + (now.tv_nsec - last.tv_nsec) / 1000000 > 1000) { esc = 0; last = now; }
                 if (++esc == 3) host_kill(first, SIGKILL);     /* init of the namespace: everything in it goes with it */
             }
+        }
+        if (off < have && con_key) {                      /* no foreground group on the host's side: send the signal keys ourselves */
+            int fg = 0; struct con_termios t;
+            if ((con_ioctl(con_m, 0x540F /*TIOCGPGRP*/, &fg) != 0 || fg == 0) && con_ioctl(con_s, CON_TCGETS, &t) == 0)
+                for (long i = off; i < have; )
+                    if (con_key(&t, (unsigned char) kb[i])) { memmove(kb + i, kb + i + 1, (size_t) (have - i - 1)); have--; } else i++;
         }
         if (off < have) { long k = host_write(con_m, kb + off, (size_t) (have - off)); if (k > 0) off += k; }
     }

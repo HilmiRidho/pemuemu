@@ -617,6 +617,7 @@ static long pns_inner(CPU*c, int*noset) {
     case 16: {
         u32 cmd = (u32) c->r[RSI]; u64 arg = c->r[RDX];
         if (pns_nsioctl((int) c->r[RDI], cmd, arg, &r)) return r;
+        if (con_emu_ioctl((int) c->r[RDI], cmd, arg, &r)) return r;
         if (cmd == 0x540F /*TIOCGPGRP*/ || cmd == 0x5429 /*TIOCGSID*/) { r = gsys_raw(c, noset); int v; if (r == 0 && guest_copy(0, (void*) arg, &v, 4) == 0) { v = pns_h2v(v); guest_copy(1, (void*) arg, &v, 4); } return r; }
         if (cmd == 0x5410 /*TIOCSPGRP*/) PNS_MEM(arg, pns_pg_v2h);
         break; }
