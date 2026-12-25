@@ -58,6 +58,7 @@ static void core_usage(FILE *f) {
           "  -b, --bind SRC[:DST]       share a host path\n"
           "  -w, --cwd DIR              start directory\n"
           "  -e, --env VAR=val          set an environment variable\n"
+          "  --bios FILE|none           OVMF file for /sys (default: built in)\n"
           "  -i, --change-id UID[:GID]  fake this user id\n"
           "  -k, --kernel-release R     fake `uname -r`\n"
           "      --max-file-size SIZE   no file of the image may reach SIZE\n"
@@ -241,7 +242,7 @@ static int core_login(int *pargc, char ***pargv) {
         if (LOPT("-b", "--bind")) { NEEDV(); if (nb >= PEMU_MAXB) { fputs("pemu login: too many binds\n", stderr); return 2; } bind[nb++] = v; }
         else if (LOPT("-w", "--cwd")) { NEEDV(); cwd = v; }
         else if (LOPT("-e", "--env")) { NEEDV(); if (ne >= 64) { fputs("pemu login: too many -e options\n", stderr); return 2; } env[ne++] = v; }
-        else if (LOPT("-i", "--change-id") || LOPT("-k", "--kernel-release") || LOPT("-v", "--verbose") || LOPT(NULL, "--max-file-size") ){
+        else if (LOPT("-i", "--change-id") || LOPT("-k", "--kernel-release") || LOPT("-v", "--verbose") || LOPT(NULL, "--max-file-size") || LOPT(NULL, "--bios")) {
             NEEDV();
             if (nx + 2 > 96) { fputs("pemu login: too many options\n", stderr); return 2; }
             if (i != i0) { xo[nx++] = argv[i0]; xo[nx++] = argv[i]; } else xo[nx++] = o;   /* "-x value" or "--name=value" */

@@ -45,6 +45,7 @@ static int core_opt(int argc, char **argv, int *a) {
     VOPT("-r", "--rootfs", opt_root(v));
     VOPT(NULL, "--img", img_opt(v));                             /* the rootfs is the ext2 image FILE (image_rootfs.inc.h); also what a re-exec'd pemu receives */
     VOPT("-b", "--bind", opt_bind(v));
+    VOPT(NULL, "--bios", (bios_arg = v, 0));                /* firmware view in /sys (bios.inc.h); "none" = off */
     VOPT("-w", "--cwd", (snprintf(core_wd, sizeof core_wd, "%s", v), wd_set = 1, 0));
     VOPT("-i", "--change-id", opt_id(v));
     VOPT("-k", "--kernel-release", opt_kernel(v, 0));
@@ -191,7 +192,10 @@ static int core_finish(void) {
         char t[PATH_MAX]; snprintf(t, sizeof t, "%s", g); core_norm(t);
         if (!strcmp(t, "/")) ri = i;
     }
-    if (ri < 0) return 0;                                       /* no rootfs: pemu is only an emulator */
+    if (ri < 0) {                                               /* no rootfs: pemu is only an emulator */
+        if (bios_arg && strcmp(bios_arg, "none")) core_note(PEMU_WARNING, "--bios needs a rootfs (-r, --img or login): ignored");
+        return 0;
+    }
     const char *rp = core_pb[ri].h;
     if (!realpath(rp, core_root) || access(core_root, X_OK) < 0) { core_note(PEMU_ERROR, "rootfs %s: %s", rp, strerror(errno)); return -1; }
     core_nb = 0; add_bind(core_root, "/");
@@ -217,6 +221,7 @@ static int core_finish(void) {
     if (!nodefb) {
         static const char *d[] = { "/dev", "/proc", "/sys" };
         for (int i = 0; i < 3; i++) bind_user(d[i], d[i], 0);
+        if (!core_reexec && bios_setup() < 0) { ph_cleanup(); return -1; }
         /* /dev/console of the guest is the terminal pemu runs in, as a container's console is its pty: the host's console is not the guest's to write to
          * (and a user cannot open it), while systemd as PID 1 opens it for its status lines and its console getty.  A -b HOST:/dev/console wins (later binds do). */
         { char l[32], tt[PEMU_HP]; long n; int fd = isatty(0) ? 0 : isatty(1) ? 1 : isatty(2) ? 2 : -1;

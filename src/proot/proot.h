@@ -109,6 +109,7 @@ static void vfs_fifo_drop(uint32_t ino);
 #include "fake_cap.inc.h"          /* virtual capabilities of a fake identity */
 #include "fake_id.inc.h"
 #include "kernel_release.inc.h"
+#include "bios.inc.h"            /* firmware view in /sys: EFI, SMBIOS, DMI (--bios) */
 #include "exit.inc.h"
 #include "setup.inc.h"
 #include "console.inc.h"       /* /dev/console of an init: a pty of its own, relayed to the user's terminal */

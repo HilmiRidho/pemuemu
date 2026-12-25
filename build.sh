@@ -64,6 +64,8 @@ LIBRT=$($CC -print-libgcc-file-name 2>/dev/null) || LIBRT=""
 [ -n "$LIBRT" ] && [ -f "$LIBRT" ] && MATH="$LIBRT"
 VERDEF="-DPEMU_RELEASE=\"$(tr -d ' \n' < VERSION)\""   # single source of truth: ./VERSION
 mkdir -p "$OUT"
+# the built-in firmware record must match firmware/OVMF.fd
+if command -v python3 >/dev/null 2>&1; then python3 tools/gen_bios.py --check || exit 1; fi
 # host/hop.h (the table of HOP_ host operations) is generated from the names src/ uses: it must be current
 if command -v python3 >/dev/null 2>&1; then python3 tools/gen_hop.py --check || exit 1; fi
 # the kinds of host operation can only go down: a new HOP_ needs a written reason in tests/data/hop_allow.txt (tools/check_hop_baseline.py)

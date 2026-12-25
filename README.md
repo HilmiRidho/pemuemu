@@ -12,6 +12,12 @@ AVX, AVX2, FMA, F16C, XSAVE and FSGSBASE are implemented (interpreter; not AVX-5
 
 Static i386 programs also run (experimental, [docs/COMPAT32.md](docs/COMPAT32.md)).
 
+## Firmware (`--bios`)
+
+A rootfs sees a UEFI machine in `/sys` by default: `/sys/firmware/efi`, the SMBIOS tables and `/sys/class/dmi/id`, with the BIOS identity of
+`firmware/OVMF.fd`. `--bios FILE` reads another OVMF build, `--bios none` shows the host's `/sys`. The firmware is read, never executed: no boot
+services, no ACPI tables, and `efivars` is empty. Without a rootfs the option has no effect.
+
 ## Install
 
 - **.deb** (Releases, or Actions artifacts for development builds): `apt install ./pemu_<version>_<target>.deb`, target `debian_arm64`, `debian_amd64` or `termux_aarch64`. `apt remove pemu` keeps rootfs images (`pemu remove NAME` deletes them).
