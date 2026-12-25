@@ -38,7 +38,7 @@ gcc -O1 -static -o "$T/um" tests/guests/unshare_mnt_guest.c 2>/dev/null || skip 
 out=$(HOME="$T/home" timeout 60 "$B/pemu" login t -b "$T:/mnt" /mnt/um 2>&1)
 [ "$out" = "unshare_mnt: ok" ] || { echo "pidns_login: unshare(CLONE_NEWNS): FAILED"; echo "$out"; rc=1; }
 # the rules for the command as init
-gcc -O1 -static -o "$T/p1" tests/guests/pid1_guest.c 2>/dev/null || skip "cannot build a static guest"
+gcc -O1 -static -o "$T/p1" tests/guests/pidns_init_guest.c 2>/dev/null || skip "cannot build a static guest"
 out=$(HOME="$T/home" timeout 60 "$B/pemu" login t -b "$T:/mnt" /mnt/p1 2>&1); st=$?
 [ "$st" = 0 ] && [ "$out" = "pid1: ok" ] || { echo "pidns_login: init rules: FAILED (exit $st)"; echo "$out"; rc=1; }
 # a host SIGTERM (forwarded by the waiting pemu) is dropped by an init without a handler; the command's exit status comes through

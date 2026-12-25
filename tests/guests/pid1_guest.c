@@ -14,6 +14,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <signal.h>
 #include <unistd.h>
 static void ok(const char *n, int c, int e) { if (c) printf("%s: ok\n", n); else printf("%s: FAIL (errno %d)\n", n, e); }
 static int has(const char *file, const char *needle) { FILE *f = fopen(file, "r"); char l[512]; int r = 0; if (!f) return 0; while (fgets(l, sizeof l, f)) if (strstr(l, needle)) r = 1; fclose(f); return r; }
@@ -40,6 +41,20 @@ int main(void) {
     ok("mkdir a cgroup", mkdir("/sys/fs/cgroup/init.scope", 0755) == 0, errno);
     ok("it has cgroup.procs and cgroup.events", stat("/sys/fs/cgroup/init.scope/cgroup.procs", &st) == 0 && has("/sys/fs/cgroup/init.scope/cgroup.events", "populated 0"), errno);
     int cp = open("/sys/fs/cgroup/init.scope/cgroup.procs", O_WRONLY); ok("a process is moved into it (write to cgroup.procs)", cp >= 0 && write(cp, "0\n", 2) == 2, errno);
+    {   /* what systemd's executor (posix_spawn_wrapper) does for every unit: clone3 with CLONE_INTO_CGROUP | CLONE_PIDFD, the cgroup being an fd of the unit's directory */
+        struct { unsigned long long flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup; } ca;
+        int cg = open("/sys/fs/cgroup/init.scope", O_RDONLY | O_DIRECTORY | O_CLOEXEC), pfd = -1, rf = open("/etc/hostname", O_RDONLY | O_CLOEXEC); long r; int ws = 0;
+        memset(&ca, 0, sizeof ca); ca.flags = 0x1000ULL | (1ULL << 33); ca.pidfd = (unsigned long long) (unsigned long) &pfd; ca.exit_signal = SIGCHLD; ca.cgroup = (unsigned long long) cg;
+        r = syscall(SYS_clone3, &ca, sizeof ca, 0);
+        if (r == 0) _exit(7);
+        ok("clone3 CLONE_INTO_CGROUP | CLONE_PIDFD with the fd of a cgroup", r > 0 && pfd >= 0, errno);
+        ok("the child ran and exited", r > 0 && waitpid((pid_t) r, &ws, 0) == r && WIFEXITED(ws) && WEXITSTATUS(ws) == 7, errno);
+        if (pfd >= 0) close(pfd);
+        ca.cgroup = (unsigned long long) rf; errno = 0; ok("CLONE_INTO_CGROUP with a file is EBADF", syscall(SYS_clone3, &ca, sizeof ca, 0) < 0 && errno == EBADF, errno);
+        ca.cgroup = 0x80000000ULL; errno = 0; ok("CLONE_INTO_CGROUP with a cgroup above INT_MAX is EINVAL", syscall(SYS_clone3, &ca, sizeof ca, 0) < 0 && errno == EINVAL, errno);
+        ca.cgroup = (unsigned long long) cg; errno = 0; ok("CLONE_INTO_CGROUP with a struct below CLONE_ARGS_SIZE_VER2 is EINVAL", syscall(SYS_clone3, &ca, 80, 0) < 0 && errno == EINVAL, errno);
+        close(cg); close(rf);
+    }
     mkdir("/sys/fs/cgroup/init.scope/c", 0755); errno = 0; ok("rmdir of a cgroup with a child is EBUSY", rmdir("/sys/fs/cgroup/init.scope") < 0 && errno == EBUSY, errno);
     ok("rmdir the child, then the cgroup", rmdir("/sys/fs/cgroup/init.scope/c") == 0 && rmdir("/sys/fs/cgroup/init.scope") == 0, errno);
     return 0;

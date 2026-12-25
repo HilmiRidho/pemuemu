@@ -216,6 +216,14 @@ static int core_finish(void) {
     if (!nodefb) {
         static const char *d[] = { "/dev", "/proc", "/sys" };
         for (int i = 0; i < 3; i++) bind_user(d[i], d[i], 0);
+        /* /dev/console of the guest is the terminal pemu runs in, as a container's console is its pty: the host's console is not the guest's to write to
+         * (and a user cannot open it), while systemd as PID 1 opens it for its status lines and its console getty.  A -b HOST:/dev/console wins (later binds do). */
+        { char l[32], tt[PEMU_HP]; long n; int fd = isatty(0) ? 0 : isatty(1) ? 1 : isatty(2) ? 2 : -1;
+          snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
+          if (fd >= 0 && (n = hs(HOP_readlinkat, AT_FDCWD, (long) l, (long) tt, (long) sizeof tt - 1, 0, 0)) > 5) {
+              tt[n] = 0;
+              if (!strncmp(tt, "/dev/", 5) && access(tt, R_OK | W_OK) == 0) add_bind(tt, "/dev/console");
+          } }
         char sd[PEMU_HP];
         if (!shm_host && shm_make(sd, sizeof sd) == 0) add_bind(sd, "/dev/shm");                /* a /dev/shm of this session only (shm.inc.h) */
         else if (access("/dev/shm", F_OK) != 0) { char t[PEMU_HP]; snprintf(t, sizeof t, "%s/tmp", core_root); host_mkdir(t, 01777); add_bind(t, "/dev/shm"); }       /* (with an image: the tmp dir of the run directory) */

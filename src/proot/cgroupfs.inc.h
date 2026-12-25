@@ -47,6 +47,26 @@ static const char *cg_host(long dfd, const char *p, char *h, size_t hsz) {
     if (!cg_on || !p || core_path(dfd, p, 1, h, hsz, NULL) != 0 || !cg_under(h)) return NULL;
     return h;
 }
+/* clone3 CLONE_INTO_CGROUP (cgroup_css_set_fork): the fd must be a cgroup directory, EBADF otherwise.  Inside the guest's own cgroup2 tree (cg_on) nothing is
+ * accounted, so the child simply stays where it is; in a cgroup of the host the child is written into its cgroup.procs right after the fork (clone_common),
+ * as systemd's executor (posix_spawn_wrapper) expects when it starts a unit. */
+static long cg_into_check(int fd) {
+    struct stat st; char l[64], p[PEMU_HP]; long n;
+    if (fd < 0 || host_fstat(fd, &st) < 0 || !S_ISDIR(st.st_mode)) return -EBADF;
+    snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
+    if ((n = hs(HOP_readlinkat, AT_FDCWD, (long) l, (long) p, (long) sizeof p - 1, 0, 0)) < 0) return -EBADF;
+    p[n] = 0;
+    if (cg_on) return cg_under(p) ? 0 : -EBADF;
+    return hs(HOP_faccessat, fd, (long) "cgroup.procs", F_OK, 0, 0, 0) == 0 ? 0 : -EBADF;
+}
+static long cg_into_attach(int fd, long hostpid) {
+    char b[24]; long w, r; int n;
+    if (cg_on) return 0;
+    if ((w = hs(HOP_openat, fd, (long) "cgroup.procs", O_WRONLY | O_CLOEXEC, 0, 0, 0)) < 0) return w;
+    n = snprintf(b, sizeof b, "%ld\n", hostpid);
+    r = hs(HOP_write, w, (long) b, n, 0, 0, 0); host_close((int) w);
+    return r < 0 ? r : 0;
+}
 /* an inode number for a watch on a file of the tree that no image inode has: bit 31 set, the rest a hash of the host path */
 static uint32_t cg_pino(const char *host) { uint32_t h = 2166136261u; for (; *host; host++) { h ^= (uint8_t) *host; h *= 16777619u; } return 0x80000000u | (h & 0x7fffffffu); }
 static void cg_after_mkdir(long dfd, const char *p) { char h[PEMU_HP]; if (cg_host(dfd, p, h, sizeof h)) cg_populate(h, 0); }

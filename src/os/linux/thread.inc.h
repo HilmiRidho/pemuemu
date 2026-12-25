@@ -69,10 +69,11 @@ static long clone_thread(CPU*c, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 tl
     return tid;
 }
 
+static __thread int clone_cgfd = -1;           /* clone3 CLONE_INTO_CGROUP: the cgroup fd for the next clone_common() of this thread, or -1 */
 /* clone / fork / vfork / clone3 for a guest that does not share the address space (CLONE_THREAD goes to clone_thread). isclone: the
  * stack, tls and tid arguments are meaningful. pidfd: address for CLONE_PIDFD (clone3 only), or 0. */
 static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64 ctid, u64 tls, u64 pidfd, int*noset, const int*want, int nwant) {
-    int newpid = isclone && (flags & 0x20000000ULL /*CLONE_NEWPID*/);
+    int newpid = isclone && (flags & 0x20000000ULL /*CLONE_NEWPID*/), cgfd = clone_cgfd; clone_cgfd = -1;
     if (isclone && (flags & PEMU_CLONE_NEWMASK & ~0x20000000ULL)) return PLOG_REFUSE(EPERM, "clone: new namespaces other than PID are refused (EPERM)");               /* as clone3 below: no silent success */
     if (newpid) {
         if (!(PEMU_CAPABLE(PCAP_SYS_ADMIN) || (!fakeroot && geteuid() == 0)) || !pns_dir[0]) return PLOG_REFUSE(EPERM, "clone: CLONE_NEWPID needs (fake) root (EPERM)");
@@ -115,6 +116,10 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
         guest_set_retval(c, 0); *noset = 1;
     } else {
         if (isclone && (flags & 0x00100000)) *(u32*) ptid = (u32) vpid;           /* PARENT_SETTID */
+        if (cgfd >= 0) {                                                          /* CLONE_INTO_CGROUP: the child joins the cgroup before it runs a guest instruction that matters */
+            long ce = cg_into_attach(cgfd, pid);
+            if (ce < 0) { host_kill((pid_t) pid, SIGKILL); host_waitpid((pid_t) pid, NULL, 0); return ce; }
+        }
         if (pidfd) {
 #ifdef HOP_pidfd_open
             long fd = hs(HOP_pidfd_open, pid, 0, 0, 0, 0, 0);
@@ -129,7 +134,7 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
 }
 
 /* clone3(struct clone_args *args, size_t size): translated to the same paths as clone. Things the emulator cannot give are refused
- * instead of silently ignored: namespaces (EPERM, as for an unprivileged process), CLONE_INTO_CGROUP. set_tid works for the numbers of an emulated PID namespace (not for the initial one, whose numbers are host PIDs). CLONE_CLEAR_SIGHAND is
+ * instead of silently ignored: namespaces (EPERM, as for an unprivileged process). CLONE_INTO_CGROUP: the fd is checked and the child is put into the cgroup (cg_into_*). set_tid works for the numbers of an emulated PID namespace (not for the initial one, whose numbers are host PIDs). CLONE_CLEAR_SIGHAND is
  * what glibc's posix_spawn passes. */
 static long do_clone3(CPU*c, const u8*uargs, u64 size, int*noset) {
     struct { u64 flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup; } ca;
@@ -141,7 +146,13 @@ static long do_clone3(CPU*c, const u8*uargs, u64 size, int*noset) {
     for (u64 i = sizeof ca; i < size; i++) if (uargs[i]) return -E2BIG;       /* unknown trailing fields must be zero */
     /* flags above bit 31 (include/uapi/linux/sched.h): 32 CLEAR_SIGHAND, 33 INTO_CGROUP, 34 AUTOREAP, 35 NNP, 36 PIDFD_AUTOKILL, 37 EMPTY_MNTNS; more are unknown */
     if (ca.flags >> 38) return PLOG_REFUSE(EINVAL, "clone3: unknown flags (EINVAL)");
-    if (ca.flags & (1ULL << 33)) return PLOG_REFUSE(EINVAL, "clone3: CLONE_INTO_CGROUP is not supported (EINVAL)");
+    int cgfd = -1;
+    if (ca.flags & (1ULL << 33 /*INTO_CGROUP*/)) {                              /* kernel/fork.c: the cgroup field is an fd (<= INT_MAX) of a struct of at least CLONE_ARGS_SIZE_VER2 (88) bytes */
+        long ce;
+        if (ca.cgroup > 0x7fffffffULL || size < 88) return -EINVAL;
+        if ((ce = cg_into_check((int) ca.cgroup)) < 0) return ce;
+        cgfd = (int) ca.cgroup;
+    }
     if ((ca.flags & (1ULL << 32)) && (ca.flags & 0x800 /*CLONE_SIGHAND*/)) return -EINVAL;
     if (ca.exit_signal > 0xff) return -EINVAL;
     if ((ca.flags & (1ULL << 34 /*AUTOREAP*/)) && ((ca.flags & (0x10000 /*THREAD*/ | 0x8000 /*PARENT*/)) || ca.exit_signal)) return -EINVAL;   /* the checks of copy_process() */
@@ -167,6 +178,7 @@ static long do_clone3(CPU*c, const u8*uargs, u64 size, int*noset) {
         if (ca.exit_signal || (ca.flags & 0x1000 /*CLONE_PIDFD*/)) return -EINVAL;
         return clone_thread(c, ca.flags, sp, ca.parent_tid, ca.child_tid, ca.tls, want, nwant);
     }
+    clone_cgfd = cgfd;
     return clone_common(c, 1, ca.flags, sp, ca.parent_tid, ca.child_tid, ca.tls, (ca.flags & 0x1000) ? ca.pidfd : 0, noset, want, nwant);
 }
 

@@ -81,7 +81,7 @@ int main(void) {
       CHECK(core_callat(SYS_mkdirat, AT_FDCWD, "/tmp/newdir", 0, 0755, 0, 0, 0) == 0 && access("/tmp/pemu-test/rf/tmp/newdir", F_OK) == 0, "mkdir"); }
     /* reexec options */
     { char *nv[64]; int k = core_reexec_opts(nv, 0); int hasr = 0, hasw = 0, hasroot = 0; for (int i = 0; i < k; i++) { if (!strcmp(nv[i], "-b")) hasr++; if (!strcmp(nv[i], "-w")) hasw = !strcmp(nv[i+1], "/usr/bin"); if (!strcmp(nv[i], "--ids")) hasroot = 1; }
-      CHECK(hasr == 4 + (shm_base[0] != 0) && hasw && hasroot && k <= reexec_count(), "reexec opts k=%d binds=%d", k, hasr); }
+      CHECK(hasr == 4 + (shm_base[0] != 0) + cg_on && hasw && hasroot && k <= reexec_count(), "reexec opts k=%d binds=%d", k, hasr); }
     /* unix socket path */
     { struct sockaddr_un su = {AF_UNIX}, o; strcpy(su.sun_path, "/tmp/sock"); unsigned ol; int tf; int e = unix_prep(&su, sizeof su, &o, &ol, &tf, 0); CHECK(e == 1 && !strcmp(o.sun_path, "/tmp/pemu-test/rf/tmp/sock"), "unix %d %s", e, o.sun_path); }
     /* ---- openat2 RESOLVE_* semantics (guest-side walk) */
