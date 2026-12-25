@@ -1,47 +1,66 @@
-/* src/proot/console.inc.h - a pty of its own for /dev/console when the guest command is an init or login.  Fragment of proot.h (not self-contained).  SPDX-License-Identifier: Apache-2.0
+/* src/proot/console.inc.h - /dev/console of an init or login, a TTY of pemu's own: no host pty.  Fragment of proot.h (not self-contained).  SPDX-License-Identifier: Apache-2.0
  *
- * Why: the terminal pemu runs in is already the controlling terminal of the user's shell session, so a guest getty cannot take it (TIOCSCTTY: EPERM): no login
- * prompt, no job control.  As a container runtime does, pemu gives an init a fresh pty and the monitor of the PID namespace copies bytes between it and the
- * user's terminal (which is in raw mode meanwhile, so Ctrl-C, Ctrl-Z ... reach the guest's line discipline).  Ctrl-] three times within a second ends the session. */
+ * The guest holds one end of an AF_UNIX stream socket.  The monitor of the PID namespace holds the other end and is the terminal: it runs the line discipline
+ * (con_receive / con_output, after Linux 7.3.6 drivers/tty/n_tty.c) between that socket and the user's terminal, which is in raw mode meanwhile.
+ * The guest side (ioctl, stat, open, job control) is src/guest/x86_64/linux/console_dev.inc.h.  Ctrl-] three times within a second ends the session. */
+#ifndef MSG_DONTWAIT
+#define MSG_DONTWAIT 0x40
+#endif
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0x4000
+#endif
+#ifndef MSG_CMSG_CLOEXEC
+#define MSG_CMSG_CLOEXEC 0x40000000
+#endif
 #define CON_TCGETS     0x5401
 #define CON_TCSETS     0x5402
-#define CON_TIOCSCTTY  0x540E
 #define CON_TIOCGWINSZ 0x5413
-#define CON_TIOCSWINSZ 0x5414
-#define CON_TIOCGPTN   0x80045430
-#define CON_TIOCSPTLCK 0x40045431
+#define CON_RDEV       0x501u              /* MKDEV(TTYAUX_MAJOR, 1) */
 struct con_termios { uint32_t iflag, oflag, cflag, lflag; uint8_t line, cc[19]; };   /* the kernel's struct termios */
-
+/* in the PID namespace table: shared by the monitor and every guest process.  ids are the host's */
+struct con_state {
+    uint64_t ino;                          /* inode of the guest end; 0: no console */
+    volatile int sid, fg;                  /* the session that has it as controlling terminal, its foreground group */
+    volatile int eof;                      /* the byte on the way is an end of file (VEOF on an empty line), not data */
+    volatile int flush;                    /* the guest flushed its input */
+    char name[48];                         /* abstract socket that hands out the guest end */
+    struct con_termios t; uint16_t ws[4];
+};
+static struct con_state *con_st;           /* set where the table is mapped */
 static int con_want;                       /* set by main(): the guest command is an init */
 static int con_ctty;                       /* login, or an init that is a #! script: it gets the console as controlling terminal (con_child) */
-static int con_m = -1, con_s = -1;         /* the pty; the slave stays open here so that the master never reports a hangup between two gettys */
+static int con_m = -1, con_s = -1, con_l = -1;      /* monitor end, guest end, listener */
+static struct con_state con_boot;          /* made by con_open, copied into the table once there is one */
 static volatile sig_atomic_t con_winch;
 static void con_on_winch(int s) { (void) s; con_winch = 1; }
 static long con_ioctl(int fd, unsigned long cmd, void *arg) { return hs(HOP_ioctl, (long) fd, (long) cmd, (long) arg, 0, 0, 0); }
-/* the key of a terminal in the watch table of image_notify.inc.h: the device, so /dev/console, /dev/pts/N and /proc/self/fd/N are one object */
+/* the key of the console in the watch table of image_notify.inc.h */
 static uint32_t con_ino(uint64_t rdev) { return 0xc0000000u | (uint32_t) (rdev & 0x3fffffffu); }
-static void con_resize(void) { uint16_t ws[4]; if (con_ioctl(0, CON_TIOCGWINSZ, ws) == 0) con_ioctl(con_m, CON_TIOCSWINSZ, ws); }
-
-/* set by the monitor: a typed signal key that the host's tty cannot deliver (pidns.inc.h) */
-static int (*con_key)(const struct con_termios *t, unsigned char c);
 static int con_is_init(const char *cmd) { const char *b = strrchr(cmd, '/'); b = b ? b + 1 : cmd; con_ctty = !strcmp(b, "login"); return con_ctty || !strcmp(b, "init") || !strcmp(b, "systemd"); }
+static socklen_t con_addr(struct sockaddr_un *a, const char *name) {
+    memset(a, 0, sizeof *a); a->sun_family = AF_UNIX;
+    size_t l = strlen(name); memcpy(a->sun_path + 1, name, l);           /* abstract: nothing in the file system */
+    return (socklen_t) (offsetof(struct sockaddr_un, sun_path) + 1 + l);
+}
+static int con_up(int fd) { long h = host_fcntl(fd, F_DUPFD_CLOEXEC, 800); if (h < 0) return fd; host_close(fd); return (int) h; }   /* out of the guest's way */
 
-/* make the pty and write its host path to path.  0: ok, -1: no pty here (the caller keeps the old binding) */
-static int con_open(char *path, size_t sz) {
-    struct con_termios t;
-    if (!isatty(0) || !isatty(1) || con_ioctl(0, CON_TCGETS, &t) != 0) return -1;
-    int m = host_open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC), unlock = 0; unsigned n;
-    if (m < 0) return -1;
-    if (con_ioctl(m, CON_TIOCSPTLCK, &unlock) != 0 || con_ioctl(m, CON_TIOCGPTN, &n) != 0) { host_close(m); return -1; }
-    snprintf(path, sz, "/dev/pts/%u", n);
-    int s = host_open(path, O_RDWR | O_NOCTTY | O_CLOEXEC);
-    if (s < 0) { host_close(m); return -1; }
-    long hm = host_fcntl(m, F_DUPFD_CLOEXEC, 800), hsl = host_fcntl(s, F_DUPFD_CLOEXEC, 800);   /* out of the guest's way */
-    if (hm >= 0) { host_close(m); m = (int) hm; }
-    if (hsl >= 0) { host_close(s); s = (int) hsl; }
-    con_ioctl(s, CON_TCSETS, &t);
-    con_m = m; con_s = s;
-    con_resize();
+/* make the console.  0: ok, -1: no terminal or no sockets (the caller keeps the old binding) */
+static int con_open(void) {
+    int sv[2]; struct stat st; struct sockaddr_un a; struct timespec now;
+    memset(&con_boot, 0, sizeof con_boot);
+    if (!isatty(0) || !isatty(1) || con_ioctl(0, CON_TCGETS, &con_boot.t) != 0) return -1;
+    con_ioctl(0, CON_TIOCGWINSZ, con_boot.ws);
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    snprintf(con_boot.name, sizeof con_boot.name, "pemu-con-%d-%lx", (int) host_getpid(), (unsigned long) now.tv_nsec);
+    if (hs(HOP_socketpair, AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, (long) sv, 0, 0) != 0) return -1;
+    int l = (int) hs(HOP_socket, AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, 0, 0, 0);
+    socklen_t al = con_addr(&a, con_boot.name);
+    if (l < 0 || hs(HOP_bind, l, (long) &a, al, 0, 0, 0) != 0 || hs(HOP_listen, l, 64, 0, 0, 0, 0) != 0 || host_fstat(sv[1], &st) != 0) {
+        if (l >= 0) host_close(l);
+        host_close(sv[0]); host_close(sv[1]); return -1;
+    }
+    con_boot.ino = (uint64_t) st.st_ino;
+    con_m = con_up(sv[0]); con_s = con_up(sv[1]); con_l = con_up(l);
     return 0;
 }
 /* in the first guest process: leave the user's session and put the standard streams that were terminals on the console */
@@ -49,20 +68,148 @@ static void con_child(void) {
     if (con_m < 0) return;
     hs(HOP_setsid, 0, 0, 0, 0, 0, 0);
     for (int fd = 0; fd < 3; fd++) if (isatty(fd)) host_dup2(con_s, fd);
-    /* login expects what getty hands it, a controlling terminal, and a script as init (`exec /bin/sh`) runs no getty that would take one: without it
-     * Ctrl-C, Ctrl-Z, Ctrl-\\ signal nobody.  Not for a binary init: its gettys must be able to take the console. */
-    if (con_ctty) con_ioctl(con_s, CON_TIOCSCTTY, NULL);
-    host_close(con_s); host_close(con_m); con_s = con_m = -1;
+    /* login expects what getty hands it, a controlling terminal, and so does a script as init.  Not a binary init: its gettys must be able to take it. */
+    if (con_ctty && con_st) { con_st->sid = (int) host_getpid(); con_st->fg = (int) getpgrp(); }
+    host_close(con_s); host_close(con_m); host_close(con_l); con_s = con_m = con_l = -1;
 }
+
+/* ---- the terminal (monitor only) */
 /* all of b to the user's terminal */
 static void con_put(const char *b, long n) {
     while (n > 0) { long w = host_write(1, b, (size_t) n); if (w <= 0) { if (w < 0 && errno == EINTR) continue; return; } b += w; n -= w; }
 }
-static void con_drain(void) {
-    char b[4096]; long n; int i = 0;
-    while (i++ < 256 && (n = host_read(con_m, b, sizeof b)) > 0) con_put(b, n);
+/* n_tty.c do_output_char: what OPOST makes of the bytes on their way out (guest writes and echoes) */
+static void con_output(const unsigned char *b, long n) {
+    const struct con_termios *t = &con_st->t;
+    if (!(t->oflag & 1u /*OPOST*/)) { con_put((const char*) b, n); return; }
+    char o[1024]; size_t k = 0;
+    for (long i = 0; i < n; i++) {
+        unsigned char c = b[i];
+        if (c == '\n' && (t->oflag & 4u /*ONLCR*/)) o[k++] = '\r';
+        if (c == '\r' && (t->oflag & 8u /*OCRNL*/)) c = '\n';
+        o[k++] = (char) c;
+        if (k >= sizeof o - 2) { con_put(o, (long) k); k = 0; }
+    }
+    con_put(o, (long) k);
 }
-/* The monitor's wait loop with a console: relay until there is no child left.  reaped() is told every child, as by a plain waitpid loop. */
+/* typed input.  line: the line being edited (canonical mode).  q: what a read may get, cut in records: a canonical read ends at a record */
+static unsigned char con_line[4096], con_q[16384]; static unsigned con_ll, con_qn;
+static struct { unsigned len; int eof; } con_rec[256]; static unsigned con_nrec;
+static int con_stopped, con_lnext;
+static void con_push(const unsigned char *b, unsigned n, int eof) {
+    if (con_nrec >= 256 || con_qn + n > sizeof con_q) return;                 /* full: lost, as a full tty buffer is */
+    memcpy(con_q + con_qn, b, n); con_qn += n;
+    con_rec[con_nrec].len = n; con_rec[con_nrec].eof = eof; con_nrec++;
+}
+static void con_echo(unsigned char c) {
+    const struct con_termios *t = &con_st->t;
+    if (!(t->lflag & 010u /*ECHO*/)) return;
+    if ((t->lflag & 01000u /*ECHOCTL*/) && (c < 32 || c == 127) && c != '\n' && c != '\t') { unsigned char e[2] = { '^', (unsigned char) (c ^ 0x40) }; con_output(e, 2); }
+    else con_output(&c, 1);
+}
+/* n_tty.c eraser: one character (VERASE), one word (VWERASE) or the line (VKILL) */
+static void con_erase(int word, int kill) {
+    const struct con_termios *t = &con_st->t;
+    int seen = 0;
+    if (kill && !((t->lflag & 010u) && (t->lflag & 020u /*ECHOE*/))) { con_ll = 0; if (t->lflag & 040u /*ECHOK*/) con_echo('\n'); return; }
+    while (con_ll) {
+        unsigned at = con_ll - 1;
+        if (t->iflag & 040000u /*IUTF8*/) while (at && (con_line[at] & 0xc0) == 0x80) at--;
+        unsigned char c = con_line[at];
+        int alnum = c == '_' || c >= 0x80 || (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z');
+        if (word) { if (alnum) seen = 1; else if (seen) break; }
+        con_ll = at;
+        if ((t->lflag & 010u) && (t->lflag & 020u)) {
+            con_output((const unsigned char*) "\b \b", 3);
+            if ((t->lflag & 01000u) && (c < 32 || c == 127) && c != '\t') con_output((const unsigned char*) "\b \b", 3);
+        }
+        if (!word && !kill) break;
+    }
+}
+static void con_signal(int sig) { if (con_st->fg > 1) hs(HOP_kill, -con_st->fg, sig, 0, 0, 0, 0); }
+/* n_tty.c n_tty_receive_char / _signal_char / _canon: one typed byte */
+static void con_receive(unsigned char c) {
+    const struct con_termios *t = &con_st->t;
+    const uint32_t I = t->iflag, L = t->lflag;
+    const unsigned char *cc = t->cc;
+    if (I & 040u /*ISTRIP*/) c &= 0x7f;
+    if (I & 02000u /*IXON*/) {
+        if (cc[9] && c == cc[9] /*VSTOP*/) { con_stopped = 1; return; }
+        if (cc[8] && c == cc[8] /*VSTART*/) { con_stopped = 0; return; }
+        if (I & 04000u /*IXANY*/) con_stopped = 0;
+    }
+    if (!con_lnext) {
+        if (L & 1u /*ISIG*/) {
+            int sig = c && c == cc[0] ? SIGINT : c && c == cc[1] ? SIGQUIT : c && c == cc[10] ? SIGTSTP : 0;
+            if (sig) {
+                if (!(L & 0200u /*NOFLSH*/)) { con_ll = 0; con_qn = 0; con_nrec = 0; }
+                con_stopped = 0; con_echo(c); con_signal(sig); return;
+            }
+        }
+        if (c == '\r') { if (I & 0200u /*IGNCR*/) return; if (I & 0400u /*ICRNL*/) c = '\n'; }
+        else if (c == '\n' && (I & 0100u /*INLCR*/)) c = '\r';
+    }
+    if (!(L & 2u /*ICANON*/)) { con_echo(c); if (!con_nrec || con_rec[con_nrec - 1].eof || con_qn >= sizeof con_q) con_push(&c, 1, 0);
+                                else { con_q[con_qn++] = c; con_rec[con_nrec - 1].len++; } return; }
+    int ext = (L & 0100000u /*IEXTEN*/) != 0;
+    if (!con_lnext) {
+        if (c && c == cc[2] /*VERASE*/) { con_erase(0, 0); return; }
+        if (c && c == cc[3] /*VKILL*/) { con_erase(0, 1); return; }
+        if (ext && c && c == cc[14] /*VWERASE*/) { con_erase(1, 0); return; }
+        if (ext && c && c == cc[15] /*VLNEXT*/) { con_lnext = 1; return; }
+        if (ext && c && c == cc[12] /*VREPRINT*/ && (L & 010u)) { con_echo(c); con_echo('\n'); for (unsigned i = 0; i < con_ll; i++) con_echo(con_line[i]); return; }
+        if (c && c == cc[4] /*VEOF*/) { con_push(con_line, con_ll, con_ll == 0); con_ll = 0; return; }
+        if (c == '\n' || (c && (c == cc[11] /*VEOL*/ || (ext && c == cc[16]) /*VEOL2*/))) {
+            if ((L & 010u) || (c == '\n' && (L & 0100u /*ECHONL*/))) con_output(&c, 1);
+            con_line[con_ll] = c; con_push(con_line, con_ll + 1, 0); con_ll = 0; return;
+        }
+    }
+    con_lnext = 0;
+    if (con_ll < sizeof con_line - 1) { con_line[con_ll++] = c; con_echo(c); }
+}
+/* hand the guest what it may read now.  Canonical: one record at a time, the next when the last has been read */
+static void con_feed(void) {
+    const struct con_termios *t = &con_st->t;
+    int canon = (t->lflag & 2u) != 0;
+    if (con_st->flush) { con_st->flush = 0; con_st->eof = 0; con_qn = 0; con_nrec = 0; con_ll = 0; }
+    if (!canon && con_ll) { con_push(con_line, con_ll, 0); con_ll = 0; }           /* a half line, when the program left canonical mode */
+    while (con_nrec) {
+        int left = 0;
+        if (canon && (con_ioctl(con_s, 0x541B /*FIONREAD*/, &left) != 0 || left > 0)) return;
+        unsigned len = con_rec[0].len; unsigned char eofc = t->cc[4];
+        const unsigned char *p = con_q; unsigned n = len;
+        if (con_rec[0].eof) { if (!canon) n = 0; else { con_st->eof = 1; p = &eofc; n = 1; } }
+        if (n) {
+            long w = hs(HOP_sendto, con_m, (long) p, (long) n, MSG_DONTWAIT | MSG_NOSIGNAL, 0, 0);
+            if (w <= 0) { if (con_rec[0].eof) con_st->eof = 0; return; }
+            if (!con_rec[0].eof && (unsigned) w < len) { memmove(con_q, con_q + w, con_qn - (unsigned) w); con_qn -= (unsigned) w; con_rec[0].len -= (unsigned) w; return; }
+        }
+        memmove(con_q, con_q + len, con_qn - len); con_qn -= len;
+        memmove(con_rec, con_rec + 1, (--con_nrec) * sizeof con_rec[0]);
+        if (canon) return;
+    }
+}
+static void con_drain(void) {
+    unsigned char b[4096]; long n; int i = 0;
+    while (i++ < 256 && (n = hs(HOP_recvfrom, con_m, (long) b, sizeof b, MSG_DONTWAIT, 0, 0)) > 0) con_output(b, n);
+}
+/* open("/dev/console"): hand the guest end to a process of the same user */
+static void con_accept(void) {
+    int c = (int) hs(HOP_accept4, con_l, 0, 0, SOCK_CLOEXEC, 0, 0);
+    if (c < 0) return;
+    struct { int pid; unsigned uid, gid; } cr; unsigned cl = sizeof cr;
+    if (hs(HOP_getsockopt, c, SOL_SOCKET, 17 /*SO_PEERCRED*/, (long) &cr, (long) &cl, 0) == 0 && cr.uid == (unsigned) getuid()) {
+        char byte = 0; struct iovec io = { &byte, 1 };
+        union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } cm;
+        struct msghdr mh; memset(&mh, 0, sizeof mh); memset(&cm, 0, sizeof cm);
+        mh.msg_iov = &io; mh.msg_iovlen = 1; mh.msg_control = cm.b; mh.msg_controllen = sizeof cm.b;
+        cm.h.cmsg_len = CMSG_LEN(sizeof(int)); cm.h.cmsg_level = SOL_SOCKET; cm.h.cmsg_type = SCM_RIGHTS;
+        memcpy(CMSG_DATA(&cm.h), &con_s, sizeof(int));
+        hs(HOP_sendmsg, c, (long) &mh, MSG_NOSIGNAL, 0, 0, 0);
+    }
+    host_close(c);
+}
+/* The monitor's wait loop with a console: be the terminal until there is no child left.  reaped() is told every child, as by a plain waitpid loop. */
 static void con_relay(pid_t first, void (*reaped)(pid_t pid, int *st)) {
     struct con_termios old, raw;
     if (con_ioctl(0, CON_TCGETS, &old) != 0) memset(&old, 0, sizeof old);
@@ -75,52 +222,32 @@ static void con_relay(pid_t first, void (*reaped)(pid_t pid, int *st)) {
     int israw = con_ioctl(0, CON_TCSETS, &raw) == 0, in = 1, esc = 0;
     struct timespec last = { 0, 0 };
     struct sigaction sa; memset(&sa, 0, sizeof sa); sigemptyset(&sa.sa_mask); sa.sa_handler = con_on_winch; sigaction(SIGWINCH, &sa, NULL);
-    sa.sa_handler = SIG_IGN; sigaction(SIGTTOU, &sa, NULL);
-    hs(HOP_fcntl, con_m, F_SETFL, O_RDWR | O_NONBLOCK, 0, 0, 0);
-    /* opens and closes of the console, as the host kernel sees them (also a close by exit or execve), handed on to the guest's watches.  A host that
-     * refuses the watch: the guest's watches stay silent */
-    char path[32]; unsigned n = 0; struct stat cs; uint32_t cino = 0;
-    int in_fd = (int) hs(HOP_inotify_init1, O_NONBLOCK | O_CLOEXEC, 0, 0, 0, 0, 0);
-    if (in_fd >= 0 && con_ioctl(con_m, CON_TIOCGPTN, &n) == 0 && host_fstat(con_s, &cs) == 0) {
-        snprintf(path, sizeof path, "/dev/pts/%u", n);
-        if (hs(HOP_inotify_add_watch, in_fd, (long) path, PVN_CLOSE_WRITE | PVN_CLOSE_NOWRITE | PVN_OPEN, 0, 0, 0) >= 0) cino = con_ino(cs.st_rdev);
-    }
-    char kb[1024]; long have = 0, off = 0;  /* typed, not yet taken by the guest */
+    sa.sa_handler = SIG_IGN; sigaction(SIGTTOU, &sa, NULL); sigaction(SIGPIPE, &sa, NULL);
     for (;;) {
         int st; pid_t w;
         while ((w = host_waitpid(-1, &st, WNOHANG)) > 0) reaped(w, &st);
         if (w < 0 && errno != EINTR) break; /* ECHILD: nothing left */
-        if (con_winch) { con_winch = 0; con_resize(); }
-        struct { int fd; short events, revents; } p[3] = { { con_m, (short) (1 | (off < have ? 4 : 0)), 0 }, { in && off >= have ? 0 : -1, 1, 0 },
-                                                          { cino ? in_fd : -1, 1, 0 } };
-        struct timespec ts = { 0, 50000000L };
+        if (con_winch) { con_winch = 0; if (con_ioctl(0, CON_TIOCGWINSZ, con_st->ws) == 0) con_signal(SIGWINCH); }
+        con_feed();
+        struct { int fd; short events, revents; } p[3] = { { con_stopped ? -1 : con_m, 1, 0 }, { in && con_nrec < 128 && con_qn < sizeof con_q / 2 ? 0 : -1, 1, 0 }, { con_l, 1, 0 } };
+        struct timespec ts = { 0, con_nrec ? 5000000L : 50000000L };
         if (hs(HOP_ppoll, (long) p, 3, (long) &ts, 0, 8, 0) <= 0) continue;
+        if (p[2].revents & 1) con_accept();
         if (p[0].revents & 1) con_drain();
-        if (p[2].revents & 1) {
-            uint32_t ev[256]; long got = host_read(in_fd, ev, sizeof ev);
-            for (long at = 0; at + 16 <= got; at += 16 + (long) ev[at / 4 + 3])        /* struct inotify_event: wd, mask, cookie, len, name */
-                pn_event(ev[at / 4 + 1] & (PVN_CLOSE_WRITE | PVN_CLOSE_NOWRITE | PVN_OPEN), 0, NULL, 0, cino, 0);
-        }
         if (p[1].revents) {
-            long n = host_read(0, kb, sizeof kb);
+            unsigned char kb[256]; long n = host_read(0, kb, sizeof kb);
             if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) { in = 0; host_kill(first, SIGKILL); continue; }   /* the terminal is gone */
-            have = n > 0 ? n : 0; off = 0;
-            for (long i = 0; i < have; i++) {
-                if (kb[i] != 0x1d) { esc = 0; continue; }
-                struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
-                if (!esc || (now.tv_sec - last.tv_sec) * 1000 + (now.tv_nsec - last.tv_nsec) / 1000000 > 1000) { esc = 0; last = now; }
-                if (++esc == 3) host_kill(first, SIGKILL);     /* init of the namespace: everything in it goes with it */
+            for (long i = 0; i < n; i++) {
+                if (kb[i] != 0x1d) esc = 0;
+                else {
+                    struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+                    if (!esc || (now.tv_sec - last.tv_sec) * 1000 + (now.tv_nsec - last.tv_nsec) / 1000000 > 1000) { esc = 0; last = now; }
+                    if (++esc == 3) host_kill(first, SIGKILL);     /* init of the namespace: everything in it goes with it */
+                }
+                con_receive(kb[i]);
             }
         }
-        if (off < have && con_key) {                      /* no foreground group on the host's side: send the signal keys ourselves */
-            int fg = 0; struct con_termios t;
-            if ((con_ioctl(con_m, 0x540F /*TIOCGPGRP*/, &fg) != 0 || fg == 0) && con_ioctl(con_s, CON_TCGETS, &t) == 0)
-                for (long i = off; i < have; )
-                    if (con_key(&t, (unsigned char) kb[i])) { memmove(kb + i, kb + i + 1, (size_t) (have - i - 1)); have--; } else i++;
-        }
-        if (off < have) { long k = host_write(con_m, kb + off, (size_t) (have - off)); if (k > 0) off += k; }
     }
     con_drain();
-    if (in_fd >= 0) host_close(in_fd);
     if (israw) con_ioctl(0, CON_TCSETS, &old);
 }

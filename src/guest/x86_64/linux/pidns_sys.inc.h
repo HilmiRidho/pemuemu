@@ -161,6 +161,7 @@ static long pns_statfd(const char *path, int status, long hostflags) {
     if (!status) {                                       /* pid (comm) state ppid pgrp session tty tpgid ... */
         char *open_ = strchr(in, '('), *close_ = strrchr(in, ')'); int pid, ppid, pgrp, sid, tty, tpg, used = 0; char st;
         if (!open_ || !close_ || sscanf(in, "%d", &pid) != 1 || sscanf(close_ + 1, " %c %d %d %d %d %d%n", &st, &ppid, &pgrp, &sid, &tty, &tpg, &used) != 6) return -EIO;
+        if (con_st && con_st->ino && sid == con_st->sid) { tty = CON_RDEV; tpg = con_st->fg; }   /* pemu's console (console.inc.h): the host knows no terminal */
         o = (size_t) snprintf(out, sizeof out, "%d %.*s %c %d %d %d %d %d%s", pns_h2v(pid), (int) (close_ - open_ + 1), open_, st, pns_h2v(ppid), pns_h2v(pgrp), pns_h2v(sid), tty,
                               tpg > 0 ? pns_h2v(tpg) : tpg, close_ + 1 + used);
     } else {
@@ -617,7 +618,6 @@ static long pns_inner(CPU*c, int*noset) {
     case 16: {
         u32 cmd = (u32) c->r[RSI]; u64 arg = c->r[RDX];
         if (pns_nsioctl((int) c->r[RDI], cmd, arg, &r)) return r;
-        if (con_emu_ioctl((int) c->r[RDI], cmd, arg, &r)) return r;
         if (cmd == 0x540F /*TIOCGPGRP*/ || cmd == 0x5429 /*TIOCGSID*/) { r = gsys_raw(c, noset); int v; if (r == 0 && guest_copy(0, (void*) arg, &v, 4) == 0) { v = pns_h2v(v); guest_copy(1, (void*) arg, &v, 4); } return r; }
         if (cmd == 0x5410 /*TIOCSPGRP*/) PNS_MEM(arg, pns_pg_v2h);
         break; }

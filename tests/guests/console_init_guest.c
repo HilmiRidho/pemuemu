@@ -3,9 +3,11 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 static int bad;
@@ -16,6 +18,14 @@ int main(void) {
         setsid();
         int fd = open("/dev/console", O_RDWR | O_NOCTTY);
         ok(fd >= 0 && isatty(fd), "/dev/console is a terminal");
+        struct stat s1, s2; struct statx sx;
+        ok(stat("/dev/console", &s1) == 0 && S_ISCHR(s1.st_mode) && s1.st_rdev == makedev(5, 1), "stat: character device 5:1");
+        ok(fstat(fd, &s2) == 0 && s2.st_rdev == makedev(5, 1), "fstat: 5:1");
+        ok(statx(AT_FDCWD, "/dev/console", 0, STATX_BASIC_STATS, &sx) == 0 && sx.stx_rdev_major == 5 && sx.stx_rdev_minor == 1, "statx: 5:1");
+        char nm[64] = ""; ok(ttyname_r(fd, nm, sizeof nm) == 0 && !strcmp(nm, "/dev/console"), "ttyname: /dev/console");
+        int fd2 = open("/dev/console", O_RDWR);                 /* a session leader without a terminal, no O_NOCTTY */
+        ok(fd2 >= 0 && open("/dev/tty", O_RDWR) < 0, "open alone gives no controlling terminal");
+        close(fd2);
         int in = inotify_init1(IN_CLOEXEC);
         ok(inotify_add_watch(in, "/dev/console", IN_CLOSE) >= 0, "inotify watch on /dev/console");
         ok(ioctl(fd, TIOCSCTTY, 0) == 0, "TIOCSCTTY: it becomes the controlling terminal");

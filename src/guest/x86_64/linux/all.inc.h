@@ -24,6 +24,7 @@
 #include "newcalls.inc.h"                       /* cachestat, futex_wake / wait / requeue / waitv(1) emulated (Linux 7.3.6 mm/filemap.c, kernel/futex/) */
 #include "syscall.inc.h"                          /* dispatch: core_sys, gsys, do_syscall */
 #include "pidns_sys.inc.h"                        /* PID namespaces: gsys_body() around gsys_raw() */
+#include "console_dev.inc.h"                      /* /dev/console is character device 5:1 (Linux 7.3.6 drivers/tty/tty_io.c) */
 #include "cpu_loop.inc.h"
 #include "../../../os/linux/elfload.inc.h"
 #include "start32.inc.h"                          /* i386 process set-up (called by main) */

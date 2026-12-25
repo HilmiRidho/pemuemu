@@ -253,6 +253,7 @@ static int sc_gate(CPU*c, int*noset, int a32, u64 n, u64 a0, u64 a1, u64 a2, u64
     if (sk != PEMU_SC_RUN) sc_die((int) sv, n, c->rip);
     return 0;
 }
+static long cdev_sys(CPU *c, int *noset);                /* console_dev.inc.h */
 static long gsys(CPU*c, int*noset) {
     u64 n = c->r[RAX], a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], a3 = c->r[10], a4 = c->r[8], a5 = c->r[9];
     long r;
@@ -260,7 +261,7 @@ static long gsys(CPU*c, int*noset) {
      * arrives here is the translation of that call, which the filter never saw on a real kernel */
     if (PEMU_SC_ACTIVE() && !c->m32 && sc_gate(c, noset, 0, n, a0, a1, a2, a3, a4, a5, &r)) return r;
     if (sc_call(n, a0, a1, a2, a3, a4, &r)) return r;   /* prctl(NO_NEW_PRIVS / SECCOMP), seccomp() */
-    return gsys_body(c, noset);
+    return cdev_sys(c, noset);
 }
 /* the translation of one guest system call, after the guest's own seccomp filter: also what a ring operation of the emulated io_uring runs (uring.inc.h) */
 /* Linux 6.13+: setxattrat / getxattrat / listxattrat / removexattrat (463-466: dfd, path, at_flags, ...; at_flags = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH).

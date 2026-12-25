@@ -499,8 +499,9 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
                     if (cg_host(AT_FDCWD, (const char*) a1, hh, sizeof hh)) RET(pn_add((long) (int) a0, cg_pino(hh), mk));
                     /* a terminal (/dev/console, /dev/pts/N, also as /proc/self/fd/N): systemd watches it for IN_CLOSE before it takes it as controlling
                      * terminal and gives up on an error (status 208/STDIN).  Opens and closes of the console pty are reported (console.inc.h), other terminals stay silent */
-                    { struct stat ds; if (core_path(AT_FDCWD, (const char*) a1, !(a2 & 0x02000000), hh, sizeof hh, NULL) == 0 && host_stat(hh, &ds) == 0 && S_ISCHR(ds.st_mode))
-                          RET(pn_add((long) (int) a0, con_ino(ds.st_rdev), mk)); }
+                    { struct stat ds; if (core_path(AT_FDCWD, (const char*) a1, !(a2 & 0x02000000), hh, sizeof hh, NULL) == 0 && host_stat(hh, &ds) == 0) {
+                          if (con_st && con_st->ino && S_ISSOCK(ds.st_mode) && (uint64_t) ds.st_ino == con_st->ino) RET(pn_add((long) (int) a0, con_ino(CON_RDEV), mk));
+                          if (S_ISCHR(ds.st_mode)) RET(pn_add((long) (int) a0, con_ino(ds.st_rdev), mk)); } }
                     RET(-EINVAL);                                                                   /* /proc, /dev, /sys, a -b bind: the host kernel would have to watch it, and this instance is not the host's */
                 }
                 if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
