@@ -26,7 +26,10 @@ echo "after=$(cat /proc/sys/kernel/ns_last_pid)"
 echo 1000 > /proc/sys/kernel/pid_max || echo "FAIL pid_max write"
 echo "pmax=$(cat /proc/sys/kernel/pid_max)"
 ( echo 300 > /proc/sys/kernel/pid_max ) 2>/dev/null && echo "FAIL pid_max accepts a value inside the reserved range"
-( echo 5000000 > /proc/sys/kernel/pid_max ) 2>/dev/null && echo "FAIL pid_max accepts a value above the parent's"
+( echo 5000000 > /proc/sys/kernel/pid_max ) 2>/dev/null && echo "FAIL pid_max accepts a value above PID_MAX_LIMIT"
+echo 1000 > /proc/sys/kernel/ns_last_pid || echo "FAIL ns_last_pid rejects pid_max"
+echo 2000 > /proc/sys/kernel/pid_max || echo "FAIL pid_max cannot be raised again"
+echo 1000 > /proc/sys/kernel/pid_max
 echo 999 > /proc/sys/kernel/ns_last_pid
 echo "wrapped=$(sh -c 'echo $$')"                     # 1000 is not a number any more: the counter wraps to the reserved limit, 300
 exit 0

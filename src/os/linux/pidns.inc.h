@@ -68,7 +68,7 @@ static int pns_pmax(int ns) { return pns_tab->ns[ns].pid_max ? pns_tab->ns[ns].p
 static int pns_noexec_scope(int ns) { int s = 0; for (; ns; ns = pns_tab->ns[ns].parent) if (pns_tab->ns[ns].noexec > s) s = pns_tab->ns[ns].noexec; return s; }
 
 /* The sysctl files that are per PID namespace in the kernel, for a caller inside an emulated one (the initial namespace keeps the host's files):
- *   pid_max        the namespace's own limit for the numbers pemu hands out (PNS_PID_MAX at most, not the host's limit); a new namespace starts with its parent's;
+ *   pid_max        the namespace's own limit for the numbers pemu hands out (PNS_PID_MAX at most, not the host's limit); a new namespace starts with PNS_PID_MAX, not its parent's (create_pid_namespace);
  *   ns_last_pid    the last number given out in the caller's namespace (0 before the first task), as the kernel's last_pid;
  *   memfd_noexec   the namespace's own scope, 0 (default), 1 or 2; a new namespace starts with the scope its parent has (pns_mfd_sys applies it to memfd_create).
  * All three can be written by fake root (pns_proc_wopen / pns_nlp_sys below).
@@ -89,7 +89,7 @@ static int pns_proc_file(const char *g, char *b, size_t sz) {
 /* ns_last_pid is writable, as in the kernel (CRIU and `echo N > ns_last_pid` pick the number of the next task): the next number handed out in the writer's namespace
  * is N + 1.  The file is a memfd like the other fake ones; a write-open seals it (grow | shrink | seal = 7, which nothing else in pemu uses on a memfd) so that the guest's
  * write / pwrite64 / writev can be recognised by F_GET_SEALS and answered here (pns_nlp_sys, called from core_sys) instead of reaching the memfd.
- * Needs fake root (EPERM otherwise, the kernel's CAP_SYS_ADMIN / CAP_CHECKPOINT_RESTORE check); the value must be 0 .. pid_max-1 (EINVAL). */
+ * Needs fake root (EPERM otherwise, the kernel's CAP_SYS_ADMIN / CAP_CHECKPOINT_RESTORE check); the value must be 0 .. pid_max (EINVAL). */
 #define PNS_NLP_SEALS 7                            /* ns_last_pid */
 #define PNS_MFD_SEALS 23                           /* vm/memfd_noexec: the same plus F_SEAL_FUTURE_WRITE */
 #define PNS_PMAX_SEALS 31                          /* kernel/pid_max: grow | shrink | seal | write | future write */
@@ -122,10 +122,10 @@ static int pns_nlp_sys(u64 n, u64 a0, u64 a1, u64 a2, long *res) {
     if (!digits || *s || len < tot || v > (seals == PNS_MFD_SEALS ? 2 : PNS_PID_MAX)) { *res = -EINVAL; return 1; }
     pns_lock();
     if (seals == PNS_NLP_SEALS) {
-        if (v >= pns_pmax(pns_me)) { pns_unlock(); *res = -EINVAL; return 1; }
+        if (v > pns_pmax(pns_me)) { pns_unlock(); *res = -EINVAL; return 1; }
         pns_tab->ns[pns_me].next = (int) v + 1;
-    } else if (seals == PNS_PMAX_SEALS) {                                                      /* RESERVED_PIDS + 1 .. the parent's pid_max, as the kernel's pid_max sysctl */
-        if (v <= PNS_RESERVED || v > pns_pmax(pns_tab->ns[pns_me].parent)) { pns_unlock(); *res = -EINVAL; return 1; }
+    } else if (seals == PNS_PMAX_SEALS) {                                                      /* RESERVED_PIDS + 1 .. PID_MAX_LIMIT whatever the parent's is, as the kernel's pid_max sysctl (the upper bound is checked above) */
+        if (v <= PNS_RESERVED) { pns_unlock(); *res = -EINVAL; return 1; }
         pns_tab->ns[pns_me].pid_max = (int) v;
     } else if (v < pns_noexec_scope(pns_me)) { pns_unlock(); *res = -EINVAL; return 1; }         /* only a larger value is accepted (the kernel's min = the scope in effect) */
     else pns_tab->ns[pns_me].noexec = (int) v;
@@ -299,7 +299,7 @@ static int pns_new_ns(int parent) {
             struct pns_ns *n = &pns_tab->ns[i];
             if (n->used) continue;
             memset(n, 0, sizeof *n);
-            n->used = 1; n->parent = parent; n->level = level; n->next = 1; n->noexec = pns_noexec_scope(parent); n->pid_max = pns_pmax(parent); n->serial = ++pns_tab->serial;
+            n->used = 1; n->parent = parent; n->level = level; n->next = 1; n->noexec = pns_noexec_scope(parent); n->pid_max = PNS_PID_MAX; n->serial = ++pns_tab->serial;
             return i;
         }
         for (int i = PNS_NNS - 1; i > 0; i--)          /* full: give back dead namespaces nobody refers to */
@@ -628,6 +628,7 @@ static int pns_reaper(void) {
     if (c == 0) { sigaction(SIGCHLD, &chld, NULL); pns_fork_child(&f); core_top = host_getpid(); return 0; }
     pns_fork_parent(&f, c);
     pns_init_first = c;
+    pns_session_init_parent = (int) getppid();     /* here the monitor's signals come from the waiting pemu, not from ITS parent (the value inherited) */
     struct sigaction sa; memset(&sa, 0, sizeof sa); sigemptyset(&sa.sa_mask);
     sa.sa_handler = SIG_IGN; sigaction(SIGINT, &sa, NULL); sigaction(SIGQUIT, &sa, NULL); sigaction(SIGTSTP, &sa, NULL); sigaction(SIGTTOU, &sa, NULL); sigaction(SIGTTIN, &sa, NULL);
     sa.sa_sigaction = pns_init_fwd; sa.sa_flags = SA_SIGINFO;

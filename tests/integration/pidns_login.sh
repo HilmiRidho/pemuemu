@@ -7,7 +7,7 @@ skip() { echo "pidns_login: skipping, $1"; [ -z "$PEMU_REQUIRE_TESTS" ] || exit 
 [ "$(uname -m)" = x86_64 ] || { echo "pidns_login: x86_64 host required, skipping"; exit 0; }
 T=$(mktemp -d); V=; trap '[ -n "$V" ] && kill $V 2>/dev/null; rm -rf "$T"' EXIT
 mkdir -p "$T/rf/bin" "$T/rf/proc" "$T/rf/tmp" "$T/rf/root" "$T/home"
-for c in sh cat ls ln; do
+for c in sh cat ls ln sleep; do
     p=$(command -v $c); cp -L "$p" "$T/rf/bin/$c" || skip "cannot copy $c"
     for l in $(ldd "$p" 2>/dev/null | grep -o '/[^ )]*'); do mkdir -p "$T/rf$(dirname "$l")"; cp -L "$l" "$T/rf$l"; done
 done
@@ -32,6 +32,11 @@ rc=0
 # default: a small init is number 1, the command is number 2 and an ordinary process (SIGTERM at SIG_DFL ends it)
 out=$(HOME="$T/home" timeout 60 "$B/pemu" login t /bin/sh -c 'echo $$ $PPID; kill -TERM $$; echo alive' 2>/dev/null); st=$?
 [ "$st" = 143 ] && [ "$out" = "2 1" ] || { echo "pidns_login: default init: FAILED (exit $st, $out)"; rc=1; }
+# the default init passes the waiting pemu's signals on to the command (timeout --foreground: the signal reaches pemu only, not the command through the process group)
+HOME="$T/home" timeout --foreground 60 "$B/pemu" login t /bin/sh -c 'trap "exit 5" TERM; echo up; i=0; while [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done' >"$T/fw" 2>/dev/null & W=$!
+i=0; while [ $i -lt 300 ] && ! grep -q up "$T/fw" 2>/dev/null; do sleep 0.1; i=$((i+1)); done
+kill -TERM $W 2>/dev/null; wait $W; st=$?
+[ "$st" = 5 ] || { echo "pidns_login: default init signal forwarding: FAILED (exit $st)"; rc=1; }
 out=$(HOME="$T/home" timeout 60 "$B/pemu" login t --host-pids /bin/sh -c 'echo $$' 2>/dev/null)
 [ "${out:-0}" -gt 2 ] || { echo "pidns_login: --host-pids: FAILED ($out)"; rc=1; }
 # PI / robust mutexes, loadavg, sysinfo, environment
