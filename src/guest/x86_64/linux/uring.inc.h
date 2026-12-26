@@ -27,7 +27,7 @@
  *   - Polling the ring fd with poll / epoll (a memfd is always readable).  After fork() the child keeps the ring but not the requests in flight; registered
  *     resources are per process.  A process that only received the ring fd (SCM_RIGHTS) can map the rings, not enter them.
  *
- * Switches: --no-uring answers ENOSYS (programs fall back to plain system calls), --host-uring keeps the old behaviour (pass through without a rootfs, ENOSYS inside one). */
+ * Switches: --no-uring answers ENOSYS (programs fall back to plain system calls). */
 #ifndef PEMU_URING_H
 #define PEMU_URING_H
 

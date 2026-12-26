@@ -53,7 +53,6 @@ services, no ACPI tables, and `efivars` is empty. Without a rootfs the option ha
 | `--audio` | dummy ALSA card (silent) |
 | `--host-shm`, `--host-ipc` | use the host's `/dev/shm`, System V IPC |
 | `--no-uring` | `io_uring` answers `ENOSYS` |
-| `--host-uring` | host `io_uring`, only without a rootfs |
 | `--kill-on-exit` | kill leftover processes |
 | `--no-init` | the command is PID 1 (default: PID 2 below a small init; `init` / `systemd` / `login` are always PID 1) |
 | `--host-pids` | no PID namespace |

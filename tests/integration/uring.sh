@@ -2,8 +2,7 @@
 # io_uring is emulated by pemu (src/guest/x86_64/linux/uring.inc.h): the host kernel is never asked for a ring, so an OPENAT / STATX / UNLINKAT ... of the
 # submission ring goes through the same path translation as the plain system call and cannot reach the HOST file system from inside a rootfs.
 #   1. uring_guest.c: one absolute path, two different files behind it (host / rootfs).  Without a rootfs open() and the ring read the host file; inside a
-#      rootfs both read the rootfs's copy and the host's file is not readable through the ring; --no-uring gives ENOSYS; --host-uring passes the ring
-#      through without a rootfs (the old behaviour) and still answers ENOSYS inside one.
+#      rootfs both read the rootfs's copy and the host's file is not readable through the ring; --no-uring gives ENOSYS.
 #   2. uring_ops.c: ~40 checks of the emulation (read / write / readv / statx / rename / unlink / mkdir, pipes that wait, poll, timeouts, links, cancel,
 #      registered files and buffers, probe, eventfd, dup of the ring fd, CQ overflow, fork).  The output under pemu (with and without a rootfs) must equal the
 #      native output of the same program.
@@ -28,11 +27,6 @@ echo "$out" | grep -q "io_uring *: opened 'GUEST-ROOTFS-FILE'" || { echo "uring:
 echo "$out" | grep -q "HOST-FILE" && { echo "uring: io_uring reached the HOST file system from inside a rootfs: $out"; rc=1; }
 out=$(timeout 60 "$B/pemu" -r "$T/rf" --no-default-binds --no-uring /g "$P" 2>&1)
 echo "$out" | grep -q "errno 38" || { echo "uring: --no-uring must answer ENOSYS: $out"; rc=1; }
-out=$(timeout 60 "$B/pemu" -r "$T/rf" --no-default-binds --host-uring /g "$P" 2>&1)
-echo "$out" | grep -q "HOST-FILE" && { echo "uring: --host-uring reached the HOST file inside a rootfs: $out"; rc=1; }
-echo "$out" | grep -q "errno 38" || { echo "uring: --host-uring must answer ENOSYS inside a rootfs: $out"; rc=1; }
-out=$(timeout 60 "$B/pemu" --host-uring "$T/g" "$P" 2>&1)
-echo "$out" | grep -q "io_uring *: opened 'HOST-FILE'" || { echo "uring: --host-uring without a rootfs should pass the ring through: $out"; rc=1; }
 # the ops guest: same output natively, under pemu, and under pemu inside a rootfs
 mkdir -p "$T/d" "$T/rf/work"
 timeout 60 "$T/ops" "$T/d" > "$T/ops.native" 2>&1

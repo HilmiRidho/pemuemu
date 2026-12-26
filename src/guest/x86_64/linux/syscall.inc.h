@@ -675,18 +675,9 @@ static long gsys_raw(CPU*c, int*noset) {
     /* io_uring.  By default it is EMULATED (uring.inc.h): the ring is a memfd pemu shares with the guest, and every operation of the submission ring is run as the
      * equivalent GUEST system call (gsys_body), so rootfs paths, binds, fake root, image rootfs and sockets apply as they do to the plain call.  The host kernel never
      * sees an io_uring, so it works inside a rootfs and on hosts that forbid it (Android).
-     * --no-uring: ENOSYS (programs fall back to plain system calls).  --host-uring: the old behaviour - without a rootfs the host kernel's rings are passed
-     * through (the kernel resolves the paths itself, which is only right when guest and host paths are the same thing); inside a rootfs ENOSYS. */
+     * --no-uring: ENOSYS (programs fall back to plain system calls). */
     case 425: case 426: case 427:
         if (ur_mode == 2) return PLOG_ENOSYS("io_uring is switched off (--no-uring)");
-        if (ur_mode == 1) {
-            if (core_on) return PLOG_ENOSYS("io_uring would bypass the rootfs (paths are resolved by the kernel), declined inside a rootfs (--host-uring)");
-            if (n == 425) { long ur = hs(HOP_io_uring_setup, (long) a0, (long) a1, 0, 0, 0, 0);
-                            if (ur >= 0) mt_barriers();                                                         /* the kernel now writes the rings behind our back */
-                            return ur; }
-            if (n == 426) return hs(HOP_io_uring_enter, (long) a0, (long) a1, (long) a2, (long) a3, (long) a4, (long) a5);
-            return hs(HOP_io_uring_register, (long) a0, (long) a1, (long) a2, (long) a3, 0, 0);
-        }
         if (n == 425) return ur_setup((u32) a0, (u8*) a1);
         if (n == 426) return ur_enter(a0, a1, a2, a3, a4, a5);
         return ur_register(a0, a1, a2, a3);
