@@ -5,6 +5,14 @@ static void fx_restore(CPU*c, const u8*p);
 static const int gidx[16] = {8, 9, 10, 11, 12, 13, 14, 15, 7, 6, 5, 3, 2, 0, 1, 4};
 #define SFRAME 1344                                        /* 1088 + the upper halves of ymm0-15 (avx.inc.h) at sp + 1088 */
 static void deliver_sig32(CPU*c, int s);                    /* sigframe32.inc.h: the frame of an i386 guest */
+/* SA_RESETHAND, when the handler is entered: the action goes back to SIG_DFL on the host too (hsig would otherwise swallow the next one), and a PID
+ * namespace init is protected again (kernel: the handler is reset in get_signal) */
+static void gsa_resethand(int s) {
+    struct sigaction sa; memset(&sa, 0, sizeof sa); sigemptyset(&sa.sa_mask); sa.sa_handler = SIG_DFL;
+    gsa[s].handler = 0;
+    if (s != SIGSYS) sigaction(s, &sa, NULL);                                  /* SIGSYS stays with hsys() */
+    pns_unkill_set(s, 1);
+}
 static void deliver_sig(CPU*c, int s) {
     if (__builtin_expect(c->m32, 0)) { deliver_sig32(c, s); return; }
     struct gsa*h = &gsa[s];
@@ -67,7 +75,7 @@ static void deliver_sig(CPU*c, int s) {
     g_in_frame = 0;
     c->r[RSP] = sp; c->r[RDI] = (u64) s; c->r[RSI] = info; c->r[RDX] = uc; c->r[RAX] = 0;
     c->rip = h->handler; RF(c) &= ~(u64)DF_;
-    if (h->flags & 0x80000000u) h->handler = 0;
+    if (h->flags & 0x80000000u) gsa_resethand(s);
     g_fault = 0;
 }
 static void g_sigreturn(CPU*c) {

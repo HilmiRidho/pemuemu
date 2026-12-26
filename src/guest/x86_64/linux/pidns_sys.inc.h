@@ -453,9 +453,13 @@ static void pns_signalfd(int fd, u64 buf, u32 cnt, long len) {
     if (PNS_SFD(0, head, sizeof head, 0) < 0 || head[0] < 1 || head[0] > 64 || head[1]) return;
     if (!pns_fdlink(fd, link, sizeof link) || strcmp(link, "anon_inode:[signalfd]")) return;
     for (long off = 0; off < len; off += 128) {
-        int pid;                                         /* ssi_pid; 0 for the signals that have no sender */
-        if (PNS_SFD(off + 12, &pid, 4, 0) < 0) return;
+        int signo, code, pid;                            /* ssi_pid; 0 for the signals that have no sender */
+        if (PNS_SFD(off, &signo, 4, 0) < 0 || PNS_SFD(off + 8, &code, 4, 0) < 0 || PNS_SFD(off + 12, &pid, 4, 0) < 0) return;
         if (pid <= 0) continue;
+        if (signo == SIGCHLD && code >= 1 && code <= 3) {        /* as pns_siginfo(): ssi_code, ssi_status of an init ended by reboot(2) */
+            int s = pns_reboot_of(pid);
+            if (s) { int killed = 2 /*CLD_KILLED*/; (void) PNS_SFD(off + 8, &killed, 4, 1); (void) PNS_SFD(off + 40, &s, 4, 1); }
+        }
         pid = pns_h2v(pid); (void) PNS_SFD(off + 12, &pid, 4, 1);
     }
 #undef PNS_SFD
@@ -739,6 +743,8 @@ static long gsys_body(CPU*c, int*noset) {
     u64 n = c->r[RAX];
     if (n == 272 && (c->r[RDI] & (PNS_CLONE_NEWPID | PNS_CLONE_NEWNS))) return pns_unshare(c, noset);
     if (n == 308) return pns_setns(c, noset);
+    if (n == 157 && ((int) c->r[RDI] == 36 /*PR_SET_CHILD_SUBREAPER*/ || (int) c->r[RDI] == 37 /*PR_GET_CHILD_SUBREAPER*/) && pns_am_init())
+        return pns_subreaper((int) c->r[RDI] == 36, c->r[RSI]);
     if (n == 231 || (n == 60 && !g_is_thread)) { pns_robust_exit(n == 231); pns_exit(); }
     if (n == 56 || n == 57 || n == 58 || n == 435 || n == 59 || n == 322 || n == 60 || n == 231) {
         if (!(pns_mylevel && (n == 59 || n == 322))) return gsys_raw(c, noset);          /* fork and exec: os/linux/thread.inc.h, execve.inc.h */
@@ -752,6 +758,12 @@ static long gsys_body(CPU*c, int*noset) {
     switch (n) {                                        /* the initial namespace: only what concerns namespaces made by others */
     case 61: return pns_wait4(c, noset);
     case 247: return pns_waitid(c, noset);
+    case 0: case 19: case 327: {                        /* signalfd of the parent of a namespace (pns_tab: it has the table) */
+        u64 fd = c->r[RDI], buf = c->r[RSI], cnt = c->r[RDX];
+        long r = gsys_raw(c, noset);
+        if (r > 0 && pns_tab) pns_signalfd((int) fd, buf, n == 0 ? 0 : (u32) cnt, r);
+        return r; }
+    case 128: { u64 info = c->r[RSI]; long r = gsys_raw(c, noset); if (r > 0 && info && pns_tab) pns_siginfo((void*) info); return r; }
     case 16: { long v; if (pns_nsioctl((int) c->r[RDI], (u32) c->r[RSI], c->r[RDX], &v)) return v; break; }
     case 424: return pns_exists() ? pns_pidfd_signal(c, noset) : gsys_raw(c, noset);
     case 62: case 200: case 129: case 234: case 297: return pns_exists() ? pns_outer(c, noset) : gsys_raw(c, noset);

@@ -546,6 +546,7 @@ static long gsys_raw(CPU*c, int*noset) {
         return hs(HOP_prctl, (long) a0, (long) a1, (long) a2, (long) a3, (long) a4, 0);
     case 13: {                                        /* rt_sigaction */
         int s = (int) a0;
+        if (a3 != 8) return -EINVAL;                   /* sigsetsize */
         if (s < 1 || s > 64 || s == SIGKILL || s == SIGSTOP) return -EINVAL;
         struct gsa old = gsa[s];
         if (a1) {
@@ -556,6 +557,7 @@ static long gsys_raw(CPU*c, int*noset) {
             else if (nw.handler == 1) sa.sa_handler = SIG_IGN;
             else { sa.sa_sigaction = hsig; sa.sa_flags = SA_SIGINFO | (int)(nw.flags & SA_RESTART); }
             if (s == SIGSEGV || s == SIGBUS || s == SIGILL || s == SIGFPE) { if (nw.handler > 1) sa.sa_sigaction = hsegv; sa.sa_flags |= SA_NODEFER; }
+            if (s == SIGCHLD) sa.sa_flags |= (int)(nw.flags & (SA_NOCLDSTOP | SA_NOCLDWAIT));     /* the host kernel reaps and notifies */
             if (s != SIGSYS && sigaction(s, &sa, NULL) < 0) return -errno;     /* SIGSYS stays with hsys() */
             gsa[s] = nw;
             pns_unkill_set(s, nw.handler == 0);
@@ -565,6 +567,7 @@ static long gsys_raw(CPU*c, int*noset) {
     }
     case 14: {                                        /* rt_sigprocmask: never let the guest block SIGSYS on the host, or a seccomp kill cannot be turned into ENOSYS (see hsys) */
         long set = (long) a1; u64 nm;
+        if (a3 != 8) return -EINVAL;
         if (a1 && (int) a0 != 1) { nm = *(u64*) a1 & ~(1ULL << (SIGSYS - 1)); set = (long) &nm; }
         return hs(HOP_rt_sigprocmask, (long) a0, set, (long) a2, 8, 0, 0); }
     case 15: g_sigreturn(c); *noset = 1; return 0;

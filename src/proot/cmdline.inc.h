@@ -155,9 +155,12 @@ static void mon_fwd(int s) { if (mon_first > 0) host_kill(mon_first, s); }
 /* called by main() right after core_finish(); 0 = continue as the first guest process, <0 = error.  Returns only in the guest. */
 static int start_monitor(void) {
     if (!core_on || core_reexec || !core_wait) return 0;
+    struct sigaction chld, dfl; memset(&dfl, 0, sizeof dfl); sigemptyset(&dfl.sa_mask); dfl.sa_handler = SIG_DFL;
+    sigaction(SIGCHLD, &dfl, &chld);                          /* inherited SIG_IGN would auto-reap the guest and lose its status */
     pid_t mon = host_getpid(), g = host_fork();
     if (g < 0) { core_note(PEMU_ERROR, "fork: %s", strerror(errno)); return -1; }
     if (g == 0) {                                             /* the first guest process */
+        sigaction(SIGCHLD, &chld, NULL);                      /* the guest inherits what pemu was started with */
         core_top = host_getpid(); core_wait = 0; prctl(PR_SET_CHILD_SUBREAPER, 0);
         prctl(PR_SET_PDEATHSIG, SIGKILL);                     /* the monitor was killed: do not leave the guest behind */
         if (getppid() != mon) host_exit(1);                       /* the monitor died before the prctl took effect */

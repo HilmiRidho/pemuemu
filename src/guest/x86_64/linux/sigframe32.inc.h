@@ -115,7 +115,7 @@ static void deliver_sig32(CPU*c, int s) {
     c->r[RSP] = (u32) sp; c->r[RAX] = (u32) s; c->rip = (u32) h->handler;
     RF(c) &= ~(u64)(DF_ | 0x100 /*TF*/);
     c->sel[0] = c->sel[2] = c->sel[3] = 0x2b; c->sel[1] = 0x23;
-    if (h->flags & 0x80000000u) h->handler = 0;                                        /* SA_RESETHAND */
+    if (h->flags & 0x80000000u) gsa_resethand(s);                                      /* SA_RESETHAND */
     g_fault = 0;
 }
 /* sigreturn (rt = 0) and rt_sigreturn (rt = 1): the handler's `ret` has popped pretcode; the old frame's retcode also popped `sig` */

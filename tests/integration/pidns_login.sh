@@ -40,6 +40,10 @@ out=$(HOME="$T/home" timeout 90 "$B/pemu" login t -b "$T:/mnt" /mnt/f 2>&1) || {
 gcc -O1 -static -o "$T/um" tests/guests/unshare_mnt_guest.c 2>/dev/null || skip "cannot build a static guest"
 out=$(HOME="$T/home" timeout 60 "$B/pemu" login t -b "$T:/mnt" /mnt/um 2>&1)
 [ "$out" = "unshare_mnt: ok" ] || { echo "pidns_login: unshare(CLONE_NEWNS): FAILED"; echo "$out"; rc=1; }
+# SIGCHLD siginfo of a nested init ended by reboot(2), seen from inside a namespace
+gcc -O1 -static -o "$T/rb" tests/guests/pidns_reboot_guest.c 2>/dev/null || skip "cannot build a static guest"
+out=$(HOME="$T/home" timeout 60 "$B/pemu" login t -b "$T:/mnt" /mnt/rb 2>&1)
+[ "$out" = "ok reboot siginfo" ] || { echo "pidns_login: reboot siginfo: FAILED"; echo "$out"; rc=1; }
 # the rules for the command as init
 gcc -O1 -static -pthread -o "$T/p1" tests/guests/pidns_init_guest.c 2>/dev/null || skip "cannot build a static guest"
 out=$(HOME="$T/home" timeout 60 "$B/pemu" login t --no-init -b "$T:/mnt" /mnt/p1 2>&1); st=$?
@@ -56,5 +60,13 @@ for m in mainexit:11 lastexit:5; do
     HOME="$T/home" timeout 60 "$B/pemu" login t --no-init -b "$T:/mnt" /mnt/p1 ${m%:*} >/dev/null 2>&1; st=$?
     [ "$st" = ${m#*:} ] || { echo "pidns_login: init ${m%:*}: FAILED (exit $st)"; rc=1; }
 done
+# pemu started with SIGCHLD ignored still reports the command's status (mini init and --no-init)
+if command -v python3 >/dev/null; then
+    for o in --init-default --no-init; do
+        [ $o = --init-default ] && o=
+        HOME="$T/home" timeout 60 python3 -c 'import os,signal,sys; signal.signal(signal.SIGCHLD,signal.SIG_IGN); os.execv(sys.argv[1],sys.argv[1:])' "$B/pemu" login t $o /bin/sh -c 'exit 7' >/dev/null 2>&1; st=$?
+        [ "$st" = 7 ] || { echo "pidns_login: SIGCHLD ignored ${o:-default init}: FAILED (exit $st)"; rc=1; }
+    done
+fi
 [ $rc = 0 ] && echo "pidns_login: ok"
 exit $rc

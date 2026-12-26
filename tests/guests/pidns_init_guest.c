@@ -5,9 +5,11 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/reboot.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -18,6 +20,13 @@ static void nap(int s) { struct timespec t = { s, 0 }; while (nanosleep(&t, &t) 
 static void *forker(void *st) { pid_t c = fork(); if (c == 0) syscall(SYS_exit, 7); if (waitpid(c, st, 0) != c) *(int *) st = -1; return 0; }
 /* init's main thread exits first: group = the other one ends the process (11), else it only exits itself and the status is main's (5) */
 static void *late(void *group) { nap(1); if (getpid() != 1) _exit(1); if (group) _exit(11); syscall(SYS_exit, 0); return 0; }
+/* a thread of init blocks SIGUSR2 and waits for it; the main thread does not block it */
+static volatile int wtid, sent, got;
+static void *waiter(void *a) {
+    sigset_t s; sigemptyset(&s); sigaddset(&s, SIGUSR2); pthread_sigmask(SIG_BLOCK, &s, 0);
+    wtid = (int) syscall(SYS_gettid); while (!sent) nap(1);
+    struct timespec t = { 1, 0 }; got = sigtimedwait(&s, 0, &t); return a;
+}
 static int fail(const char *w) { printf("pid1: FAIL %s\n", w); return 1; }
 static volatile int caught;
 static void on_fault(int s) { (void) s; caught++; }
@@ -40,6 +49,10 @@ int main(int argc, char **argv) {
         signal(fs[i], on_fault); caught = 0; from_child(fs[i]); raise(fs[i]); if (!caught) return fail("a sent SIGSEGV / SIGBUS does not reach init's handler");
         signal(fs[i], SIG_DFL); from_child(fs[i]); raise(fs[i]);
     }
+    struct sigaction rh = { 0 }; rh.sa_handler = on_fault; rh.sa_flags = SA_RESETHAND;     /* init's one-shot handler: the next one is dropped again */
+    if (sigaction(SIGUSR1, &rh, 0)) return fail("sigaction SA_RESETHAND");
+    caught = 0; raise(SIGUSR1); from_child(SIGUSR1); raise(SIGUSR1); nap(1);
+    if (caught != 1) return fail("SA_RESETHAND of init");
     errno = 0;                                                                 /* CLONE_PARENT | SIGCHLD: init makes no siblings */
     long cp = syscall(SYS_clone, 0x8000 | SIGCHLD, 0, 0, 0, 0);
     if (cp == 0) _exit(0);
@@ -53,6 +66,20 @@ int main(int argc, char **argv) {
     pthread_t ft; int fst = -1;
     if (pthread_create(&ft, 0, forker, &fst) || pthread_join(ft, 0)) return fail("forking thread");
     if (!WIFEXITED(fst) || WEXITSTATUS(fst) != 7) return fail("exit(2) in a child forked by a thread loses its status");
+    int sr = -1;                                                               /* init reaps orphans whatever its subreaper flag says */
+    if (prctl(PR_GET_CHILD_SUBREAPER, &sr) || sr != 0) return fail("init starts as a child subreaper");
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1) || prctl(PR_GET_CHILD_SUBREAPER, &sr) || sr != 1) return fail("PR_SET_CHILD_SUBREAPER 1 is not read back");
+    if (prctl(PR_SET_CHILD_SUBREAPER, 0) || prctl(PR_GET_CHILD_SUBREAPER, &sr) || sr != 0) return fail("PR_SET_CHILD_SUBREAPER 0 is not read back");
+    pthread_t wt; if (pthread_create(&wt, 0, waiter, 0)) return fail("waiter thread");
+    while (!wtid) sched_yield();
+    pid_t sc = fork(); if (sc == 0) _exit(syscall(SYS_tgkill, 1, wtid, SIGUSR2) != 0);
+    waitpid(sc, 0, 0); sent = 1; pthread_join(wt, 0);
+    if (got != SIGUSR2) return fail("a signal blocked by the target thread of init is dropped");
+    long ni = syscall(SYS_clone, 0x20000000 /*CLONE_NEWPID*/ | SIGCHLD, 0, 0, 0, 0);    /* a nested init reboots: waitid sees SIGHUP */
+    if (ni == 0) { syscall(SYS_reboot, 0xfee1dead, 672274793, 0x01234567, 0); _exit(1); }
+    siginfo_t si;
+    if (ni < 0 || waitid(P_PID, (id_t) ni, &si, WEXITED | WNOWAIT) || si.si_code != CLD_KILLED || si.si_status != SIGHUP) return fail("waitid WNOWAIT after reboot");
+    if (waitid(P_PID, (id_t) ni, &si, WEXITED) || si.si_code != CLD_KILLED || si.si_status != SIGHUP) return fail("waitid after reboot");
     int pf[2]; if (pipe(pf)) return fail("pipe");
     pid_t c = fork();
     if (c == 0) {                                                              /* child: forks a grandchild and exits at once */
