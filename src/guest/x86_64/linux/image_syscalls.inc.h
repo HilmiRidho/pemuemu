@@ -198,6 +198,14 @@ static long pis_fill_statfs(u8 *b) {
     return 0;
 }
 
+/* statfs / fstatfs of an image path or fd (g = its guest path): below /run it is a tmpfs, as on every real system (run_is_tmp, cgroupfs.inc.h) */
+static int run_is_tmp(const char *g);
+static long pis_statfs_at(u8 *b, const char *g) {
+    long r = pis_fill_statfs(b);
+    if (r == 0 && run_is_tmp(g)) *(s64 *) b = 0x01021994;                                      /* TMPFS_MAGIC */
+    return r;
+}
+
 /* statfs / fstatfs the HOST answered (r = its result, b = the guest's 120-byte struct statfs) for something that is not an image path or fd.  When it lies on the same
  * host file system as the image file (a bind such as /dev/shm, a -b directory, the session's run directory), the guest would see the size of the host storage while
  * `/` shows the image: df, statvfs and free-space checks then disagree about the same disk.  The sizes and counts are replaced by the image's, so every place the
@@ -271,7 +279,10 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
     case 91: FD(a0); r = vfs_chmod_ino(rc.ino, (uint32_t) a1 & 07777); if (r == 0) PV_NOTIFY_FD(PVN_ATTRIB, (int) a0, rc.ino); RET(r);
     case 93: FD(a0); r = vfs_chown_ino(rc.ino, (uint32_t) a1, (uint32_t) a2); if (r == 0) PV_NOTIFY_FD(PVN_ATTRIB, (int) a0, rc.ino); RET(r);
     case 5:  { FD(a0); u8 *o = (u8*) a1; wm_stat(rc.ino); if ((r = img_stat(rc.ino, &st)) < 0) RET(r); vfs_fill_stat(o, &st); RET(0); }
-    case 138: FD(a0); RET(pis_fill_statfs((u8*) a1));
+    case 138: {
+        FD(a0); long q = vfs_getpath(rc.ino, g2, sizeof g2); if (q < 0) q = 0;                 /* no path (unlinked): the image's own type */
+        g2[(size_t) q < sizeof g2 ? (size_t) q : sizeof g2 - 1] = 0; RET(pis_statfs_at((u8*) a1, g2));
+    }
     case 72: { FD(a0); int h; r = pis_fcntl((int) a0, a1, a2, &rc, &h); if (h) RET(r); return 0; }
     case 16: FD(a0);                                                                                 /* ioctl on an image file */
              if ((u32) a1 == 0x541B) {                                                               /* FIONREAD */
@@ -406,7 +417,7 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
          * mkstemp() that follows gives EACCES, stops with "E:Could not create temporary file for /var/cache/apt/srcpkgcache.bin - mkstemp (13: Permission denied)". */
         if ((md & 7) && (r = vfs_perm(st.ino, (unsigned) (md & 7))) < 0) RET(r);
         RET(0); }
-    case 137: { PATH(AT_FDCWD, a0, 1, 0); if ((r = vfs_stat(IMG_ROOT, gc, 0, &st)) < 0 && (r != -ENOENT || sock_mirror_stat(gc, &st) < 0)) RET(r); RET(pis_fill_statfs((u8*) a1)); }
+    case 137: { PATH(AT_FDCWD, a0, 1, 0); if ((r = vfs_stat(IMG_ROOT, gc, 0, &st)) < 0 && (r != -ENOENT || sock_mirror_stat(gc, &st) < 0)) RET(r); RET(pis_statfs_at((u8*) a1, gc)); }
 
     /* ---- names */
     case 83:  PATH(AT_FDCWD, a0, 0, 0); RET(vfs_mkdir(IMG_ROOT, gc, (uint32_t) a1 & 07777, uid, gid));
@@ -503,7 +514,7 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
                           if (con_st && con_st->ino && ((S_ISSOCK(ds.st_mode) && (uint64_t) ds.st_ino == con_st->ino)
                               || (S_ISREG(ds.st_mode) && (uint64_t) ds.st_ino == con_st->nino && (uint64_t) ds.st_dev == con_st->ndev))) RET(pn_add((long) (int) a0, con_ino(CON_RDEV), mk));
                           if (S_ISCHR(ds.st_mode)) RET(pn_add((long) (int) a0, con_ino(ds.st_rdev), mk)); } }
-                    RET(-EINVAL);                                                                   /* /proc, /dev, /sys, a -b bind: the host kernel would have to watch it, and this instance is not the host's */
+                    RET(hn_watch((long) (int) a0, (const char*) a1, !(a2 & 0x02000000), mk));          /* a directory below /run; else (/proc, /dev, /sys, another bind): the host kernel would have to watch it, and this instance is not the host's */
                 }
                 if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
                 have_ino:

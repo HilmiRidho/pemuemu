@@ -19,7 +19,7 @@
  *                          accepted and ignored (the guest keeps seeing the host's /sys and /dev); not listed in /proc/mounts.
  *   mount -o remount       accepted; mount --make-private / --make-rprivate / --make-shared / --make-slave / --make-unbindable: accepted, nothing is shared.
  *   /proc/filesystems      a fixed list that includes squashfs (snapd looks there before it uses the kernel's squashfs instead of squashfuse).
- * Not done: MS_MOVE, pivot_root, mount namespaces of their own (so snap-confine's sandbox cannot be built), AppArmor / seccomp profile loading by snapd (the guest's seccomp
+ * Not done: pivot_root, mount namespaces of their own (so snap-confine's sandbox cannot be built), AppArmor / seccomp profile loading by snapd (the guest's seccomp
  * is emulated, AppArmor does not exist), reading the device node, loop devices over loop devices. */
 #ifndef PEMU_LOOPDEV_H
 #define PEMU_LOOPDEV_H
@@ -278,9 +278,31 @@ static int sqm_entry(const char *g, const char *h, struct fuse_minfo *mi) {     
 }
 
 /* ---- mounts */
+/* p = /proc/self/fd/N of a host directory below the guest's /run (a -b on /run): its guest path.  A mount on that name belongs there
+ * (systemd mounts only on such names); recorded under the literal name, nobody would find it again. */
+static const char *sqm_hostfd(const char *p, char *out) {
+    char h[PATH_MAX]; int fd = p ? exec_fdpath(p) : -1; ssize_t n; struct stat st;
+    if (fd < 0 || host_fstat(fd, &st) < 0 || !S_ISDIR(st.st_mode) || (n = readlink(p, h, sizeof h - 1)) <= 0) return p;
+    h[n] = 0;
+    return h[0] == '/' && core_h2g(h, out) == 0 && !strncmp(out, "/run/", 5) ? out : p;
+}
+/* p = /proc/self/fd/N of a directory of the image: 1 and its guest path in out, 0 = p is something else */
+static long sqm_imgfd(const char *p, char *out, size_t sz) {
+    int fd = img_on ? exec_fdpath(p) : -1; struct vfs_rec rc; struct img_st st; long q;
+    if (fd < 0 || !vfs_rec(fd, &rc)) return 0;
+    if ((q = img_stat(rc.ino, &st)) < 0) return q;
+    if (!S_ISDIR(st.mode)) return -ENOTDIR;
+    if ((q = vfs_getpath(rc.ino, out, sz)) < 0) return q;
+    out[(size_t) q < sz ? (size_t) q : sz - 1] = 0;
+    return 1;
+}
 static long sqm_target(const char *tgt, char *gt, size_t gsz) {                 /* the mount point: a directory of the image or of the host, not "/" */
     char ht[PEMU_HP], g[PATH_MAX];
     if (!tgt) return -EFAULT;
+    char fp[PATH_MAX]; long f = sqm_imgfd(tgt, fp, sizeof fp);                    /* systemd mounts on /proc/self/fd/N */
+    if (f < 0) return f;
+    if (!f) tgt = sqm_hostfd(tgt, fp);
+    else if (!strncmp(fp, "/run/", 5)) tgt = fp;                                  /* runtime directories and credentials; not /run itself (sqm_tmpfs) */
     long r = core_path(AT_FDCWD, tgt, 1, ht, sizeof ht, g); if (r < 0) return r;
     if (r == 1) return PLOG_REFUSE(EPERM, "mount: target is a raw bind (/dev /proc /sys)");
     if (img_on && img_is(ht)) {
@@ -351,11 +373,39 @@ static uint32_t sqm_mode(const char *data) {                                    
     }
     return m;
 }
+static unsigned long sqm_id(const char *data, const char *key) {                   /* uid= / gid= of a tmpfs, -1 = not given */
+    for (const char *p = data; p && *p;) {
+        if (!strncmp(p, key, 4)) return strtoul(p + 4, NULL, 10);
+        const char *e = strchr(p, ','); p = e ? e + 1 : NULL;
+    }
+    return (unsigned long) -1;
+}
+/* A boot: the command is init and nobody else used the image when the session began.  The /run of the image kept the files of the last run (stale PID files, /run/nologin):
+ * remove them before the guest runs.  Only image files; binds below /run are not followed. */
+static void run_empty(uint32_t ino, const char *path, int depth) {
+    uint64_t pos = 0; struct img_de de;
+    while (depth < 32 && img_readdir(ino, &pos, &de, 1) == 1) {
+        if ((de.nl == 1 && de.name[0] == '.') || (de.nl == 2 && de.name[0] == '.' && de.name[1] == '.')) continue;
+        char sub[PATH_MAX]; if (snprintf(sub, sizeof sub, "%s/%.*s", path, (int) de.nl, de.name) >= (int) sizeof sub) continue;
+        if (de.type == 2) run_empty(de.ino, sub, depth + 1);
+        (void) vfs_unlink(IMG_ROOT, sub, de.type == 2 ? 0x200 /* AT_REMOVEDIR */ : 0);
+    }
+}
+static void run_boot_clear(const char *cmd) {
+    const char *b = strrchr(cmd, '/'); b = b ? b + 1 : cmd; uint32_t ino;
+    if (!img_on || !img_fresh || (strcmp(b, "init") && strcmp(b, "systemd"))) return;
+    if (vfs_lookup(IMG_ROOT, "/run", 0, &ino) == 0) run_empty(ino, "/run", 0);
+}
 static long sqm_tmpfs(const char *src, const char *tgt, const char *fstype, unsigned long flags, const char *data) {
     char gt[PATH_MAX], dir[PATH_MAX]; long r;
+    /* PID 1 mounts /run and exits if it cannot.  /run of the image stays as it is: a tmpfs would be a host directory, where inotify does not work, and
+     * without inotify .path and .mount units and networkd fail. */
+    if ((r = sqm_imgfd(tgt, gt, sizeof gt)) < 0) return r;
+    if (r && !strcmp(gt, "/run")) return 0;
     if ((r = sqm_target(tgt, gt, sizeof gt)) < 0) return r;
     if ((r = sqm_new(dir, sizeof dir)) < 0) return r;
     if (chmod(dir, (mode_t) (sqm_mode(data) | 0700)) != 0) { r = -errno; fuse_rmrf(dir); return r; }
+    own_chown(dir, 1, -1, sqm_id(data, "uid="), sqm_id(data, "gid="));   /* /run/user/UID: the user's, not root's */
     if ((r = sqm_register(gt, dir, fstype, src && *src ? src : fstype, (uint32_t) flags & 15u)) < 0) fuse_rmrf(dir);
     return r;
 }

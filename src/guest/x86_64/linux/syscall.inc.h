@@ -714,7 +714,9 @@ static void do_syscall(CPU*c) {
         if (pp > 0x10000 && pp < 0x7fffffffffffULL) core_tr("pemu:   path=\"%.200s\"\n", (const char*) (uintptr_t) pp);
     }
     log_nr = n; log_noted = 0;
+    struct hn_call hn; hn_pre(n, ta0, ta1, ta2, c->r[10], &hn);   /* events of host directories below /run (mount.inc.h) */
     long r = gsys(c, &noset);
+    hn_post(r, &hn);
     if (r == -ENOSYS && g_hs_blocked &&                        /* the host filter refuses it and hs() says so (host_syscall.inc.h): the guest's libc has a fallback, nothing to report */
         g_hs_blocked & (n == 273 ? HSB_ROBUST : n == 439 ? HSB_ACC2 : n == 452 ? HSB_CHMOD2 : 0u)) log_noted = 1;
     log_check_result(n, r); log_nr = ~0UL;                     /* .pemu/pemu.log: an ENOSYS answer nobody logged yet */

@@ -224,9 +224,10 @@ static void img_sock_clear(void) {
     int fd = host_open(img_run, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); if (fd < 0) return;
     img_sock_sweep(fd, st.st_dev, 0, 1);
 }
+static int img_fresh;                          /* this session started while nobody else used the image (main: run_boot_clear) */
 static void img_session_begin(void) {
     img_sess = host_getpid();
-    if (img_lockb1(1 /* F_WRLCK */, 0) == 0) { wm_clear(); (void) img_sweep(); pn_reset(); img_mc_clear(); lk_clear(); img_sock_clear(); }   /* nobody else is running: what an earlier crashed session left is freed (shared maps are written back first), and its inotify watches are dead */
+    if (img_lockb1(1 /* F_WRLCK */, 0) == 0) { img_fresh = 1; wm_clear(); (void) img_sweep(); pn_reset(); img_mc_clear(); lk_clear(); img_sock_clear(); }   /* nobody else is running: what an earlier crashed session left is freed (shared maps are written back first), and its inotify watches are dead */
     img_lockb1(0 /* F_RDLCK */, 1);                                          /* waits for a sweep of another session, then stays a reader */
 }
 static void img_session_end(void) {

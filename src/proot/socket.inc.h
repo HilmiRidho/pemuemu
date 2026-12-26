@@ -95,6 +95,15 @@ static int unix_prep(const void *a, unsigned len, struct sockaddr_un *o, unsigne
         if (d < 0) return -errno;
         char sh[PATH_MAX]; snprintf(sh, sizeof sh, "/proc/self/fd/%d/%s", d, sl + 1);
         if (strlen(sh) >= sizeof o->sun_path) { host_close(d); return -ENAMETOOLONG; }
+        /* getsockname() must still give the guest path after the fd is closed, also in another image (journald checks the sockets systemd hands it, and
+         * bound them again: "Address already in use").  So open the run directory and keep the whole guest path below it, marked "/./" for unix_out. */
+        size_t rl = strlen(img_run), gl = strlen(gp);
+        char full[PEMU_HP]; snprintf(full, sizeof full, "%s%s", img_run, gp);
+        *sl = '/';
+        if (img_on && gp[0] == '/' && rl && gl < 80 && !strcmp(host, full)) {
+            int rd = host_open(img_run, O_PATH | O_DIRECTORY | O_CLOEXEC);
+            if (rd >= 0) { host_close(d); d = rd; snprintf(sh, sizeof sh, "/proc/self/fd/%d/.%s", d, gp); }
+        }
         *tfd = d; strcpy(host, sh);
     }
     memset(o, 0, sizeof *o); o->sun_family = AF_UNIX; strcpy(o->sun_path, host);
@@ -108,7 +117,10 @@ static void unix_out(void *addr, unsigned cap, unsigned *lenp) {
     if (len < 3 || s->sun_family != AF_UNIX || s->sun_path[0] != '/') return;
     char h[sizeof s->sun_path + 1], g[PATH_MAX]; size_t n = len - 2; if (n > sizeof s->sun_path) n = sizeof s->sun_path;
     memcpy(h, s->sun_path, n); h[n] = 0;
-    if (core_h2g(h, g) != 0) return;
+    const char *m = strncmp(h, "/proc/self/fd/", 14) ? NULL : h + 14;
+    if (m) while (*m >= '0' && *m <= '9') m++;
+    if (m && !strncmp(m, "/./", 3)) snprintf(g, sizeof g, "%s", m + 2);      /* unix_prep's long-path form */
+    else if (core_h2g(h, g) != 0) return;
     size_t gl = strlen(g); if (gl >= sizeof s->sun_path) return;
     unsigned full = (unsigned) (offsetof(struct sockaddr_un, sun_path) + gl + 1);
     struct sockaddr_un t; memset(&t, 0, sizeof t); t.sun_family = AF_UNIX; memcpy(t.sun_path, g, gl);

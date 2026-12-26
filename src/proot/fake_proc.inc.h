@@ -120,6 +120,7 @@ static int fakemounts(int info, char *b, size_t sz) {
     }
     for (int k = 0; k < nb; k++) {
         unsigned long od; if (bind_at(idx[k], g, h, &od) != 0) continue;
+        if (!strncmp(g, "/proc/", 6) && strstr(g, "/fd/")) continue;   /* a mount on a descriptor of a raw bind (/dev/shm: systemd's credential workspace, private to a mount namespace in the kernel): not shown */
         struct fuse_minfo fi;
         if (sqm_on(h) && fuse_minfo_get(h, &fi)) {                                  /* a squashfs / tmpfs mount of loopdev.inc.h: its own type and source */
             if (!full) {

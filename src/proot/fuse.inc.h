@@ -836,6 +836,16 @@ static int fuse_tab_add(const char *g, const char *h, const struct fuse_minfo *m
     fl.l_type = 2; hs(HOP_fcntl, fuse_tabfd, 6, (long) &fl, 0, 0, 0);
     return slot >= 0 ? 0 : -ENOSPC;
 }
+/* MS_MOVE: the entry (g, h) gets the mount point ng */
+static void fuse_tab_move(const char *g, const char *h, const char *ng) {
+    if (!fuse_tab) return;
+    struct img_flock fl = { 1, 0, 0, 1, 0 }; long r; do { r = hs(HOP_fcntl, fuse_tabfd, 7, (long) &fl, 0, 0, 0); } while (r == -EINTR);
+    for (int i = 0; i < FUSE_NTAB; i++) {
+        struct fuse_tab_e *e = &fuse_tab->e[i];
+        if (e->used && !strcmp(e->h, h) && !strcmp(e->g, g)) { fuse_tab_edit(1); fuse_cpy(e->g, ng); fuse_tab_edit(0); break; }
+    }
+    fl.l_type = 2; hs(HOP_fcntl, fuse_tabfd, 6, (long) &fl, 0, 0, 0);
+}
 /* what /proc/mounts shows of the mount whose cache root is `h`: 1 = found.  Read under the table's seqlock, like fuse_sync. */
 static int fuse_minfo_get(const char *h, struct fuse_minfo *o) {
     if (!fuse_tab) return 0;
@@ -904,7 +914,7 @@ static void fuse_sync(void) {
     for (int i = 1; i < core_nb; i++) {                                    /* gone: our entry names a cache that is no longer in the table */
         int fz = fuse_on(core_b[i].h);
         if (core_b[i].off || (!fz && !core_b[i].tabbed)) continue;
-        int found = 0; for (int k = 0; k < n; k++) if (!strcmp(snap[k].h, core_b[i].h) && (fz || !strcmp(snap[k].g, core_b[i].g))) found = 1;
+        int found = 0; for (int k = 0; k < n; k++) if (!strcmp(snap[k].h, core_b[i].h) && ((fz && bind_chrooted) || !strcmp(snap[k].g, core_b[i].g))) found = 1;
         if (!found) { tab_begin(); core_b[i].off = 1; tab_end(); }
     }
     for (int k = 0; k < n; k++) {                                          /* new: in the table, not in our bind table */

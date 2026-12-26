@@ -3,6 +3,7 @@
  * Everything else stays EPERM. A bind is also published in the session's shared mount table (fuse.inc.h: bindtab_pub), so processes that were not started by the one that called mount(2) see it too and an umount by any of them removes it. */
 #define PEMU_MS_REMOUNT 32
 #define PEMU_MS_BIND    4096
+#define PEMU_MS_MOVE    8192
 /* mount(2) of a "fuse" / "fuse.*" file system: the guest is the server (it opened /dev/fuse, data names that fd); pemu is the kernel side
  * (fuse.inc.h).  The mount is a bind of the cache directory, so everything that works for a bind works here.  Any user may do it, as with
  * fusermount: no fake root needed. */
@@ -129,9 +130,56 @@ static int core_fuse_lseek(uint64_t a0, uint64_t a1, uint64_t a2, long *res) {
     if (r == 0) { long q = hs(HOP_lseek, (long) a0, (long) o, 0 /* SEEK_SET */, 0, 0, 0); r = q < 0 ? q : (long) o; }
     *res = r; return 1;
 }
+/* mount(2) MS_MOVE: the mount on top of src, and what is mounted below it, appears at tgt instead.  An edit of the bind table and of the shared table; no data moves.
+ * systemd needs it for the credentials of a unit (ImportCredential=): without it journald and networkd exit with 243/CREDENTIALS when /run is a host directory. */
+static long core_move_path(const char *p, char *g) {                /* canonical guest path of an existing src / tgt; 1 = directory, 0 = not */
+    char h[PEMU_HP], fp[PATH_MAX]; long f = sqm_imgfd(p, fp, sizeof fp);
+    if (f < 0) return f;
+    if (!f) p = sqm_hostfd(p, fp);
+    long r = core_path(AT_FDCWD, f ? fp : p, 1, h, sizeof h, g); if (r < 0) return r;
+    if (r == 1) return PLOG_REFUSE(EPERM, "mount --move: a path of a raw bind (/dev /proc /sys)");
+    if (img_on && img_is(h)) {
+        uint32_t ino; struct img_st st; if ((r = vfs_lookup(IMG_ROOT, g, 1, &ino)) < 0 || (r = img_stat(ino, &st)) < 0) return r;
+        return S_ISDIR(st.mode) ? 1 : 0;
+    }
+    struct stat st; if (host_stat(h, &st) < 0) return -errno;
+    return S_ISDIR(st.st_mode) ? 1 : 0;
+}
+static long core_move(const char *src, const char *tgt) {
+    if (!core_on || !PEMU_CAPABLE(PCAP_SYS_ADMIN)) return PLOG_REFUSE(EPERM, "mount --move: needs a rootfs and fake root");
+    if (!src || !tgt) return -EFAULT;
+    char gs[PATH_MAX], gt[PATH_MAX], ng[PATH_MAX], og[PATH_MAX];
+    long sd = core_move_path(src, gs); if (sd < 0) return sd;
+    long td = core_move_path(tgt, gt); if (td < 0) return td;
+    size_t sl = strlen(gs), tl = strlen(gt);
+    if (sl <= 1) return -EINVAL;
+    if (!strncmp(gt, gs, sl) && (!gt[sl] || gt[sl] == '/')) return -ELOOP;
+    if (tl <= 1) return -EBUSY;
+    core_lock();
+    int top = -1;
+    for (int i = 1; i < core_nb; i++) if (!core_b[i].off && !strcmp(core_b[i].g, gs) && (top < 0 || core_b[i].ord > core_b[top].ord)) top = i;
+    long e = top < 0 ? -EINVAL : core_b[top].raw ? -EPERM : sd != td ? -EINVAL : 0;
+    int mv[PEMU_MAXB], n = 0;                                      /* the entries that move, oldest first: their order stays */
+    if (!e) for (int i = 1; i < core_nb; i++) {
+        const struct core_bind *b = &core_b[i];
+        if (b->off || b->ord < core_b[top].ord || (i != top && (strncmp(b->g, gs, sl) || b->g[sl] != '/'))) continue;
+        if (tl + b->gl - sl >= PATH_MAX) { e = -ENAMETOOLONG; break; }
+        int k = n++; while (k > 0 && core_b[mv[k - 1]].ord > b->ord) { mv[k] = mv[k - 1]; k--; }
+        mv[k] = i;
+    }
+    if (!e) for (int k = 0; k < n; k++) {
+        struct core_bind *b = &core_b[mv[k]];
+        memcpy(og, b->g, b->gl + 1); snprintf(ng, sizeof ng, "%s%s", gt, og + sl);
+        tab_begin(); memcpy(b->g, ng, strlen(ng) + 1); b->gl = strlen(ng); b->ord = ++core_ord; tab_end();
+        fuse_tab_move(og, b->h, ng);
+    }
+    core_unlock();
+    return e;
+}
 /* the mount(2) entry of the guest: a "fuse" type is served here, anything else is a bind (or EPERM) */
 static long core_mount_any(const char *src, const char *tgt, const char *fstype, unsigned long flags, const char *data) {
     if (core_on && fstype && (!strcmp(fstype, "fuse") || !strncmp(fstype, "fuse.", 5))) return core_fuse_mount(src, tgt, fstype, flags, data);
+    if (flags & PEMU_MS_MOVE) return core_move(src, tgt);
     { long sr; if (sqm_mount(src, tgt, fstype, flags, data, &sr)) return sr; }              /* squashfs, tmpfs, remount, propagation, pseudo file systems (loopdev.inc.h) */
     return core_mount(src, tgt, flags);
 }
@@ -217,4 +265,101 @@ static long core_fchroot(long fd, unsigned flags) {
     if (!core_on || !PEMU_CAPABLE(PCAP_SYS_CHROOT)) return PLOG_REFUSE(EPERM, "fchroot: needs a rootfs and fake root");
     if (core_fd2g((int) fd, gc) < 0) return PLOG_REFUSE(EPERM, "fchroot: the directory is outside the guest's tree");
     return core_chroot(gc);
+}
+/* ---- inotify on host directories at or below the guest's /run (a -b on /run, a tmpfs such as /run/user/UID).  The host kernel cannot report to an instance of an
+ * image (image_notify.inc.h), but only the guest writes there, and every change goes through pemu: the syscalls below send the events themselves.
+ * Changes made from outside the guest are not seen; IN_MODIFY comes once, when the descriptor is closed; i386 guests send none. */
+static uint32_t hn_id(const struct stat *st) {
+    uint64_t x = ((uint64_t) st->st_ino ^ ((uint64_t) st->st_dev << 32)) * 0x9E3779B97F4A7C15ull;
+    return 0x80000000u | (uint32_t) (x >> 33);
+}
+struct hn_obj { uint32_t dir, id, isdir; char h[PEMU_HP]; };                    /* h[0] = 0: not ours */
+static int hn_run(const char *g) { return !strncmp(g, "/run", 4) && (!g[4] || g[4] == '/'); }
+static void hn_stat(struct hn_obj *o) {                                         /* o->h -> the ids of the object (0: none) and of its directory */
+    struct stat st; o->id = o->dir = o->isdir = 0;
+    if (host_lstat(o->h, &st) == 0) { o->id = hn_id(&st); o->isdir = S_ISDIR(st.st_mode) ? PVN_ISDIR : 0; }
+    char *sl = strrchr(o->h, '/'); if (!sl || sl == o->h) return;
+    *sl = 0; if (host_stat(o->h, &st) == 0) o->dir = hn_id(&st);
+    *sl = '/';
+}
+static void hn_host(const char *h, struct hn_obj *o) {                          /* a host path, as readlink of a descriptor gives it */
+    char g[PATH_MAX]; o->h[0] = 0;
+    if (h[0] != '/' || strlen(h) >= sizeof o->h || core_h2g(h, g) != 0 || !hn_run(g)) return;
+    strcpy(o->h, h); hn_stat(o);
+}
+static void hn_fd(long fd, struct hn_obj *o) {
+    char l[48], h[PEMU_HP]; o->h[0] = 0;
+    snprintf(l, sizeof l, "/proc/self/fd/%d", (int) fd);
+    ssize_t n = readlink(l, h, sizeof h - 1); if (n <= 0) return;
+    h[n] = 0; hn_host(h, o);
+}
+static void hn_path(long dfd, const char *p, int follow, struct hn_obj *o) {
+    char g[PATH_MAX]; o->h[0] = 0;
+    if (!p) return;
+    int pf = exec_fdpath(p); if (pf >= 0) { hn_fd(pf, o); return; }
+    if (core_path((int) dfd, p, follow, o->h, sizeof o->h, g) != 0 || img_is(o->h) || !hn_run(g)) { o->h[0] = 0; return; }
+    hn_stat(o);
+}
+static void hn_send(uint32_t mask, const struct hn_obj *o, uint32_t cookie) {   /* to watches of the directory (with the name) and of the object */
+    const char *nm = strrchr(o->h, '/');
+    if (nm) pn_event(mask | o->isdir, o->dir, nm + 1, strlen(nm + 1), o->id, cookie);
+}
+struct hn_call { int kind; struct hn_obj a, b; };                               /* a: the entry that changes, b: the new name */
+static void hn_pre(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, struct hn_call *c) {
+    const char *p0 = (const char *) a0, *p1 = (const char *) a1;
+    c->kind = 0; c->a.h[0] = c->b.h[0] = 0;
+    if (!img_on || !pn_on()) return;
+    switch (n) {
+    case 2:   if (a1 & 0x40 /* O_CREAT */) { hn_path(AT_FDCWD, p0, 1, &c->a); c->kind = 1; } break;
+    case 85:  hn_path(AT_FDCWD, p0, 1, &c->a); c->kind = 1; break;
+    case 257: if (a2 & 0x40) { hn_path((long) (int) a0, p1, 1, &c->a); c->kind = 1; } break;
+    case 83: case 133: hn_path(AT_FDCWD, p0, 0, &c->a); c->kind = 1; break;
+    case 258: case 259: hn_path((long) (int) a0, p1, 0, &c->a); c->kind = 1; break;
+    case 86: case 88: hn_path(AT_FDCWD, p1, 0, &c->a); c->kind = 1; break;
+    case 265: hn_path((long) (int) a2, (const char *) a3, 0, &c->a); c->kind = 1; break;
+    case 266: hn_path((long) (int) a1, (const char *) a2, 0, &c->a); c->kind = 1; break;
+    case 49: {                                                                   /* bind of a named AF_UNIX socket */
+        const struct sockaddr_un *s = (const struct sockaddr_un *) a1;
+        if (!s || a2 < 3 || a2 > sizeof *s || s->sun_family != AF_UNIX || !s->sun_path[0]) break;
+        char p[sizeof s->sun_path + 1]; size_t l = a2 - 2; memcpy(p, s->sun_path, l); p[l] = 0;
+        hn_path(AT_FDCWD, p, 0, &c->a); c->kind = 1; break;
+    }
+    case 84: case 87: hn_path(AT_FDCWD, p0, 0, &c->a); c->kind = 2; break;
+    case 263: hn_path((long) (int) a0, p1, 0, &c->a); c->kind = 2; break;
+    case 82:  hn_path(AT_FDCWD, p0, 0, &c->a); hn_path(AT_FDCWD, p1, 0, &c->b); c->kind = 3; break;
+    case 264: case 316: hn_path((long) (int) a0, p1, 0, &c->a); hn_path((long) (int) a2, (const char *) a3, 0, &c->b); c->kind = 3; break;
+    case 90: case 92: hn_path(AT_FDCWD, p0, 1, &c->a); c->kind = 4; break;
+    case 94:  hn_path(AT_FDCWD, p0, 0, &c->a); c->kind = 4; break;
+    case 260: case 268: case 452: hn_path((long) (int) a0, p1, 1, &c->a); c->kind = 4; break;
+    case 280: if (p1) hn_path((long) (int) a0, p1, 1, &c->a); else hn_fd((long) (int) a0, &c->a);
+              c->kind = 4; break;
+    case 91: case 93: hn_fd((long) (int) a0, &c->a); c->kind = 4; break;
+    case 3: {
+        long fl = host_fcntl((int) a0, F_GETFL, 0); if (fl < 0 || (fl & O_PATH)) break;
+        hn_fd((long) (int) a0, &c->a); c->kind = (fl & O_ACCMODE) != O_RDONLY && !c->a.isdir ? 5 : 0; break;
+    }
+    }
+    if (c->kind == 1 && c->a.id) c->kind = 0;                                    /* it was there already: nothing is created */
+}
+static void hn_post(long r, struct hn_call *c) {
+    if (!c->kind || r < 0 || (!c->a.h[0] && !c->b.h[0])) return;
+    if (c->kind == 1) { hn_stat(&c->a); if (c->a.id) hn_send(PVN_CREATE, &c->a, 0); }
+    else if (c->kind == 2 && c->a.id) {
+        pn_event(PVN_DELETE_SELF | c->a.isdir, 0, NULL, 0, c->a.id, 0); c->a.id = 0; hn_send(PVN_DELETE, &c->a, 0);
+    } else if (c->kind == 3) {
+        uint32_t ck = pn_cookie(), id = c->a.id, isdir = c->a.isdir;
+        c->a.id = 0;
+        if (c->a.h[0]) hn_send(PVN_MOVED_FROM, &c->a, ck);
+        if (c->b.h[0]) { c->b.id = 0; c->b.isdir = isdir; hn_send(PVN_MOVED_TO, &c->b, ck); }
+        if (id) pn_event(PVN_MOVE_SELF | isdir, 0, NULL, 0, id, 0);
+    } else if (c->kind == 4) hn_send(PVN_ATTRIB, &c->a, 0);
+    else if (c->kind == 5) { hn_send(PVN_MODIFY, &c->a, 0); hn_send(PVN_CLOSE_WRITE, &c->a, 0); }
+}
+/* inotify_add_watch on such a directory or file: the watch, or -EINVAL (not one of ours) */
+static long hn_watch(long fd, const char *p, int follow, uint32_t mask) {
+    struct hn_obj o; hn_path(AT_FDCWD, p, follow, &o);
+    if (!o.h[0]) return -EINVAL;
+    if (!o.id) return -ENOENT;
+    if ((mask & PN_ONLYDIR) && !o.isdir) return -ENOTDIR;
+    return pn_add(fd, o.id, mask);
 }

@@ -96,13 +96,21 @@ static uint64_t sqm_magic(const char *fh) {
     if (!strcmp(mi.fs, "squashfs")) return 0x73717368ull;                                /* SQUASHFS_MAGIC */
     return 0;
 }
+/* Below /run on a disk (the image, or a host directory bound on /run).  It is a tmpfs on every real system, and systemd removes its runtime directories
+ * (/run/user/UID, credentials, the runtime journal) only if statfs says so ("Attempted to remove disk file system").  Not for another bind below /run: those are
+ * the user's files. */
+static int run_is_tmp(const char *g) {
+    if (strncmp(g, "/run/", 5)) return 0;
+    int i = mnt_of(g); return !core_b[i].raw && (core_b[i].gl == 1 || !strcmp(core_b[i].g, "/run"));
+}
 static long cg_sf_fix(long r, const char *host, uint8_t *buf) { uint64_t m; if (r == 0 && (m = sqm_magic(host))) *(uint64_t *) buf = m; return r; }
-static long cg_sfg_fix(long r, const char *gpath, uint8_t *buf) { char h[PEMU_HP]; if (r == 0 && gpath && core_path(AT_FDCWD, gpath, 1, h, sizeof h, NULL) == 0) return cg_sf_fix(r, h, buf); return r; }
+static long cg_sfg_fix(long r, const char *gpath, uint8_t *buf) { char h[PEMU_HP], g[PATH_MAX]; if (r == 0 && gpath && core_path(AT_FDCWD, gpath, 1, h, sizeof h, g) == 0) { if (run_is_tmp(g)) *(uint64_t *) buf = 0x01021994ull; return cg_sf_fix(r, h, buf); } return r; }
 static long cg_fsf_fix(long r, long fd, uint8_t *buf) {
     if (r != 0 || !lp_on()) return r;
-    char l[48], t[PEMU_HP]; snprintf(l, sizeof l, "/proc/self/fd/%d", (int) fd);
+    char l[48], t[PEMU_HP], g[PATH_MAX]; snprintf(l, sizeof l, "/proc/self/fd/%d", (int) fd);
     ssize_t n = readlink(l, t, sizeof t - 1); if (n <= 0) return r;
-    t[n] = 0; return cg_sf_fix(r, t, buf);
+    t[n] = 0; if (t[0] == '/' && core_h2g(t, g) == 0 && run_is_tmp(g)) *(uint64_t *) buf = 0x01021994ull;
+    return cg_sf_fix(r, t, buf);
 }
 /* /proc/self/cgroup, /proc/<pid>/cgroup, /proc/thread-self/cgroup, /proc/<pid>/task/<tid>/cgroup: the guest is in the root of its namespace */
 static int cg_proc(const char *g, char *b, size_t sz) {
@@ -116,13 +124,18 @@ static int cg_proc(const char *g, char *b, size_t sz) {
     if (strcmp(p, "/cgroup")) return -1;
     return b ? snprintf(b, sz, "0::/\n") : 0;
 }
-/* does this host let the process make a cgroup of its own (a delegated cgroup2)? */
+/* does this host let the process make a cgroup of its own (a delegated cgroup2)?  The guest then manages the host's /sys/fs/cgroup, so: it must be a cgroup2
+ * itself (on a v1 / hybrid host it is a tmpfs, where mkdir always works for root, and the guest's systemd moved host processes around in the trees below it), and
+ * the process must be below the root: the root cgroup is the host's own, not delegated.  Otherwise the guest gets the private tree. */
 static int cg_host_ok(void) {
+    uint8_t sf[120]; memset(sf, 0, sizeof sf);
+    if (hs(HOP_statfs, (long) "/sys/fs/cgroup", (long) sf, 0, 0, 0, 0) != 0 || *(uint64_t *) sf != 0x63677270ull /* CGROUP2_SUPER_MAGIC */) return 0;
     FILE *f = fopen("/proc/self/cgroup", "re"); if (!f) return 0;
     char l[PEMU_HP], d[PEMU_HP + 64]; int ok = 0;
     while (fgets(l, sizeof l, f)) {
         if (strncmp(l, "0::", 3)) continue;
         char *nl = strchr(l, '\n'); if (nl) *nl = 0;
+        if (!strcmp(l + 3, "/")) break;
         snprintf(d, sizeof d, "/sys/fs/cgroup%s/pemu-probe-%d", l + 3, (int) host_getpid());
         if (host_mkdir(d, 0755) == 0) { host_rmdir(d); ok = 1; }
         break;
