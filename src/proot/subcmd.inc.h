@@ -199,8 +199,33 @@ static void login_env_file(const char *img, const char *const *env, int ne) {
     }
     img_unpeek();
 }
+/* LXC images ship the placeholder LXCNAME as the host name (lxc fills it in; pemu must too), and sudo wants the host name in /etc/hosts */
+static void login_hostname(const char *name) {
+    char h[128], t[4096], o[4096 + 160];
+    long n = img_text("/etc/hostname", h, sizeof h);
+    if (n <= 0 || n >= (long) sizeof h) return;
+    h[n] = 0; h[strcspn(h, " \t\r\n")] = 0;
+    if (!strcmp(h, "LXCNAME")) {
+        size_t k = 0;
+        for (const char *p = name; *p && k < 63; p++) if ((*p >= '0' && *p <= '9') || ((*p | 32) >= 'a' && (*p | 32) <= 'z') || (*p == '-' && k)) h[k++] = *p;
+        while (k && h[k - 1] == '-') k--;
+        if (!k) return;
+        h[k] = 0;
+        char l[130]; snprintf(l, sizeof l, "%s\n", h);
+        (void) vfs_unlink(IMG_ROOT, "/etc/hostname", 0); img_write_if_missing("/etc/hostname", l, 0);
+    }
+    if (!h[0]) return;
+    n = img_text("/etc/hosts", t, sizeof t);
+    if (n < 0 || n >= (long) sizeof t - 1) return;                   /* too long to rewrite whole: left alone */
+    t[n] = 0;
+    size_t hl = strlen(h);
+    for (const char *p = t; (p = strstr(p, h)) != NULL; p += hl)     /* already there as a whole word */
+        if (p > t && (p[-1] == ' ' || p[-1] == '\t') && (!p[hl] || strchr(" \t\r\n", p[hl]))) return;
+    snprintf(o, sizeof o, "%s%s127.0.1.1 %s\n", t, n && t[n - 1] != '\n' ? "\n" : "", h);
+    (void) vfs_unlink(IMG_ROOT, "/etc/hosts", 0); img_write_if_missing("/etc/hosts", o, 0);
+}
 /* *shell: the first of bash / sh that exists (the last one when none does), *has_root: /root is a directory */
-static int login_img_prep(const char *img, const char **shell, int *has_root) {
+static int login_img_prep(const char *img, const char *name, const char **shell, int *has_root) {
     long r = img_peek(img);
     if (r < 0) {
         core_err("pemu: image %s: %s\n", img, r == -EINVAL ? "not an ext2 image (or damaged)" : r == -ENOTSUP ? "unsupported features (extents / 64bit / flex_bg / journal recovery): only plain ext2 is supported" : strerror((int) -r));
@@ -213,6 +238,7 @@ static int login_img_prep(const char *img, const char **shell, int *has_root) {
       if (n >= 0 && !resolv_usable_buf(t)) (void) vfs_unlink(IMG_ROOT, "/etc/resolv.conf", 0); }   /* comments only / loopback only: replace below */
     img_write_if_missing("/etc/resolv.conf", "nameserver 8.8.8.8\nnameserver 8.8.4.4\n", 1);
     img_write_if_missing("/etc/hosts", "127.0.0.1 localhost\n::1 localhost\n", 1);
+    login_hostname(name);
     if (img_isdir("/etc/apt/apt.conf.d")) img_write_if_missing("/etc/apt/apt.conf.d/99pemu-nosandbox", "APT::Sandbox::User \"root\";\n", 0);
     *shell = sh[2]; for (int k = 0; k < 3; k++) if (img_exists(sh[k])) { *shell = sh[k]; break; }
     *has_root = img_isdir("/root");
@@ -267,7 +293,7 @@ static int core_login(int *pargc, char ***pargv) {
     char rr[PATH_MAX]; if (!realpath(root, rr)) { core_err( "pemu: %s: %s\n", root, strerror(errno)); return 1; }
     /* rootfs preparation: resolver, hosts, apt without the _apt sandbox user (setuid is faked), done inside the image */
     const char *imgshell = NULL; int imgroot = 0;
-    if (login_img_prep(rr, &imgshell, &imgroot) < 0) return 1;
+    if (login_img_prep(rr, name, &imgshell, &imgroot) < 0) return 1;
     /* guest environment */
     const char *term = getenv("TERM"), *ct = getenv("COLORTERM"), *lang = getenv("LANG");
     char termv[128], ctv[64], langv[64];

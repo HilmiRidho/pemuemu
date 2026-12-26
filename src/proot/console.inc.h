@@ -205,9 +205,47 @@ static void con_feed(void) {
         if (canon) return;
     }
 }
+/* systemd writes colours as ESC[0;1;38:5:185m; terminals without ':' sub-parameters (Termux terminal-emulator 0.118) print "5:185m" as text.
+ * Guest output only: CSI ... m is rewritten to the ';' form.  A sequence may be split between two reads, so it is held until its final byte. */
+static void con_sgr(const char *s, size_t n) {                   /* s: the parameters of one SGR, between "ESC[" and "m" */
+    char o[256] = "\033["; size_t k = 2, i = 0;
+    while (i <= n) {
+        size_t e = i; while (e < n && s[e] != ';') e++;
+        const char *g = s + i; size_t l = e - i;
+        int colour = l > 3 && (g[0] == '3' || g[0] == '4') && g[1] == '8' && g[2] == ':';
+        if (l > 2 && g[0] == '4' && g[1] == ':') { if (g[2] == '0') { g = "24"; l = 2; } else l = 1; }   /* underline styles */
+        else if (l > 2 && g[0] == '5' && g[1] == '8' && g[2] == ':') l = 0;                              /* underline colour: dropped */
+        if (l) {
+            if (k > 2) o[k++] = ';';
+            int colons = 0; for (size_t j = 0; j < l; j++) colons += g[j] == ':';
+            for (size_t j = 0; j < l; j++) {
+                if (colour && colons == 5 && j && g[j] == ':' && g[j - 1] == ':') continue;          /* 38:2::r:g:b */
+                o[k++] = colour && g[j] == ':' ? ';' : g[j];
+            }
+        }
+        i = e + 1;
+    }
+    if (k == 2 && n) return;                                     /* everything dropped: ESC[m would reset */
+    o[k++] = 'm'; con_put(o, (long) k);
+}
+static void con_filter(const unsigned char *b, long n) {
+    static char q[200]; static size_t ql;                        /* the unfinished "ESC[..." */
+    long from = 0;
+    for (long i = 0; i < n; i++) {
+        unsigned char c = b[i];
+        if (!ql) { if (c == 033) { con_output(b + from, i - from); q[ql++] = (char) c; } continue; }
+        if (ql == 1 ? c == '[' : (c >= 0x20 && c <= 0x3f && ql < sizeof q)) { q[ql++] = (char) c; continue; }
+        int sgr = ql >= 2 && c == 'm';
+        for (size_t j = 2; sgr && j < ql; j++) sgr = (q[j] >= '0' && q[j] <= '9') || q[j] == ';' || q[j] == ':';
+        if (sgr) { con_sgr(q + 2, ql - 2); from = i + 1; }
+        else { con_put(q, (long) ql); from = i; if (c == 033) { q[0] = 033; ql = 1; from = i + 1; continue; } }
+        ql = 0;
+    }
+    if (!ql) con_output(b + from, n - from);
+}
 static void con_drain(void) {
     unsigned char b[4096]; long n; int i = 0;
-    while (i++ < 256 && (n = hs(HOP_recvfrom, con_m, (long) b, sizeof b, MSG_DONTWAIT, 0, 0)) > 0) con_output(b, n);
+    while (i++ < 256 && (n = hs(HOP_recvfrom, con_m, (long) b, sizeof b, MSG_DONTWAIT, 0, 0)) > 0) con_filter(b, n);
 }
 /* open("/dev/console"): hand the guest end to a process of the same user */
 static void con_accept(void) {
