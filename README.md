@@ -18,6 +18,14 @@ A rootfs sees a UEFI machine in `/sys` by default: `/sys/firmware/efi`, the SMBI
 `firmware/OVMF.fd`. `--bios FILE` reads another OVMF build, `--bios none` shows the host's `/sys`. The firmware is read, never executed: no boot
 services, no ACPI tables, and `efivars` is empty. Without a rootfs the option has no effect.
 
+## Sound (PulseAudio, Android app only)
+
+    pulse                                        # in the app's shell, before `pemu login`; `pulse stop` stops it
+    apt install pulseaudio-utils && pactl info   # in the guest
+
+The guest gets `PULSE_SERVER` automatically. Playback only. Server log: `~/.pemu/pulse/log`. Details: [docs/ANDROID-APP.md](docs/ANDROID-APP.md).
+This is separate from `--audio`, which is a dummy ALSA device without sound.
+
 ## Install
 
 - **.deb** (Releases, or Actions artifacts for development builds): `apt install ./pemu_<version>_<target>.deb`, target `debian_arm64`, `debian_amd64` or `termux_aarch64`. `apt remove pemu` keeps rootfs images (`pemu remove NAME` deletes them).
