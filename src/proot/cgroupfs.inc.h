@@ -69,7 +69,49 @@ static long cg_into_attach(int fd, long hostpid) {
 }
 /* an inode number for a watch on a file of the tree that no image inode has: bit 31 set, the rest a hash of the host path */
 static uint32_t cg_pino(const char *host) { uint32_t h = 2166136261u; for (; *host; host++) { h ^= (uint8_t) *host; h *= 16777619u; } return 0x80000000u | (h & 0x7fffffffu); }
-static void cg_after_mkdir(long dfd, const char *p) { char h[PEMU_HP]; if (cg_host(dfd, p, h, sizeof h)) cg_populate(h, 0); }
+/* cgroups below dir */
+static long cg_count(const char *dir) {
+    DIR *dp = opendir(dir); if (!dp) return 0;
+    struct dirent *e; long n = 0;
+    while ((e = readdir(dp))) if (e->d_type == DT_DIR && strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) {
+        char d[PEMU_HP + 300]; snprintf(d, sizeof d, "%s/%s", dir, e->d_name); n += 1 + cg_count(d);
+    }
+    closedir(dp);
+    return n;
+}
+/* the value of cgroup.max.depth / cgroup.max.descendants of dir; "max" (or unreadable) = no limit */
+static long cg_limit(const char *dir, const char *file) {
+    char p[PEMU_HP + 40], b[32]; snprintf(p, sizeof p, "%s/%s", dir, file);
+    int fd = host_open(p, O_RDONLY | O_CLOEXEC); if (fd < 0) return LONG_MAX;
+    ssize_t n = host_pread(fd, b, sizeof b - 1, 0); host_close(fd);
+    if (n <= 0 || b[0] < '0' || b[0] > '9') return LONG_MAX;
+    b[n] = 0; return strtol(b, NULL, 10);
+}
+/* kernel/cgroup/cgroup.c cgroup_check_hierarchy_limits() and the nr_descendants of every ancestor.  h: a cgroup just made (check) or about to go (gone = 1) */
+static long cg_hierarchy(const char *h, int check, int gone) {
+    char d[PEMU_HP]; snprintf(d, sizeof d, "%s", h);
+    size_t root = strlen(cg_dir);
+    for (long level = 1; strlen(d) > root; level++) {
+        char *s = strrchr(d, '/'); if (!s) break;
+        *s = 0;
+        long n = cg_count(d) - gone;                    /* counts the new one */
+        if (check) { if (level > cg_limit(d, "cgroup.max.depth") || n > cg_limit(d, "cgroup.max.descendants")) return -EAGAIN; continue; }
+        char p[PEMU_HP + 40], b[80]; snprintf(p, sizeof p, "%s/cgroup.stat", d);
+        int l = snprintf(b, sizeof b, "nr_descendants %ld\nnr_dying_descendants 0\n", n);
+        hs(HOP_fchmodat, AT_FDCWD, (long) p, 0600, 0, 0, 0);
+        long fd = hs(HOP_openat, AT_FDCWD, (long) p, O_WRONLY | O_TRUNC | O_CLOEXEC, 0, 0, 0);
+        if (fd >= 0) { hs(HOP_write, fd, (long) b, l, 0, 0, 0); host_close((int) fd); }
+        hs(HOP_fchmodat, AT_FDCWD, (long) p, 0444, 0, 0, 0);
+    }
+    return 0;
+}
+static long cg_after_mkdir(long dfd, const char *p) {
+    char h[PEMU_HP]; if (!cg_host(dfd, p, h, sizeof h)) return 0;
+    if (cg_hierarchy(h, 1, 0) < 0) { host_rmdir(h); return -EAGAIN; }
+    cg_populate(h, 0);
+    (void) cg_hierarchy(h, 0, 0);
+    return 0;
+}
 /* before rmdir: a cgroup with children is busy; one without has only our files, which go with it */
 static long cg_pre_rmdir(long dfd, const char *p) {
     char h[PEMU_HP]; if (!cg_host(dfd, p, h, sizeof h) || !strcmp(h, cg_dir)) return 0;
@@ -81,6 +123,7 @@ static long cg_pre_rmdir(long dfd, const char *p) {
         while ((e = readdir(dp))) if (e->d_type != DT_DIR) { char f[PEMU_HP + 300]; snprintf(f, sizeof f, "%s/%s", h, e->d_name); host_unlink(f); }
     }
     closedir(dp);
+    if (!kids) (void) cg_hierarchy(h, 0, 1);
     return kids ? -EBUSY : 0;
 }
 /* statfs / fstatfs of a file of a mount that pemu keeps in a private directory of the session (tmpfs, ramfs, cgroup2, squashfs): the file system type of that mount, not the
