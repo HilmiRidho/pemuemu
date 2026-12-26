@@ -1019,7 +1019,7 @@ static void jg_ssen(const JI *j) {
 static void vx_hz(int r) { c_st(31, OFF_YH(r)); c_st(31, OFF_YH(r) + 8); }
 static void vx_res(int d, int L, int vl, int vh) { q_stc(vl, OFF_X(d)); if (L) q_stc(vh, OFF_YH(d)); else vx_hz(d); }
 static void vx_ldreg(int r, int L, int vl, int vh) { q_ldc(vl, OFF_X(r)); if (L) q_ldc(vh, OFF_YH(r)); }
-#include "native.inc.h"          /* AES-NI / PCLMULQDQ / SHA / PCMP{E,I}STR{I,M} / x87 add, sub, mul as host code */
+#include "native.inc.h"          /* ADX / AES-NI / PCLMULQDQ / SHA / PCMP{E,I}STR{I,M} / x87 add, sub, mul as host code */
 static void vx_ea2(const JI *j, int L, int *rb, int *off, int *rb2, int *off2) {     /* address of a 16 or 32 byte operand: both halves */
     fl_flush(j->lvb); j_ea(j, rb, off); *rb2 = 0; *off2 = 0;
     if (L) { if (*off + 16 <= 255) { *rb2 = *rb; *off2 = *off + 16; } else { a_addi(0, 16, *rb, (u32)(*off + 16), 0); *rb2 = 16; *off2 = 0; } }
@@ -1691,6 +1691,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_SSEN: jg_ssen(j); break;
     case JO_CRY: j_crypto(j); break;                     /* AES-NI, PCLMULQDQ, SHA: native.inc.h */
     case JO_PCS: j_pcmpstr(j); break;                    /* PCMP{E,I}STR{I,M}: native.inc.h */
+    case JO_ADX: j_adx(j); break;                        /* ADCX / ADOX: native.inc.h */
     case JO_VX: jg_vx(j); break;                         /* AVX / AVX2 / FMA, see jdec_vx and jg_vx */
     case JO_XLD:
         if (j->bt == OT_MEM) { fl_flush(j->lvb); j_ea(j, &rb, &off); vm_ldm(j->mmx, 0, rb, off); } else vm_ldc(j->mmx, 0, j->br);

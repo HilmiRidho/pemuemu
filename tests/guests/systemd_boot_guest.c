@@ -15,6 +15,8 @@
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
 static int bad;
 #define CHECK(what, cond) do { if (cond) printf("ok %s\n", what); else { printf("FAIL %s (errno %d)\n", what, errno); bad = 1; } } while (0)
 static int slurp(const char *p, char *b, size_t n) { int f = open(p, O_RDONLY); if (f < 0) return -1; ssize_t k = read(f, b, n - 1); close(f); if (k < 0) return -1; b[k] = 0; return (int) k; }
@@ -50,10 +52,18 @@ int main(int argc, char **argv) {
         CHECK("remount read-only", mount(NULL, "/etc/mid", NULL, MS_BIND | MS_REMOUNT | MS_RDONLY, NULL) == 0);
         errno = 0; CHECK("directory of the image over another is refused", mount("/d1", "/d2", NULL, MS_BIND, NULL) < 0 && errno == EPERM);
         errno = 0; CHECK("file over a missing target", mount("/run/mid", "/etc/none", NULL, MS_BIND, NULL) < 0 && errno == ENOENT);
+    } else if (!strcmp(m, "xattr")) {
+        mkdir("/run", 0755); mkdir("/run/x", 0755);
+        CHECK("setxattr by path", setxattr("/run/x", "user.t", "v", 1, 0) == 0);
+        int f = open("/run/x", O_PATH | O_DIRECTORY); char p[64], b[8]; snprintf(p, sizeof p, "/proc/self/fd/%d", f);
+        CHECK("getxattr through /proc/self/fd reaches the image", getxattr(p, "user.t", b, sizeof b) == 1 && b[0] == 'v');
+        CHECK("removexattr through /proc/self/fd", removexattr(p, "user.t") == 0);
+        CHECK("it is gone", getxattr("/run/x", "user.t", b, sizeof b) < 0 && errno == ENODATA);
+        CHECK("removing an absent ACL succeeds (systemd RuntimeDirectory=)", removexattr(p, "system.posix_acl_default") == 0);
     } else if (!strcmp(m, "sock") || !strcmp(m, "sock2")) {
         mkdir("/run", 0755); mkdir("/run/systemd", 0755);
         int r = sock_bind("/run/systemd/private"); errno = -r; CHECK("bind /run/systemd/private", r == 0);
-    } else { printf("usage: systemd_boot_guest pidfd|bind|sock|sock2\n"); return 2; }
+    } else { printf("usage: systemd_boot_guest pidfd|bind|xattr|sock|sock2\n"); return 2; }
     if (bad) return 1;
     puts("systemd_boot: all ok"); return 0;
 }

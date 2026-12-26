@@ -614,7 +614,8 @@ static long vfs_xset(uint32_t ino, const char *name, const void *val, size_t vl,
 static long vfs_xremove(uint32_t ino, const char *name) {
     long r = PV_XCAP(name, 2, NULL, 0); if (r < 0) return r;
     r = vfs_xcheck(ino, name, 1); if (r < 0) return r;
-    return img_xremove(ino, name);
+    r = img_xremove(ino, name);
+    return r == -ENODATA && !strncmp(name, "system.posix_acl_", 17) ? 0 : r;       /* as the kernel: removing an ACL that is not there succeeds */
 }
 static long vfs_xlist(uint32_t ino, char *buf, size_t sz) {
     uint32_t fu = 0, fg = 0; return img_xlist(ino, buf, sz, !PV_CRED(&fu, &fg));

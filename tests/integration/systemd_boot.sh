@@ -17,7 +17,7 @@ export PEMU_ROOTFS_DIR="$T/rootfs" TMPDIR="$T" PEMU_TMPDIR="$T"
 P="$B/pemu"; rc=0
 fail() { echo "systemd_boot: $1"; rc=1; }
 "$P" install sd "$T/rf.tar" --size 32 >"$T/inst.out" 2>&1 || { cat "$T/inst.out"; fail "install failed"; exit 1; }
-for mode in pidfd bind; do
+for mode in pidfd bind xattr; do
     out=$(timeout 90 "$P" login sd /bin/sb $mode 2>&1)
     echo "$out" | grep -q '^systemd_boot: all ok$' && ! echo "$out" | grep -q '^FAIL' || { echo "$out" | grep -v '^ok '; fail "$mode"; }
 done

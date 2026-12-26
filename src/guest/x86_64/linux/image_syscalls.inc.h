@@ -239,6 +239,10 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
 #define RET(x) do { *res = (x); return 1; } while (0)
 #define FD(a) do { if (!vfs_rec((int) (a), &rc)) return 0; } while (0)
 #define PATH(dfd, p, fol, rf) do { r = pis_res((long) (dfd), (const char*) (p), (fol), gc, (rf)); if (r < 0) RET(r); if (r == 0) return 0; } while (0)
+/* ino of the path a0 of an xattr call; gc is "" when it was named by an fd (no inotify event by path then) */
+#define XPATH(fol) do { int xfd_ = (fol) && a0 ? exec_fdpath((const char*) a0) : -1; \
+    if (xfd_ >= 0 && vfs_rec(xfd_, &rc)) { ino = rc.ino; gc[0] = 0; } \
+    else { PATH(AT_FDCWD, a0, (fol), 0); if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r); } } while (0)
     struct vfs_rec rc; char gc[PATH_MAX], g2[PATH_MAX]; long r; uint32_t ino; struct img_st st;
     const uint32_t uid = img_uid(), gid = img_gid();
     switch (n) {
@@ -478,19 +482,16 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
     case 132: PATH(AT_FDCWD, a0, 1, 0); if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r); RET(pis_utime(ino, a1 ? 3 : 0, (const void*) a1, -1, gc));
     case 261: PATH(a0, a1, 1, 0);       if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r); RET(pis_utime(ino, a2 ? 2 : 0, (const void*) a2, -1, gc));
 
-    /* ---- extended attributes of a path (the l-forms do not follow a final symlink; the canonical path has its last symlink resolved already when they do) */
-    case 188: case 189: PATH(AT_FDCWD, a0, n == 188, 0); if (a3 > 65536) RET(-E2BIG); if (a3 && !a2) RET(-EFAULT);
-              if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
-              r = vfs_xset(ino, (const char*) a1, (const void*) a2, (size_t) a3, (int) a4); if (r == 0) vfs_note_path(PVN_ATTRIB, IMG_ROOT, gc, 0, ino); RET(r);
-    case 191: case 192: PATH(AT_FDCWD, a0, n == 191, 0);
-              if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
+    /* ---- extended attributes of a path (the following forms also take "/proc/self/fd/N" of an image fd: systemd removes ACLs through an O_PATH descriptor.
+     * Passed to the host it would reach the fd's host stand-in, where Android answers EACCES; the l-forms do not follow a final symlink; the canonical path has its last symlink resolved already when they do) */
+    case 188: case 189: XPATH(n == 188); if (a3 > 65536) RET(-E2BIG); if (a3 && !a2) RET(-EFAULT);
+              r = vfs_xset(ino, (const char*) a1, (const void*) a2, (size_t) a3, (int) a4); if (r == 0 && gc[0]) vfs_note_path(PVN_ATTRIB, IMG_ROOT, gc, 0, ino); RET(r);
+    case 191: case 192: XPATH(n == 191);
               RET(vfs_xget(ino, (const char*) a1, (void*) a2, (size_t) a3));
-    case 194: case 195: PATH(AT_FDCWD, a0, n == 194, 0);
-              if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
+    case 194: case 195: XPATH(n == 194);
               RET(vfs_xlist(ino, (char*) a1, (size_t) a2));
-    case 197: case 198: PATH(AT_FDCWD, a0, n == 197, 0);
-              if ((r = vfs_lookup(IMG_ROOT, gc, 0, &ino)) < 0) RET(r);
-              r = vfs_xremove(ino, (const char*) a1); if (r == 0) vfs_note_path(PVN_ATTRIB, IMG_ROOT, gc, 0, ino); RET(r);
+    case 197: case 198: XPATH(n == 197);
+              r = vfs_xremove(ino, (const char*) a1); if (r == 0 && gc[0]) vfs_note_path(PVN_ATTRIB, IMG_ROOT, gc, 0, ino); RET(r);
 
     /* ---- inotify (image_notify.inc.h).  An instance made on an image session is a socket that the watch table knows; a watch names an inode of the image.  -ENOSYS from
      * pn_init (no table / no sockets on this host): the host's own inotify, as before (it cannot watch the image, but everything else it watches works). */

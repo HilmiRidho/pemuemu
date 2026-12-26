@@ -2,7 +2,7 @@
 /* ------------------------------------------------------------ decoder (static, no guest state) */
 enum { OT_NONE, OT_REG, OT_MEM, OT_IMM };
 enum { JO_FB, JO_FBT, JO_NOP, JO_MOV, JO_MOVX, JO_LEA, JO_PUSH, JO_POP, JO_ALU, JO_NOT, JO_NEG, JO_SHIFT, JO_IMUL,
-       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_MOVFS, JO_MOVTS, JO_PUSHSR, JO_POPSR, JO_CX, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_VX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_FLAGOP, JO_PUSHA, JO_SMALL32, JO_JRCXZ, JO_IRET, JO_SSEN, JO_CRY, JO_PCS };
+       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_MOVFS, JO_MOVTS, JO_PUSHSR, JO_POPSR, JO_CX, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_VX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_FLAGOP, JO_PUSHA, JO_SMALL32, JO_JRCXZ, JO_IRET, JO_SSEN, JO_CRY, JO_PCS, JO_ADX };
 /* JO_CRY (AES-NI, PCLMULQDQ, SHA; JI.t = NK_*) and JO_PCS (PCMP{E,I}STR{I,M}; JI.t = the opcode 0x60..0x63) are translated by native.inc.h. */
 enum { NK_AESENC, NK_AESENCLAST, NK_AESDEC, NK_AESDECLAST, NK_AESIMC, NK_AESKEYGEN, NK_CLMUL, NK_SHA1RNDS4, NK_SHA1NEXTE, NK_SHA1MSG1, NK_SHA1MSG2, NK_SHA256RNDS2, NK_SHA256MSG1, NK_SHA256MSG2 };
 /* JO_VEX kinds (JI.t): the BMI1 / BMI2 general-register instructions behind a C4 prefix. The ones that write flags come first (VX_BEXTR writes them too, but sits last so the numbers of the others stay). */
@@ -515,11 +515,17 @@ static const u8 *jdec_ssen(JI *j, const u8 *op0, int p66, int pf3, int pf2, int 
  * destination and, here, the first source: hoff = ar), br / bt = rm, imm = imm8. JO_PCS: t = the opcode (0x60 pcmpestrm, 61 pcmpestri, 62 pcmpistrm, 63 pcmpistri), ar = reg, br / bt = rm,
  * imm = imm8, sz = 8 with REX.W (64-bit lengths in rax / rdx). op0 = the 0F byte. Returns the end of the instruction, or NULL when it is not handled here (j is then unchanged). */
 static const u8 *jdec_nat(JI *j, const u8 *op0, int p66, int pf3, int pf2, int w) {
-    if (op0[0] != 0x0F || pf3 || pf2) return NULL;
+    if (op0[0] != 0x0F || pf2) return NULL;
     const u8 *p = op0 + 1; u8 o = *p++;
     if (o != 0x38 && o != 0x3A) return NULL;
     const int map = o == 0x38 ? 2 : 3; o = *p++;
     int k = -1, nimm = 0, pcs = 0;
+    if (map == 2 && o == 0xF6 && p66 != pf3) {                /* adcx (66: carry in CF) / adox (F3: carry in OF): JO_ADX, t = bit of the carry in RFLAGS */
+        JM m_; jmodrm(&p, j, &m_, 0);
+        j->op = JO_ADX; j->t = p66 ? 0 : 11; j->sz = (u8)(w ? 8 : 4); j->at = OT_REG; j->ar = (u8) m_.reg; j->bt = m_.ismem ? OT_MEM : OT_REG; j->br = (u8) m_.rm;
+        j->fr = j->fw = 1; return p;                          /* writes one flag and keeps the others: they must be exact before it */
+    }
+    if (pf3) return NULL;
     if (p66) {
         static const u8 aes[5] = { NK_AESIMC, NK_AESENC, NK_AESENCLAST, NK_AESDEC, NK_AESDECLAST };          /* 66 0F 38 DB..DF */
         if (map == 2 && o >= 0xDB && o <= 0xDF) k = aes[o - 0xDB];

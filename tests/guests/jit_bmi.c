@@ -106,6 +106,9 @@ int main(void) {
             : [c0] "+r"(acc[0]), [c1] "+r"(acc[1]), [c2] "+r"(acc[2]), [c3] "+r"(acc[3]), [c4] "+r"(acc[4]), [z] "+&r"(z)
             : [l0] "r"(lo[0]), [l1] "r"(lo[1]), [l2] "r"(lo[2]), [l3] "r"(lo[3]), [h0] "r"(hi[0]), [h1] "r"(hi[1]), [h2] "r"(hi[2]), [h3] "r"(hi[3]) : "cc");
         for (int k = 0; k < 5; k++) mix(0, acc[k]); } emit("adx mac");
+    start(); for (int i = 0; i < 1500; i++) { uint64_t a = val(), b = val(), d = val(), e = d, f1, f2;    /* adcx / adox right behind an instruction whose flags are still lazy */
+        __asm__ volatile("cmpq %[b], %[a]; adcxq %[b], %[d]; pushfq; popq %[f1]; addq %[b], %[a]; adoxq %[a], %[e]; pushfq; popq %[f2]"
+            : [a] "+&r"(a), [d] "+&r"(d), [e] "+&r"(e), [f1] "=&r"(f1), [f2] "=&r"(f2) : [b] "r"(b) : "cc"); mix(0, d); mix(0, e); mix(0, f1 & 0x8d5); mix(0, f2 & 0x8d5); } emit("adx lazy flags");
     /* movbe: load, store, 16 / 32 / 64 bit, no flags */
     start(); for (int i = 0; i < 1500; i++) { uint32_t d = (uint32_t) val(); uint64_t fo, fi = flags_in(); M32 = (uint32_t) val();
         __asm__ volatile(FI "movbel %[m], %[d]" FO : [d] "+&r"(d), [fo] "=&r"(fo) : [m] "m"(M32), [fi] "r"(fi) : "cc"); mix(0, d); mix(0, fo & DEF_NONE); } emit("movbe ld32");

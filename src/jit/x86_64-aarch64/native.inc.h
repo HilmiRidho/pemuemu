@@ -86,6 +86,27 @@ static void j_crypto(const JI *j) {
     if (j->hq) vx_hz(d);
 }
 
+/* ---- ADCX / ADOX.  JI: t = bit of the carry in RFLAGS (0 CF, 11 OF), ar = destination, br / bt = source, sz = 4 or 8. Only that flag changes, so RFLAGS in memory
+ * must be exact first: the C helper materialises flags that are still lazy (not the case inside a carry chain: the previous adcx / adox left none). */
+static void j_adx(const JI *j) {
+    int sz = j->sz, bit = j->t, rb, off;
+    fl_flush(1); fl.nz = 0; fl.pend = 0;
+    a_ldst_u(0, 1, 0, RCPU, (u32) offsetof(CPU, lop));         /* ldrb w0, lop */
+    u32 *exact = a_cbz_fwd(0, 0);
+    a_mov(0, RCPU); j_callabs((void*) jh_cf);
+    jpatch19(exact);
+    if (j->bt == OT_MEM) { j_ea(j, &rb, &off); m_ld(sz, 0, 0, 1, rb, off); } else g_ld(1, j->br, sz, 0);
+    g_ld(2, j->ar, sz, 0);
+    c_ld(3, OFF_RFL);
+    a_bfm(1, 0, 4, 3, bit, bit);                               /* x4 = the carry flag */
+    a_addsubi_s(0, 1, 31, 4, 1, 0);                            /* cmp w4, #1: host C = x4 */
+    E((sz == 8 ? 0xBA000000u : 0x3A000000u) | 1u << 16 | 2u << 5 | 0u);   /* adcs x0, x2, x1 */
+    a_cset(4, 2);                                              /* cset x4, hs */
+    g_st(0, j->ar, sz, 0);
+    a_bfi(3, 4, bit, 1);
+    c_st(3, OFF_RFL);
+}
+
 /* ---- PCMP{E,I}STR{I,M}.  JI: t = opcode 60..63, ar = first operand, br / bt = second, imm = imm8, sz = 8 with REX.W / VEX.W, hq = VEX.
  * v0 = a, v1 = b, v2 / v3 = all ones in the lanes past the length of a / b, v4 = IntRes. */
 static void j_strlen_mask(int vd, int vsrc, int esz) {         /* implicit length: everything from the first zero element on */
