@@ -201,6 +201,18 @@ static long core_umount(const char *tgt) {
     if (best >= 0 && sqm_on(fh)) sqm_umounted(gc, fh, sqh ? &sqi : NULL); /* a squashfs / tmpfs mount (or a bind of one): its loop device and directory go with the last user (loopdev.inc.h) */
     return best >= 0 ? 0 : -EINVAL;                  /* not a mount point (or the rootfs itself) */
 }
+/* rmdir of a mount point is EBUSY, as in the kernel.  Without this it removed the host directory behind a tmpfs / ramfs mount while the bind stayed in the table:
+ * systemd does rmdir() on a unit's credential directory and relies on the refusal (exec-credential.c). */
+static long core_rmdir_busy(long dirfd, const char *p) {
+    if (!core_on || !p) return 0;
+    char h[PEMU_HP], g[PATH_MAX];
+    if (core_path(dirfd, p, 0, h, sizeof h, g) != 0) return 0;          /* errors and raw binds: the normal path answers */
+    long e = 0;
+    core_lock();
+    for (int i = 1; i < core_nb && !e; i++) if (!core_b[i].off && !strcmp(core_b[i].g, g)) e = -EBUSY;
+    core_unlock();
+    return e;
+}
 /* fanotify_mark(fd, flags, mask, dirfd, path): the path is a guest path */
 static long core_fanotify_mark(long nr, long fd, long flags, long mask, long dirfd, const char *p) {
     char host[PEMU_HP]; int tfd;

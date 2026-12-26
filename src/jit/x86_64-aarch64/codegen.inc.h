@@ -1328,7 +1328,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         fl_flush(j->lvb);
         u64 pk = (u64) j->t | (u64) j->sz2 << 8 | (u64) j->rex << 16 | (u64) j->seg << 24 | (u64) j->hoff << 32 | (u64) j->imm << 40;
         u32 *fxs[32]; int nfx = 0, fxd = 0; u32 *fxj = NULL;
-        if (j->fx) { nfx = j->fx >= 7 ? j_x87_arith(j, fxs) : j_fx87(j, fxs); fxj = a_b_fwd(); fxd = 1; for (int q = 0; q < nfx; q++) jpatch19(fxs[q]); }     /* inline; the helper below takes the cases that are not plain */
+        if (j->fx) { nfx = j->fx >= 11 ? j_x87_mem(j, fxs) : j->fx >= 7 ? j_x87_arith(j, fxs) : j_fx87(j, fxs); fxj = a_b_fwd(); fxd = 1; for (int q = 0; q < nfx; q++) jpatch19(fxs[q]); }     /* inline; the helper below takes the cases that are not plain */
         a_mov(0, RCPU); a_movi(1, j->ip); a_movi(2, pk);
         if (j->hq) { a_movi(3, j->ip); c_st(3, OFF_RIP); j_pin_spill(); j_callraw((void*) jh_hci); j_pin_fill(); }
         else j_callabs((void*) jh_hci);

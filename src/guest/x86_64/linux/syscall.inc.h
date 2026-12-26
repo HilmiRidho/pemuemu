@@ -185,9 +185,9 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     case 316: RET(call2at(HOP_renameat2, (long) a0, p1, 0, (long) a2, (const char*) a3, 0, (long) a4));
     case 83:  { long mr = core_callat(HOP_mkdirat, AT_FDCWD, p0, 0, (long) a1, 0, 0, 0); if (mr == 0 && cg_on) cg_after_mkdir(AT_FDCWD, p0); RET(mr); }        /* cgroupfs.inc.h */
     case 258: { long mr = core_callat(HOP_mkdirat, (long) a0, p1, 0, (long) a2, 0, 0, 0); if (mr == 0 && cg_on) cg_after_mkdir((long) a0, p1); RET(mr); }
-    case 84:  { if (cg_on) { long pr = cg_pre_rmdir(AT_FDCWD, p0); if (pr < 0) RET(pr); } RET(core_callat(HOP_unlinkat, AT_FDCWD, p0, 0, AT_REMOVEDIR, 0, 0, 0)); }
+    case 84:  { long br = core_rmdir_busy(AT_FDCWD, p0); if (br < 0) RET(br); if (cg_on) { long pr = cg_pre_rmdir(AT_FDCWD, p0); if (pr < 0) RET(pr); } RET(core_callat(HOP_unlinkat, AT_FDCWD, p0, 0, AT_REMOVEDIR, 0, 0, 0)); }
     case 87:  RET(core_callat(HOP_unlinkat, AT_FDCWD, p0, 0, 0, 0, 0, 0));
-    case 263: { if (cg_on && (a2 & AT_REMOVEDIR)) { long pr = cg_pre_rmdir((long) a0, p1); if (pr < 0) RET(pr); } RET(core_callat(HOP_unlinkat, (long) a0, p1, 0, (long) a2, 0, 0, 0)); }
+    case 263: { if (a2 & AT_REMOVEDIR) { long br = core_rmdir_busy((long) a0, p1); if (br < 0) RET(br); } if (cg_on && (a2 & AT_REMOVEDIR)) { long pr = cg_pre_rmdir((long) a0, p1); if (pr < 0) RET(pr); } RET(core_callat(HOP_unlinkat, (long) a0, p1, 0, (long) a2, 0, 0, 0)); }
     case 86:  RET(call2at(HOP_linkat, AT_FDCWD, p0, 0, AT_FDCWD, p1, 0, 0));
     case 265: RET(call2at(HOP_linkat, (long) a0, p1, !!(a4 & 0x400), (long) a2, (const char*) a3, 0, (long) a4));
     case 88:  RET(core_symlinkat(p0, AT_FDCWD, p1));

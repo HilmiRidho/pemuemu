@@ -1,4 +1,4 @@
-/* tests/guests/jit_x87arith.c - fadd / fmul / fsub / fsubr (D8 and DC / DE register forms, D8 / DC memory forms), fchs and fabs on values around every edge: rounding ties and
+/* tests/guests/jit_x87arith.c - fadd / fmul / fsub / fsubr / fdiv / fdivr (D8 and DC / DE register forms, D8 / DC memory forms), fchs and fabs on values around every edge: rounding ties and
  * sticky bits, cancellation, exact zero, alignment shifts around 63 / 64 / 127 / 128 bits, denormal / pseudo-denormal / unnormal / zero / infinity / NaN operands, overflow, underflow,
  * an empty register, and every precision / rounding control. SPDX-License-Identifier: Apache-2.0
  * Each case prints a hash of (st(0), st(1), the status word without C0 / C2 / C3), so a native run, the interpreter and the JIT can be compared line by line; -DVERBOSE prints the values.
@@ -39,9 +39,10 @@ static u64 rnd(void) { lcg = lcg * 6364136223846793005ULL + 1442695040888963407U
     MF(m32_##OPN##_0, S, u32, "%[m]", [m] "m"(*m)) MF(m32_##OPN##_1, S, u32, "(%[p2])", [p2] "r"(m)) MF(m32_##OPN##_2, S, u32, "8(%[p],%[i],4)", [p] "r"(p), [i] "r"(i)) \
     MF(m64_##OPN##_0, L, u64, "%[m]", [m] "m"(*m)) MF(m64_##OPN##_1, L, u64, "(%[p2])", [p2] "r"(m)) MF(m64_##OPN##_2, L, u64, "8(%[p],%[i],4)", [p] "r"(p), [i] "r"(i))
 /* the AT&T mnemonics of the memory forms are not mixed up like those of the register forms: fsubs = st0 - m32 (D8 /4), fsubrs = m32 - st0 (D8 /5) */
-MFALL(add, "fadds", "faddl") MFALL(mul, "fmuls", "fmull") MFALL(sub, "fsubs", "fsubl") MFALL(subr, "fsubrs", "fsubrl")
+MFALL(div, "fdivs", "fdivl") MFALL(divr, "fdivrs", "fdivrl") MFALL(add, "fadds", "faddl") MFALL(mul, "fmuls", "fmull") MFALL(sub, "fsubs", "fsubl") MFALL(subr, "fsubrs", "fsubrl")
 
 /* D8 C1 fadd st0, st1: C0 + 1;  C8 + 1 fmul;  E0 + 1 fsub (st0 - st1);  E8 + 1 fsubr (st1 - st0) */
+RF(d8_div, "0xF1") RF(d8_divr, "0xF9") RC(dc_divr, "0xF1") RC(dc_div, "0xF9") RP(de_divr, "0xF1") RP(de_div, "0xF9")
 RF(d8_add, "0xC1") RF(d8_mul, "0xC9") RF(d8_sub, "0xE1") RF(d8_subr, "0xE9")
 /* DC C1: st1 = st1 + st0;  DC C9 fmul;  DC E1: st1 = st0 - st1 (fsubr);  DC E9: st1 = st1 - st0 (fsub) */
 RC(dc_add, "0xC1") RC(dc_mul, "0xC9") RC(dc_subr, "0xE1") RC(dc_sub, "0xE9")
@@ -70,6 +71,17 @@ static void u_chs_c1(const u8 *a, const u8 *b, u16 cw, u8 *r0, u8 *r1, u16 *sw) 
     __asm__ volatile("fninit; fldcw %[cw]; fldt %[r1]; fldt %[o]; faddp; fldt %[a]; .byte 0xD9,0xE0; fnstsw %[s]; fstpt %[r0]; fstpt %[r1]; fninit"
         : [s] "=m"(s), [r0] R10(r0), [r1] "+m"(*(u8 (*)[10]) r1) : [cw] "m"(cw), [a] I10(a), [o] I10(o) : CLOB); *sw = s; (void) b; }
 
+/* fld m32 / m64 / m80 and fstp m80, three addressing forms; the value pushed on top of 0, 1 (ST full = overflow) registers */
+#define LS(NAME, INSN, ADDR, FILL) static void NAME(const void *mv, u8 *r0, u8 *r1, u16 *sw) { u16 s; long i = 3; const char *p = (const char *) mv - 8 - 4 * i; (void) p; (void) i; \
+    __asm__ volatile("fninit; " FILL INSN " " ADDR "; fnstsw %[s]; fstpt %[r0]; fstpt %[r1]; fninit" : [s] "=m"(s), [r0] R10(r0), [r1] R10(r1) \
+        : [m] "m"(*(const u8 (*)[10]) mv), [p2] "r"(mv), [p] "r"(p), [i] "r"(i) : CLOB); *sw = s; }
+#define FULL "fld1; fld1; fld1; fld1; fld1; fld1; fld1; fld1; "
+#define LSALL(N, INSN) LS(N##_0, INSN, "%[m]", "") LS(N##_1, INSN, "(%[p2])", "fld1; ") LS(N##_2, INSN, "8(%[p],%[i],4)", FULL)
+LSALL(fld32, "flds") LSALL(fld64, "fldl") LSALL(fld80, "fldt")
+static void fstp80(const u8 *a, u8 *r0, u8 *r1, u16 *sw, int empty) { u16 s; memset(r0, 0, 10);
+    if (empty) __asm__ volatile("fninit; fstpt %[r0]; fnstsw %[s]; fninit" : [s] "=m"(s), [r0] R10(r0) :: CLOB);
+    else __asm__ volatile("fninit; fld1; fldt %[a]; fstpt %[r0]; fnstsw %[s]; fstpt %[r1]; fninit" : [s] "=m"(s), [r0] R10(r0), [r1] R10(r1) : [a] I10(a) : CLOB);
+    *sw = s; }
 static Val vals[256]; static int nv;
 static void add(u16 se, u64 m) { vals[nv].se = se; vals[nv].m = m; vals[nv].x = (u8)((se & 0x7fff) == 0x7fff ? !(m >> 63) : (se & 0x7fff) ? !(m >> 63) : (m >> 63)); nv++; }
 static u32 f32s[64]; static int nf32; static u64 f64s[64]; static int nf64;
@@ -127,11 +139,12 @@ int main(void) {
     nf32 = sizeof F32 / 4; nf64 = sizeof F64 / 8; memcpy(f32s, F32, sizeof F32); memcpy(f64s, F64, sizeof F64);
 
     static const struct { const char *n; Fn f; } rf[] = { { "d8add", d8_add }, { "d8mul", d8_mul }, { "d8sub", d8_sub }, { "d8subr", d8_subr }, { "dcadd", dc_add }, { "dcmul", dc_mul }, { "dcsub", dc_sub },
-        { "dcsubr", dc_subr }, { "deadd", de_add }, { "demul", de_mul }, { "desub", de_sub }, { "desubr", de_subr } };
-    for (int f = 0; f < 12; f++) for (int i = 0; i < nv; i++) for (int j = 0; j < nv; j++) one(rf[f].n, i * 256 + j, rf[f].f, vals[i], vals[j], 0x037f);
+        { "dcsubr", dc_subr }, { "deadd", de_add }, { "demul", de_mul }, { "desub", de_sub }, { "desubr", de_subr },
+        { "d8div", d8_div }, { "d8divr", d8_divr }, { "dcdiv", dc_div }, { "dcdivr", dc_divr }, { "dediv", de_div }, { "dedivr", de_divr } };
+    for (int f = 0; f < 18; f++) for (int i = 0; i < nv; i++) for (int j = 0; j < nv; j++) one(rf[f].n, i * 256 + j, rf[f].f, vals[i], vals[j], 0x037f);
     /* the other precision / rounding controls: the helper's business, but it must still be the helper's answer */
     static const u16 cws[] = { 0x027f, 0x007f, 0x077f, 0x0b7f, 0x0f7f, 0x0b3f, 0x033e + 1, 0x037f };
-    for (int c = 0; c < 8; c++) for (int f = 0; f < 12; f += 1) for (int i = 0; i < nv; i += 1 + c % 3) for (int j = (i + c) % 5; j < nv; j += 7) one(rf[f].n, 0x10000 * (c + 1) + i * 256 + j, rf[f].f, vals[i], vals[j], cws[c]);
+    for (int c = 0; c < 8; c++) for (int f = 0; f < 18; f += 1) for (int i = 0; i < nv; i += 1 + c % 3) for (int j = (i + c) % 5; j < nv; j += 7) one(rf[f].n, 0x10000 * (c + 1) + i * 256 + j, rf[f].f, vals[i], vals[j], cws[c]);
     /* i != 1 */
     for (int i = 0; i < nv; i += 2) for (int j = 0; j < nv; j += 3) { one("d8add2", i * 256 + j, d8_add_i2, vals[i], vals[j], 0x037f); one("dcmul7", i * 256 + j, dc_mul_i7, vals[i], vals[j], 0x037f); one("desub3", i * 256 + j, de_sub_i3, vals[i], vals[j], 0x037f); }
     /* an empty second register */
@@ -145,10 +158,20 @@ int main(void) {
     static const struct { const char *n; Mn f; int dbl; } mfn[] = { { "m32add0", m32_add_0, 0 }, { "m32add1", m32_add_1, 0 }, { "m32add2", m32_add_2, 0 }, { "m32mul0", m32_mul_0, 0 }, { "m32mul1", m32_mul_1, 0 }, { "m32mul2", m32_mul_2, 0 },
         { "m32sub0", m32_sub_0, 0 }, { "m32sub1", m32_sub_1, 0 }, { "m32sub2", m32_sub_2, 0 }, { "m32subr0", m32_subr_0, 0 }, { "m32subr1", m32_subr_1, 0 }, { "m32subr2", m32_subr_2, 0 },
         { "m64add0", m64_add_0, 1 }, { "m64add1", m64_add_1, 1 }, { "m64add2", m64_add_2, 1 }, { "m64mul0", m64_mul_0, 1 }, { "m64mul1", m64_mul_1, 1 }, { "m64mul2", m64_mul_2, 1 },
-        { "m64sub0", m64_sub_0, 1 }, { "m64sub1", m64_sub_1, 1 }, { "m64sub2", m64_sub_2, 1 }, { "m64subr0", m64_subr_0, 1 }, { "m64subr1", m64_subr_1, 1 }, { "m64subr2", m64_subr_2, 1 } };
-    for (int f = 0; f < 24; f++) { int n = mfn[f].dbl ? nf64 : nf32;
+        { "m64sub0", m64_sub_0, 1 }, { "m64sub1", m64_sub_1, 1 }, { "m64sub2", m64_sub_2, 1 }, { "m64subr0", m64_subr_0, 1 }, { "m64subr1", m64_subr_1, 1 }, { "m64subr2", m64_subr_2, 1 },
+        { "m32div0", m32_div_0, 0 }, { "m32div1", m32_div_1, 0 }, { "m32div2", m32_div_2, 0 }, { "m32divr0", m32_divr_0, 0 }, { "m32divr1", m32_divr_1, 0 }, { "m32divr2", m32_divr_2, 0 },
+        { "m64div0", m64_div_0, 1 }, { "m64div1", m64_div_1, 1 }, { "m64div2", m64_div_2, 1 }, { "m64divr0", m64_divr_0, 1 }, { "m64divr1", m64_divr_1, 1 }, { "m64divr2", m64_divr_2, 1 } };
+    for (int f = 0; f < 36; f++) { int n = mfn[f].dbl ? nf64 : nf32;
         for (int i = 0; i < nv; i += (f % 3 == 0) ? 1 : 2) for (int j = 0; j < n; j++) { u64 w = mfn[f].dbl ? f64s[j] : f32s[j]; onem(mfn[f].n, i * 256 + j, mfn[f].f, vals[i], &w, 0x037f); } }
-    for (int f = 0; f < 24; f += 3) { int n = mfn[f].dbl ? nf64 : nf32;
+    for (int f = 0; f < 36; f += 3) { int n = mfn[f].dbl ? nf64 : nf32;
         for (int c = 0; c < 7; c++) for (int i = c; i < nv; i += 9) for (int j = 0; j < n; j += 2) { u64 w = mfn[f].dbl ? f64s[j] : f32s[j]; onem(mfn[f].n, 0x10000 * (c + 1) + i * 256 + j, mfn[f].f, vals[i], &w, cws[c]); } }
+    static const struct { const char *n; void (*f)(const void *, u8 *, u8 *, u16 *); int sz; } ls[] = { { "fld32a", fld32_0, 4 }, { "fld32b", fld32_1, 4 }, { "fld32c", fld32_2, 4 },
+        { "fld64a", fld64_0, 8 }, { "fld64b", fld64_1, 8 }, { "fld64c", fld64_2, 8 }, { "fld80a", fld80_0, 10 }, { "fld80b", fld80_1, 10 }, { "fld80c", fld80_2, 10 } };
+    for (int f = 0; f < 9; f++) { int n = ls[f].sz == 4 ? nf32 : ls[f].sz == 8 ? nf64 : nv;
+        for (int i = 0; i < n; i++) { u8 m[10] = {0}, r0[10] = {0}, r1[10] = {0}; u16 sw = 0; g_x = 0;
+            if (ls[f].sz == 4) memcpy(m, &f32s[i], 4); else if (ls[f].sz == 8) memcpy(m, &f64s[i], 8); else { pk(m, vals[i]); g_x = vals[i].x; }
+            ls[f].f(m, r0, r1, &sw); sw &= 0x3a7f; u64 h = 1469598103934665603ULL; h = fnv(h, r0, 10); h = fnv(h, r1, 10); h = fnv(h, &sw, 2); emit(ls[f].n, i, h, r0, r1, sw); } }
+    for (int i = 0; i <= nv; i++) { u8 pa[10] = {0}, r0[10] = {0}, r1[10] = {0}; u16 sw = 0; g_x = 0; if (i < nv) { pk(pa, vals[i]); g_x = vals[i].x; }
+        fstp80(pa, r0, r1, &sw, i == nv); sw &= 0x3a7f; u64 h = 1469598103934665603ULL; h = fnv(h, r0, 10); h = fnv(h, r1, 10); h = fnv(h, &sw, 2); emit("fstp80", i, h, r0, r1, sw); }
     return 0;
 }

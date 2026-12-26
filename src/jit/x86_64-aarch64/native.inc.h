@@ -1,4 +1,4 @@
-/* src/jit/x86_64-aarch64/native.inc.h - AES, PCLMULQDQ, SHA, PCMPxSTRx and x87 add / sub / mul as AArch64 code instead of a C helper call. SPDX-License-Identifier: Apache-2.0
+/* src/jit/x86_64-aarch64/native.inc.h - AES, PCLMULQDQ, SHA, PCMPxSTRx and x87 add / sub / mul / div as AArch64 code instead of a C helper call. SPDX-License-Identifier: Apache-2.0
  * Included by codegen.inc.h. Vector scratch: v0-v7 only (v8-v15 are callee-saved and jenter does not save them).
  * The semantics are those of the interpreter (crypto.inc.h, ssse3_sse4.inc.h, x87.inc.h); tests/integration/jit_a64.sh compares both with the x86 CPU. */
 
@@ -207,9 +207,9 @@ static void j_pcmpstr(const JI *j) {
     fl.kind = LZ_SUB; fl.sz = 8; fl.nz = 1; fl.pend = 0; fl.fz = 0;
 }
 
-/* ---- x87 FADD / FSUB(R) / FMUL with precision control 64 bits and rounding to nearest (fcw of Linux), normal operands and result.
+/* ---- x87 FADD / FSUB(R) / FMUL / FDIV(R) with precision control 64 bits and rounding to nearest (fcw of Linux), normal operands and result.
  * The same exact integer arithmetic as x_fast(), so C1 and PE come out as there. Everything else - another fcw, a pending exception, an empty register, zero, denormal,
- * infinity, NaN, exact zero result, overflow, underflow - branches to the caller's helper call before anything was changed. Divide and square root stay there too.
+ * infinity, NaN, exact zero result, overflow, underflow - branches to the caller's helper call before anything was changed. FDIV(R) is inline too; square root stays there.
  * JI.fx = 7: register form (j->imm = modrm byte, j->t2 = opcode), 8: memory form m32 / m64; FCHS / FABS are fx 9 / 10. */
 #define X_BAD(x) (sl[n_sl++] = (x))
 static int n_sl;
@@ -241,6 +241,72 @@ static void j_x87_pop(void) {
     a_movi(16, 1); a_shv(0, 0, 16, 16, 2); a_log(0, 0, 1, 3, 3, 16); a_ldst_u(0, 0, 3, RCPU, OFF_FTW);
     a_addi(0, 2, 2, 1, 0); a_andmask(2, 2, 3); a_ldst_u(2, 0, 2, RCPU, OFF_TOP);
 }
+/* One 32-bit digit of the 128 / 64 bit division (Knuth D with a normalized divisor): x0 = the running remainder (< x2), un = the next 32 bits of the dividend,
+ * x2 = divisor, x3 / x10 = its high / low half.  q = the digit, x0 = the new remainder; x12, x16, x17 are scratch.  The estimate is at most 2 too large. */
+static void x_digit(int q, int un) {
+    a_div(1, 0, q, 0, 3); E(0x9B008000u | 3u << 16 | 0u << 10 | (u32) q << 5 | 16u);      /* udiv q; msub x16 = x0 - q * x3 (rhat) */
+    u32 *done[4]; int nd = 0;
+    for (int t = 0; t < 2; t++) {
+        x_lsr(17, q, 32); u32 *fix = a_cbz_fwd(1, 17);             /* q >= 2^32 */
+        E(0x9B007C00u | 10u << 16 | (u32) q << 5 | 17u);           /* mul x17, q, x10 */
+        a_logsh(1, 12, un, 16, 0, 32); a_addsub(1, 1, 1, 31, 17, 12); done[nd++] = a_bcond_fwd(9);   /* b.ls */
+        jpatch19(fix);
+        a_addi(1, q, q, 1, 0); a_addsub(1, 0, 0, 16, 16, 3);
+        x_lsr(17, 16, 32); done[nd++] = a_cbz_fwd(1, 17);          /* rhat >= 2^32: the test cannot fail any more */
+    }
+    for (int t = 0; t < nd; t++) jpatch19(done[t]);
+    a_logsh(1, 17, un, 0, 0, 32); E(0x9B008000u | 2u << 16 | 17u << 10 | (u32) q << 5 | 0u);      /* x0 = (x0 : un) - q * x2, modulo 2^64 */
+}
+/* m32 / m64 in x2 -> x2 = 64-bit significand, x3 = sign << 15 | exponent; anything but a normal number leaves */
+static void j_x87_fmem(int dbl, u32 **sl) {
+    int fb = dbl ? 52 : 23, eb = dbl ? 11 : 8;
+    a_bfm(1, 0, 16, 2, fb, fb + eb - 1);                   /* ubfx x16, x2, #fraction bits, #exponent bits */
+    a_addi(1, 16, 16, 1, 0); a_movi(4, (1u << eb) - 3); a_addsub(1, 1, 1, 31, 16, 4); X_BAD(a_bcond_fwd(8));       /* zero, denormal, inf, NaN */
+    a_addi(0, 16, 16, 1, 0);                               /* biased exponent again */
+    a_movi(4, 16383 - (dbl ? 1023 : 127)); a_addsub(1, 0, 0, 16, 16, 4);
+    x_lsr(3, 2, fb + eb); a_logsh(1, 3, 16, 3, 0, 15);     /* x3 = sign << 15 | exponent */
+    x_lsl(2, 2, 63 - fb); if (!a_logimm(1, 1, 2, 2, 1ULL << 63)) jpers_bad = 1;
+}
+/* the value x11 = significand, x9 = sign << 15 | exponent -> the st slot of x17 */
+static void j_x87_put(void) {
+    if (!X87_NATIVE) {
+        x_lsl(10, 11, 49);
+        x_lsl(12, 11, 1); x_lsr(12, 12, 16); a_logsh(1, 12, 12, 9, 0, 48);
+        a_stp(10, 12, 17, 0);
+    } else a_stp(11, 9, 17, 0);
+}
+/* FLD m32 / m64 / m80 (JI.fx 11 / 12 / 13) and FSTP m80 (14).  Plain cases only, like the arithmetic: a normal number, no pending exception, room on the stack (fld) or a value
+ * in st(0) (fstp).  The guest memory access comes before any change of the x87 state, so a fault leaves it as it was. */
+static int j_x87_mem(const JI *j, u32 **sl) {
+    n_sl = 0;
+    int k = j->fx, rb, off;
+    a_ldst_u(1, 1, 0, RCPU, OFF_FSW); a_ldst_u(1, 1, 1, RCPU, OFF_FCW);
+    a_log(0, 0, 1, 2, 0, 1); a_andmask(2, 2, 6); X_BAD(a_cbz_fwd(1, 2));                     /* an unmasked exception is pending */
+    j_ea(j, &rb, &off);
+    a_addi(off < 0, 5, rb, (u32)(off < 0 ? -off : off), 0);                                  /* x5 = the address */
+    if (k == 14) {
+        j_x87_slot(0, sl); j_x87_unpack(2, 3, sl);
+        m_st(8, 2, 5, 0); m_st(2, 3, 5, 8);
+    } else {
+        if (k == 13) {
+            m_ld(8, 0, 0, 2, 5, 0); m_ld(2, 0, 0, 3, 5, 8);
+            if (!a_logimm(1, 3, 31, 2, 1ULL << 63)) jpers_bad = 1;
+            X_BAD(a_bcond_fwd(0));                                                           /* no integer bit: zero, denormal, unnormal */
+            a_andmask(16, 3, 15); a_addi(1, 16, 16, 1, 0); a_movi(4, 0x7ffd); a_addsub(1, 1, 1, 31, 16, 4); X_BAD(a_bcond_fwd(8));     /* e == 0 or 0x7fff */
+        } else { m_ld(k == 12 ? 8 : 4, 0, 0, 2, 5, 0); j_x87_fmem(k == 12, sl); }
+        a_mov(11, 2); a_mov(9, 3);
+        a_ldst_u(2, 1, 4, RCPU, OFF_TOP); a_addi(1, 4, 4, 1, 0); a_andmask(4, 4, 3);         /* x4 = the new top */
+        a_ldst_u(0, 1, 3, RCPU, OFF_FTW); a_shv(0, 1, 17, 3, 4); a_andmask(17, 17, 1); X_BAD(a_cbz_fwd(1, 17));     /* that register is in use: overflow */
+        a_movi(17, OFF_ST); a_addsub(1, 0, 0, 17, RCPU, 17); a_addsh(17, 17, 4, 4);
+        j_x87_put();
+        a_movi(16, 1); a_shv(0, 0, 16, 16, 4); a_log(0, 1, 0, 3, 3, 16); a_ldst_u(0, 0, 3, RCPU, OFF_FTW);
+        a_ldst_u(2, 0, 4, RCPU, OFF_TOP);
+    }
+    if (!a_logimm(0, 0, 0, 0, 0xfffffdffu)) jpers_bad = 1;                                   /* C1 = 0 */
+    a_ldst_u(1, 0, 0, RCPU, OFF_FSW);
+    if (k == 14) j_x87_pop();
+    return n_sl;
+}
 /* returns the number of forward branches in sl[] (patch with jpatch19) */
 static int j_x87_arith(const JI *j, u32 **sl) {
     n_sl = 0;
@@ -259,24 +325,18 @@ static int j_x87_arith(const JI *j, u32 **sl) {
     }
     a_andmask(2, 1, 12); a_bfm(0, 0, 2, 2, 8, 31); a_movi(16, 3); a_addsub(0, 1, 1, 31, 2, 16); X_BAD(a_bcond_fwd(1));          /* (fcw >> 8) & 15 == 3: PC 64, RC nearest */
     /* operands: A in (x0, x1), B in (x2, x3); for a reversed subtraction they swap below */
-    int dst = 0, k = r, pop = 0;                               /* k: 0 add, 1 mul, 4 A - B, 5 B - A */
+    int dst = 0, k = r, pop = 0;                               /* k: 0 add, 1 mul, 4 A - B, 5 B - A, 6 A / B, 7 B / A */
     if (!mem && op != 0xD8) { dst = i; pop = op == 0xDE; if (r >= 4) k = r ^ 1; }
     if (mem) {
         int rb, off, dbl = op == 0xDC;
         j_ea(j, &rb, &off); m_ld(dbl ? 8 : 4, 0, 0, 2, rb, off);
-        int fb = dbl ? 52 : 23, eb = dbl ? 11 : 8;
-        a_bfm(1, 0, 16, 2, fb, fb + eb - 1);                   /* ubfx x16, x2, #fraction bits, #exponent bits */
-        a_addi(1, 16, 16, 1, 0); a_movi(4, (1u << eb) - 3); a_addsub(1, 1, 1, 31, 16, 4); X_BAD(a_bcond_fwd(8));       /* zero, denormal, inf, NaN */
-        a_addi(0, 16, 16, 1, 0);                               /* biased exponent again */
-        a_movi(4, 16383 - (dbl ? 1023 : 127)); a_addsub(1, 0, 0, 16, 16, 4);
-        x_lsr(3, 2, fb + eb); a_logsh(1, 3, 16, 3, 0, 15);     /* x3 = sign << 15 | exponent */
-        x_lsl(2, 2, 63 - fb); if (!a_logimm(1, 1, 2, 2, 1ULL << 63)) jpers_bad = 1;
+        j_x87_fmem(dbl, sl);
         j_x87_slot(0, sl); j_x87_unpack(0, 1, sl);
     } else {
         j_x87_slot(dst ? dst : 0, sl); j_x87_unpack(0, 1, sl);                               /* A = the destination */
         j_x87_slot(dst ? 0 : i, sl); j_x87_unpack(2, 3, sl);                                 /* B */
     }
-    if (k == 5) { a_mov(16, 0); a_mov(0, 2); a_mov(2, 16); a_mov(16, 1); a_mov(1, 3); a_mov(3, 16); k = 4; }
+    if (k == 5 || k == 7) { a_mov(16, 0); a_mov(0, 2); a_mov(2, 16); a_mov(16, 1); a_mov(1, 3); a_mov(3, 16); k--; }
     if (k == 4) { if (!a_logimm(1, 2, 3, 3, 1ULL << 15)) jpers_bad = 1; k = 0; }
     a_andmask(9, 1, 15); a_andmask(10, 3, 15);                 /* biased exponents */
     /* result: x11 = significand (bit 63 set), x12 = the bits below it (with sticky), x9 = biased exponent, x1 bit 15 = sign */
@@ -289,6 +349,21 @@ static int j_x87_arith(const JI *j, u32 **sl) {
         u32 *norm = a_cbz_fwd(1, 4);
         x_extr(11, 11, 12, 63); x_lsl(12, 12, 1);
         jpatch19(norm);
+    } else if (k == 6) {                                       /* both significands have bit 63 set, so zero divisors never get here */
+        a_log(1, 2, 0, 1, 1, 3);                               /* sign = sa ^ sb */
+        a_addsub(1, 1, 1, 31, 0, 2); a_cset(4, 3);             /* x4 = (ma < mb) */
+        a_addsub(1, 1, 0, 9, 9, 10); a_movi(16, 16383); a_addsub(1, 0, 0, 9, 9, 16); a_addsub(1, 1, 0, 9, 9, 4);
+        /* dividend (x0 : x12) = ma << 64 if ma < mb, else ma << 63: the quotient then has its bit 63 set */
+        a_movi(12, 0); u32 *wide = a_cbz_fwd(1, 4);
+        x_lsl(12, 0, 63); x_lsr(0, 0, 1);
+        jpatch19(wide);
+        x_lsr(3, 2, 32); a_andmask(10, 2, 32); x_lsr(4, 12, 32); a_andmask(5, 12, 32);
+        x_digit(11, 4); x_digit(4, 5);
+        a_logsh(1, 11, 4, 11, 0, 32);                          /* x11 = quotient */
+        /* the remainder as the bits below the quotient: above, below or no half (an exact half cannot happen) */
+        a_addsub(1, 1, 0, 16, 2, 0); a_addsub(1, 1, 1, 31, 0, 16); a_cset(4, 8);
+        a_addsub(1, 1, 1, 31, 0, 31); a_cset(12, 1);
+        a_logsh(1, 12, 12, 4, 0, 63); a_logsh(1, 12, 12, 4, 0, 62);
     } else {
         /* make |A| >= |B| */
         a_addsub(1, 1, 1, 31, 9, 10); u32 *ordered1 = a_bcond_fwd(8); u32 *swap1 = a_bcond_fwd(3);
@@ -351,11 +426,7 @@ static int j_x87_arith(const JI *j, u32 **sl) {
     /* committed */
     x_lsr(16, 1, 15); a_andmask(16, 16, 1); a_logsh(1, 9, 9, 16, 0, 15);                     /* x9 = sign << 15 | exponent */
     j_x87_slot(dst, NULL);
-    if (!X87_NATIVE) {
-        x_lsl(10, 11, 49);
-        x_lsl(12, 11, 1); x_lsr(12, 12, 16); a_logsh(1, 12, 12, 9, 0, 48);
-        a_stp(10, 12, 17, 0);
-    } else a_stp(11, 9, 17, 0);
+    j_x87_put();
     a_ldst_u(1, 1, 0, RCPU, OFF_FSW);
     if (!a_logimm(0, 0, 0, 0, 0xfffffdffu)) jpers_bad = 1;
     a_logsh(1, 0, 0, 4, 0, 9); a_logsh(1, 0, 0, 5, 0, 5);

@@ -221,6 +221,9 @@ static void xpush(CPU*c, long double v) {
     if ((c->ftw >> nt) & 1) { x_exc(c, X_SF); c->fsw |= X_C1; v = x_indef(); }          /* stack overflow: the register is not empty */
     c->top = nt; c->st[nt] = v; c->ftw |= (u8)(1u << nt);
 }
+/* fld m32 / m64 onto a full stack: the CPU reports the stack fault only, not the denormal operand. x_full_de() before the conversion, x_keep_de() after it. */
+static u16 x_full_de(const CPU*c) { return (c->ftw >> ((c->top - 1) & 7)) & 1 ? (u16)((c->fsw & X_DE) | 1) : 0; }
+static void x_keep_de(CPU*c, u16 was) { if (was) c->fsw = (u16)((c->fsw & ~X_DE) | (was & X_DE)); }
 static void xpop(CPU*c) {
     if (!((c->ftw >> c->top) & 1)) { x_exc(c, X_SF); c->fsw &= ~X_C1; }                 /* stack underflow */
     c->ftw &= (u8) ~(1u << c->top); c->top = (c->top + 1) & 7;
@@ -756,13 +759,14 @@ static int x87m(CPU*c, u8 op, const M*pm) {
             if (op == 0xD8 || op == 0xDC) {
                 if (msn) { u8 o80[10]; ld_to80(v, o80); *(u64u*) o80 &= ~0x4000000000000000ULL; v = ld_from80(o80); }
                 if ((mnan || isnan(SR(0))) && r != 2 && r != 3) c->fsw = (u16)((c->fsw & ~X_DE) | de0);
+                if (r == 7 && SR(0) == 0 && v != 0 && !isinf(v)) c->fsw = (u16)((c->fsw & ~X_DE) | de0);        /* FDIVR by zero: ZE only, not the denormal operand too */
             }
             if (r == 2 || r == 3) { x_cc(c, SR(0), v, 1); if (x_end(c, o)) return 0; if (r == 3) xpop(c); }
             else { long double q = xop(c, r, SR(0), v); if (x_end(c, o)) return 0; ST(0) = q; }
             return 0; }
         case 0xD9:
             switch (r) {
-            case 0: { float f; memcpy(&f, (void*) ea, 4); xpush(c, x_from_f(c, f)); return 0; }
+            case 0: { float f; memcpy(&f, (void*) ea, 4); u16 de0 = x_full_de(c); long double v = x_from_f(c, f); x_keep_de(c, de0); xpush(c, v); return 0; }
             case 2: case 3: { u16 o = x_begin(c); float f = x_to_f(c, SR(0)); if (x_endm(c, o, X_IE | X_OE | X_UE)) return 0; memcpy((void*) ea, &f, 4); if (r == 3) xpop(c); return 0; }
             case 4: c->fcw = (u16) mrd(ea, 2); c->fsw = (u16)(mrd(ea + 4, 2) & 0x477f); c->top = (int)((mrd(ea + 4, 2) >> 11) & 7); x_settag(c, (u16) mrd(ea + 8, 2)); return 0;
             case 5: c->fcw = (u16) mrd(ea, 2); return 0;
@@ -772,7 +776,7 @@ static int x87m(CPU*c, u8 op, const M*pm) {
             return -1;
         case 0xDD:
             switch (r) {
-            case 0: { double d; memcpy(&d, (void*) ea, 8); xpush(c, x_from_d(c, d)); return 0; }
+            case 0: { double d; memcpy(&d, (void*) ea, 8); u16 de0 = x_full_de(c); long double v = x_from_d(c, d); x_keep_de(c, de0); xpush(c, v); return 0; }
             case 2: case 3: { u16 o = x_begin(c); double d = x_to_d(c, SR(0)); if (x_endm(c, o, X_IE | X_OE | X_UE)) return 0; memcpy((void*) ea, &d, 8); if (r == 3) xpop(c); return 0; }
             case 7: mwr(ea, x_sw(c), 2); return 0;
             case 1: { u16 o = x_begin(c); u64 val = x_toint(c, SR(0), 8, 1); if (x_endm(c, o, X_IE)) return 0; mwr(ea, val, 8); xpop(c); return 0; }                     /* fisttp m64int (SSE3) */

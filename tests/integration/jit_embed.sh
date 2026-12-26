@@ -89,7 +89,8 @@ else echo "jit_embed: cvttss2si / cvttsd2si no longer fall back: ok"; fi
 PEMU_JIT_OPT=262143 PEMU_JIT_STATS=1 timeout 300 "$T/core_embed" "$T/g_fcw" > "$T/jit-fcw-off" 2> "$T/stats-fcw-off" || true
 if ! diff -q "$T/jit-fcw" "$T/jit-fcw-off" > /dev/null; then echo "jit_embed: fcw output differs with the translation switched off: FAILED"; rc=1; fi
 d9on=$(grep 'run through a C helper' "$T/stats-fcw" | sed -n 's/.*\[p0 c3 d9\] x\([0-9]*\).*/\1/p'); d9off=$(grep 'run through a C helper' "$T/stats-fcw-off" | sed -n 's/.*\[p0 c3 d9\] x\([0-9]*\).*/\1/p')
-if [ -z "$d9on" ] || [ -z "$d9off" ]; then echo "jit_embed: no helper statistics for the fcw guest: FAILED"; rc=1
+d9on=${d9on:-0}     # no D9 helper call at all is fine: fld m32 is inline too
+if [ -z "$d9off" ]; then echo "jit_embed: no helper statistics for the fcw guest: FAILED"; rc=1
 elif [ "$d9off" -lt $((d9on + 500)) ]; then echo "jit_embed: fldcw / fnstcw still run through the helper ($d9on with, $d9off without the translation): FAILED"; rc=1
 else echo "jit_embed: fldcw / fnstcw are translated (D9 helper calls $d9off -> $d9on): ok"; fi
 # fld st(i) / fxch / fld1 / fldz (D9) and fst / fstp st(i) (DD) with the option (262144) off all run through the helper: with it on, the helper must see only the stack faults
