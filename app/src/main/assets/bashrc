@@ -47,7 +47,7 @@ virgl() {
   fi
 }
 
-# pulse: starts the PulseAudio server (sound of guests through OpenSL ES), `pulse stop` stops it (it also stops with the app). It listens on 127.0.0.1:4713 only.
+# pulse: starts the PulseAudio server (sound of guests through OpenSL ES), `pulse stop` stops it (it also stops with the app). It listens on a Unix socket only ($PEMU_PULSE_DIR/sock/native), no TCP port.
 # Start it before `pemu login`; the guest then gets PULSE_SERVER (see pemu below).
 _pulse_running() {
   local _p
@@ -58,7 +58,7 @@ pulse() {
   local _d=$PEMU_PULSE_DIR _p
   if [ "$1" = stop ]; then
     _pulse_running && kill "$(cat "$_d/pid")" 2>/dev/null
-    rm -f "$_d/pid"
+    rm -f "$_d/pid" "$_d/sock/native"
     return 0
   fi
   [ -f "$PEMU_PULSE_BIN" ] && [ -d "$_d/modules" ] || { echo "pulse: this APK was built without PulseAudio" >&2; return 1; }
@@ -66,9 +66,12 @@ pulse() {
     echo "pulse: already running"
     return 0
   fi
+  # the socket's directory holds nothing else: the whole of it is shared with the guest, so a restarted server is seen by a running login
+  mkdir -p "$_d/sock"
+  rm -f "$_d/sock/native"
   ( HOME="$_d" PULSE_RUNTIME_PATH="$_d/run" PULSE_STATE_PATH="$_d/state" LD_LIBRARY_PATH="$_d/lib:$_d/modules" \
     "$PEMU_PULSE_BIN" -n --daemonize=no --use-pid-file=no --exit-idle-time=-1 --disable-shm=true --dl-search-path="$_d/modules" \
-      -L module-sles-sink -L "module-native-protocol-tcp listen=127.0.0.1 port=4713 auth-ip-acl=127.0.0.1 auth-anonymous=1" \
+      -L module-sles-sink -L "module-native-protocol-unix socket=$_d/sock/native auth-anonymous=1" \
       > "$_d/log" 2>&1 < /dev/null &
     _p=$!
     echo "$_p" > "$_d/pid"
@@ -79,9 +82,10 @@ pulse() {
       if kill "$_p"; then sleep 1; kill -9 "$_p"; fi
       [ "$(cat "$_d/pid")" = "$_p" ] && rm -f "$_d/pid"
     ) > /dev/null 2>&1 < /dev/null & )
-  sleep 1
-  if _pulse_running; then
-    echo "pulse: running on 127.0.0.1:4713"
+  local _i=0
+  while [ ! -S "$_d/sock/native" ] && [ "$_i" -lt 50 ]; do sleep 0.1; _i=$((_i + 1)); done
+  if _pulse_running && [ -S "$_d/sock/native" ]; then
+    echo "pulse: running on $_d/sock/native"
   else
     rm -f "$_d/pid"
     echo "pulse: did not start, see $_d/log" >&2
@@ -90,7 +94,7 @@ pulse() {
 }
 
 # pemu login NAME ...: the X server's socket directory appears as /tmp/.X11-unix and DISPLAY=:0 is set (start the X server with: x11).
-# When PulseAudio runs (pulse), PULSE_SERVER=tcp:127.0.0.1:4713 is set.
+# When PulseAudio runs (pulse), its socket directory appears as /tmp/.pulse-server and PULSE_SERVER=unix:/tmp/.pulse-server/native is set.
 # When the virgl server runs (virgl), its socket appears as /tmp/.virgl_test and Mesa uses it (GALLIUM_DRIVER=virpipe); later -e options win.
 pemu() {
   if [ "$1" = login ] && [ -n "$2" ] && [ "${2#-}" = "$2" ] && [ -d "$PEMU_X11_DIR/.X11-unix" ]; then
@@ -100,7 +104,7 @@ pemu() {
       _o+=(-b "$PEMU_VIRGL_DIR/.virgl_test:/tmp/.virgl_test" -e GALLIUM_DRIVER=virpipe -e MESA_GL_VERSION_OVERRIDE=4.0)
     fi
     if _pulse_running; then
-      _o+=(-e PULSE_SERVER=tcp:127.0.0.1:4713)
+      _o+=(-b "$PEMU_PULSE_DIR/sock:/tmp/.pulse-server" -e PULSE_SERVER=unix:/tmp/.pulse-server/native)
     fi
     "$PEMU_BIN" login "$_pn" "${_o[@]}" "$@"
   else

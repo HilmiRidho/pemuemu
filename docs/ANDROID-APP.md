@@ -32,7 +32,7 @@ The APK is signed with the public debug key `app/pemuemu.keystore`; replace it f
     apt install pulseaudio-utils && pactl info    # in the guest
 
 - The server also stops when the terminal session ends (Exit, `exit`) or the app dies.
-- `PULSE_SERVER=tcp:127.0.0.1:4713` is set in the guest automatically. Playback only.
-- No password: any app on the phone can connect to this port while the server runs.
+- The server listens on a Unix socket, not on a TCP port. Its directory (`~/.pemu/pulse/sock`) appears in the guest as `/tmp/.pulse-server`, and `PULSE_SERVER=unix:/tmp/.pulse-server/native` is set automatically. Playback only.
+- No password: the socket is inside the app's private directory, which other apps cannot reach.
 - Server log: `~/.pemu/pulse/log`. Build: `app/build-pulse.sh`.
 - Build: `app/build-virgl.sh` (needs `meson`, `ninja`). Source is `third_party/virglrenderer` if present (reproducible), else the `main` branch of github.com/Container-On-Android/virglrenderer. Variables: `VIRGL_SRC`, `VIRGL_REF` (pin), `EPOXY_REF`, `ANDROID_API` (24).

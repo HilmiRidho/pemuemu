@@ -42,7 +42,7 @@ for d, _, names in os.walk(os.path.join(usr, "lib")):
         if ".so" not in n or not os.path.isfile(path): continue
         kind = "modules/" if os.path.basename(d) == "modules" else "lib/"
         files[kind + n] = path                      # symlinks are stored as copies, under each name
-for need in ("modules/module-native-protocol-tcp.so", "modules/module-sles-sink.so"):
+for need in ("modules/module-native-protocol-unix.so", "modules/module-sles-sink.so"):
     if need not in files: raise SystemExit("missing " + need)
 os.makedirs("app/src/main/jniLibs/arm64-v8a", exist_ok=True)
 os.makedirs("app/src/main/assets", exist_ok=True)
