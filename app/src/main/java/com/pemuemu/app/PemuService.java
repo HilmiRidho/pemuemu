@@ -299,9 +299,11 @@ public class PemuService extends Service {
     @Override
     public void onDestroy() {
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        // Exit or end of the shell: the X server goes too (no-op if it is not running)
+        stopService(new Intent(this, X11Service.class));
         super.onDestroy();
     }
 
     @Override
-    public IBinder onBind(Intent intent) { return null; }
+    public IBinder onBind(Intent intent) { return new android.os.Binder(); }   // X11Service watches this process
 }

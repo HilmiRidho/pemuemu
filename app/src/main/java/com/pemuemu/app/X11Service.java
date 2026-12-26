@@ -6,7 +6,9 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
+import android.content.ComponentName;
 import android.content.Intent;
+import android.content.ServiceConnection;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
@@ -37,6 +39,24 @@ public class X11Service extends Service {
     private static final int XKB_VERSION = 1;          // raise when the xkb.zip of CI changes: it is unpacked again
 
     private static boolean started;
+
+    /** A crash or kill of the app's main process does not reach this one by itself: the binding reports it. */
+    private final ServiceConnection app = new ServiceConnection() {
+        @Override public void onServiceConnected(ComponentName name, IBinder binder) { }
+        @Override public void onServiceDisconnected(ComponentName name) { Process.killProcess(Process.myPid()); }
+    };
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        bindService(new Intent(this, PemuService.class), app, 0);   // 0: never start the session service from here
+    }
+
+    @Override
+    public void onDestroy() {
+        super.onDestroy();
+        Process.killProcess(Process.myPid());                      // the X server cannot be stopped any other way
+    }
 
     /** TMPDIR of the X server: the socket is in its .X11-unix folder. Below ~/.pemu, the folder pemu uses for its files. */
     static File x11Dir(Context ctx) {
