@@ -219,9 +219,9 @@ static int jvx_needs(const u8 *q) {
 /* x87 instructions that JO_HCI emits inline (with the helper behind it for every case that is not plain: a pending exception, an empty source, a full destination, an operand that is
  * not a normal number ...). 1 fld st(i), 2 fxch st(i), 3 fld1, 4 fldz, 5 fst st(i), 6 fstp st(i) (moves between the stack registers), 7 fadd / fmul / fsub / fsubr / fdiv / fdivr register form,
  * 8 the same with an m32 / m64 operand, 9 fchs, 10 fabs,
- * 11..13 fld m32 / m64 / m80, 14 fstp m80; 0 = none. op = the opcode byte, mb = the modrm byte. */
+ * 11..13 fld m32 / m64 / m80, 14 fstp m80, 15 fst / fstp m32 / m64, 16 fist / fistp / fisttp, 17 fild, 18 compares, 19 fcmov, 20 fxam, 21 fnstsw / fninit / fnclex, 22 frndint, 23 fsqrt, 24 fscale; 3 is any of the fld constants (the integer forms of the arithmetic are kind 8); 0 = none. op = the opcode byte, mb = the modrm byte. */
 static int jfx_kind(u8 op, u8 mb) {
-    if (op == 0xD9) { if (mb >= 0xC0 && mb <= 0xC7) return 1; if (mb >= 0xC8 && mb <= 0xCF) return 2; if (mb == 0xE8) return 3; if (mb == 0xEE) return 4; }
+    if (op == 0xD9) { if (mb >= 0xC0 && mb <= 0xC7) return 1; if (mb >= 0xC8 && mb <= 0xCF) return 2; if (mb >= 0xE8 && mb <= 0xEE) return mb == 0xEE ? 4 : 3; }
     if (op == 0xDD) { if (mb >= 0xD0 && mb <= 0xD7) return 5; if (mb >= 0xD8 && mb <= 0xDF) return 6; }
     if (g_jopt & JOPT_NAT) {                              /* arithmetic, native.inc.h (j_x87_arith): fadd / fmul / fsub / fsubr / fdiv / fdivr; fcom* and the integer forms stay with the helper */
         int r = (mb >> 3) & 7, ar = r != 2 && r != 3;         /* not fcom / fcomp */
@@ -235,6 +235,23 @@ static int jfx_kind(u8 op, u8 mb) {
         }
         if (op == 0xD9 && mb == 0xE0) return 9;                                           /* fchs */
         if (op == 0xD9 && mb == 0xE1) return 10;                                          /* fabs */
+        if (op == 0xD9 && mb == 0xFC) return 22;                                          /* frndint */
+        if (op == 0xD9 && mb == 0xFD) return 24;                                          /* fscale */
+        if (op == 0xD9 && mb == 0xFA) return 23;                                          /* fsqrt */
+        if (mb < 0xC0) {
+            if ((op == 0xD9 || op == 0xDD) && (r == 2 || r == 3)) return 15;               /* fst / fstp m32 / m64 */
+            if (((op == 0xDB || op == 0xDF) && (r == 1 || r == 2 || r == 3)) || (op == 0xDF && r == 7) || (op == 0xDD && r == 1)) return 16;    /* fist / fistp / fisttp */
+            if ((op == 0xDB && r == 0) || (op == 0xDF && (r == 0 || r == 5))) return 17;   /* fild */
+            if ((op == 0xDA || op == 0xDE) && ar) return 8;                               /* fiadd .. fidivr */
+            if ((op == 0xD8 || op == 0xDC || op == 0xDA || op == 0xDE) && !ar) return 18; /* fcom / fcomp / ficom / ficomp */
+            if (op == 0xDD && r == 7) return 21;                                          /* fnstsw m16 */
+        } else {
+            if ((op == 0xD8 && !ar) || (op == 0xDE && mb == 0xD9) || (op == 0xDA && mb == 0xE9) || (op == 0xDD && (r == 4 || r == 5)) || (op == 0xD9 && mb == 0xE4)) return 18;  /* fcom* / fucom* / ftst */
+            if ((op == 0xDB || op == 0xDF) && (r == 5 || r == 6)) return 18;              /* fcomi / fucomi (p) */
+            if ((op == 0xDA || op == 0xDB) && r < 4) return 19;                           /* fcmovcc */
+            if (op == 0xD9 && mb == 0xE5) return 20;                                      /* fxam */
+            if ((op == 0xDB && (mb == 0xE2 || mb == 0xE3)) || (op == 0xDF && mb == 0xE0)) return 21;      /* fnclex, fninit, fnstsw ax */
+        }
     }
     return 0;
 }
@@ -581,9 +598,9 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
                       j->hoff = (u8)(op0 - s) + (cl_ == 5 || cl_ == 3 ? 1 : cl_ == 1 || cl_ == 2 ? 3 : 2); j->imm = op0[cl_ == 5 || cl_ == 3 ? 0 : cl_ == 1 || cl_ == 2 ? 2 : 1]; \
                       j->hq = (u8) (cl_ == 5 ? jvx_needs(op0) : jhc_needs(op0, cl_, s + j->hoff)); \
                       if (cl_ == 3 && (g_jopt & JOPT_X87)) { j->fx = (u8) jfx_kind(op0[0], s[j->hoff]); j->fxi = s[j->hoff] & 7; \
-                          if (j->fx) j->fr = j->fw = 0;                          /* none of them touches EFLAGS (fcomi / fcmov are not among them) */ \
+                          if (j->fx && j->fx != 19 && !(j->fx == 18 && (op0[0] == 0xDB || op0[0] == 0xDF))) j->fr = j->fw = 0;     /* only fcmov reads and fcomi writes EFLAGS */ \
                           if (j->fx >= 7) { j->fxi = s[j->hoff]; j->hb = op0[0]; } \
-                          if (j->fx == 8 || j->fx >= 11) { if (lock || a32) j->fx = 0; else { const u8 *q_ = s + j->hoff; JM m_; jmodrm(&q_, j, &m_, 0); j->bt = OT_MEM; } } } } } \
+                          if (j->fx && s[j->hoff] < 0xC0) { if (lock || a32) j->fx = 0; else { const u8 *q_ = s + j->hoff; JM m_; jmodrm(&q_, j, &m_, 0); j->bt = OT_MEM; } } } } } \
                   return 1; } while (0)
 #define BADM(m) (lock || (a32 && (m).ismem))
 #define BADA(m) ((a32 && (m).ismem) || !(g_jopt & JOPT_ATOM))        /* like BADM, but a lock prefix is accepted (the caller checks it) */

@@ -152,13 +152,6 @@ static u64 jh_shd(CPU *c, u64 dv, u64 sr, u64 n, u64 pk) {
     return r;
 }
 static void jh_shdf(CPU *c, u64 sz) { u64 *f = &RF(c); *f &= ~(u64)(CF_ | OF_); if (c->jscr[0] & 1) *f |= CF_; if (c->jscr[0] & 2) *f |= OF_; szp(c, c->jscr[1], (int) sz); }
-/* lock bts / btr / btc r/m, r|imm8 on memory: k = kind | size << 4, ea = the (already word-adjusted) address, bit = the bit within the word */
-static void jh_btlock(CPU *c, u64 k, u64 ea, u64 bit) {
-    int kind = (int)(k & 15), sz = (int)(k >> 4); u64 bm = 1ULL << bit, ov = 0;
-    if (!(ea & ((u64) sz - 1))) ARMW(ea, sz, o_, (ov = o_, kind == 1 ? (o_ | bm) : kind == 2 ? (o_ & ~bm) : (o_ ^ bm)));
-    else { ov = mrd(ea, sz); mwr(ea, kind == 1 ? (ov | bm) : kind == 2 ? (ov & ~bm) : (ov ^ bm), sz); }
-    u64 *f = &RF(c); *f &= ~(u64) CF_; if ((ov >> bit) & 1) *f |= CF_;
-}
 /* mul / imul / div / idiv r/m8|16 (pk = ext | size << 4 | length << 8, v = the operand), as the interpreter does them */
 static void jh_md(CPU *c, u64 pk, u64 v) {
     int ext = (int)(pk & 15), sz = (int)((pk >> 4) & 15); u64 mk = mskz(sz); v &= mk;
@@ -232,8 +225,10 @@ static int j_fx87(const JI *j, u32 **sl) {
         a_ldp(0, 1, 16, 0); a_ldp(2, 3, 17, 0); a_stp(2, 3, 16, 0); a_stp(0, 1, 17, 0);
     }
     if (k == 1) { a_addsh(17, 1, 4, 4); a_addsh(12, 1, 16, 4); a_ldp(0, 4, 17, 0); a_stp(0, 4, 12, 0); }       /* st[nt] = st[p] */
-    if (k == 3 || k == 4) {                                                              /* st[nt] = 1.0L / 0.0L, bytes taken from this host's long double */
-        union { long double v; u64 q[2]; } u; memset(&u, 0, sizeof u); u.v = k == 3 ? 1.0L : 0.0L;
+    if (k == 3 || k == 4) {                                                              /* st[nt] = a constant (fld1, fldl2t, fldl2e, fldpi, fldlg2, fldln2, fldz: the values of x87m), bytes taken from this host's long double */
+        static const long double kc[7] = { 1.0L, 3.321928094887362347870319429489390175864831393L, 1.442695040888963407359924681001892137L, 3.141592653589793238462643383279502884L,
+                                           0.301029995663981195213738894724493026768189881L, 0.693147180559945309417232121458176568L, 0.0L };
+        union { long double v; u64 q[2]; } u; memset(&u, 0, sizeof u); u.v = kc[i];
         a_addsh(12, 1, 16, 4); a_movi(0, u.q[0]); a_movi(4, u.q[1]); a_stp(0, 4, 12, 0);
     }
     if (k == 5 || k == 6) {
@@ -1317,23 +1312,55 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         if (j->lva) { a_mov(0, RCPU); a_movi(1, (u64) sz); j_callabs((void*) jh_shdf); }
         jpatch19(skip); fl.nz = 0; fl.pend = 0;
         break; }
-    case JO_MD:
+    case JO_MD: {                                        /* mul / imul / div / idiv r/m8|16 inline; a division that faults (#DE) goes to jh_md */
+        int sg = j->t == 5 || j->t == 7;
         fl_flush(j->lva ? 1 : j->lvb); fl.nz = 0;
         if (j->at == OT_MEM) j_ea(j, &rb, &off);
-        j_opld(2, j, 0, sz, rb, off);
-        a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t | (u64) sz << 4 | (u64) j->len << 8);
-        j_callraw((void*) jh_md); j_pin_fill(); fl.nz = 0;
-        break;
+        j_opld(2, j, 0, sz, rb, off);                    /* x2 = the operand, zero-extended; x0 / x3 / x4 = dividend or rax / result / remainder */
+        if (j->t < 6) {
+            g_ld(0, RAX, sz, 0);
+            if (sg) { if (sz == 1) { a_sxtb(1, 0, 0); a_sxtb(1, 2, 2); } else { a_sxth(1, 0, 0); a_sxth(1, 2, 2); } }
+            a_mul(1, 3, 0, 2);
+            if (j->lva) {                                /* x1 = CF = OF: the upper half is significant */
+                if (sg) { if (sz == 1) a_sxtb(1, 16, 3); else a_sxth(1, 16, 3); a_addsub(1, 1, 1, 31, 3, 16); }
+                else { a_lsr(1, 16, 3, sz * 8); a_addsub(1, 1, 1, 31, 16, 31); }
+                a_cset(1, 1);
+            }
+            g_st(3, RAX, 2, 0);                          /* 8 bit: ax = the product */
+            if (sz == 2) { a_lsr(1, 4, 3, 16); g_st(4, RDX, 2, 0); }
+            if (j->lva) { a_mov(2, 1); a_mov(0, RCPU); j_callabs((void*) jh_cof); }     /* the other flags stay, as in the interpreter */
+        } else {
+            g_ld(0, RAX, 2, 0);
+            if (sz == 2) { g_ld(3, RDX, 2, 0); a_bfi(0, 3, 16, 16); }
+            u32 *zero = a_cbz_fwd(0, 2);
+            if (sg) {
+                if (sz == 1) { a_sxth(1, 0, 0); a_sxtb(1, 2, 2); } else { a_sxtw(0, 0); a_sxth(1, 2, 2); }
+            }
+            a_div(1, sg, 3, 0, 2); a_msub(1, 4, 3, 2, 0);        /* 64-bit division: the most negative dividend by -1 does not overflow here, the range test catches it */
+            u32 *over;
+            if (sg) { if (sz == 1) a_sxtb(1, 16, 3); else a_sxth(1, 16, 3); a_addsub(1, 1, 1, 31, 3, 16); over = a_bcond_fwd(1); }
+            else { a_lsr(1, 16, 3, sz * 8); over = a_cbz_fwd(1, 16); }
+            if (sz == 1) { a_andmask(3, 3, 8); a_bfi(3, 4, 8, 8); g_st(3, RAX, 2, 0); }        /* al = quotient, ah = remainder */
+            else { g_st(3, RAX, 2, 0); g_st(4, RDX, 2, 0); }
+            u32 *done = a_b_fwd();
+            jpatch19(zero); jpatch19(over);
+            a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t | (u64) sz << 4 | (u64) j->len << 8);
+            j_callraw((void*) jh_md); j_pin_fill();      /* x2 still holds the operand */
+            jpatch26(done);
+        }
+        fl.nz = 0;
+        break; }
     case JO_HCI: {
         fl_flush(j->lvb);
         u64 pk = (u64) j->t | (u64) j->sz2 << 8 | (u64) j->rex << 16 | (u64) j->seg << 24 | (u64) j->hoff << 32 | (u64) j->imm << 40;
         u32 *fxs[32]; int nfx = 0, fxd = 0; u32 *fxj = NULL;
-        if (j->fx) { nfx = j->fx >= 11 ? j_x87_mem(j, fxs) : j->fx >= 7 ? j_x87_arith(j, fxs) : j_fx87(j, fxs); fxj = a_b_fwd(); fxd = 1; for (int q = 0; q < nfx; q++) jpatch19(fxs[q]); }     /* inline; the helper below takes the cases that are not plain */
+        if (j->fx) { nfx = j->fx >= 15 ? j_x87_ext(j, fxs) : j->fx >= 11 ? j_x87_mem(j, fxs) : j->fx >= 7 ? j_x87_arith(j, fxs) : j_fx87(j, fxs); fxj = a_b_fwd(); fxd = 1; for (int q = 0; q < nfx; q++) jpatch19(fxs[q]); }     /* inline; the helper below takes the cases that are not plain */
         a_mov(0, RCPU); a_movi(1, j->ip); a_movi(2, pk);
         if (j->hq) { a_movi(3, j->ip); c_st(3, OFF_RIP); j_pin_spill(); j_callraw((void*) jh_hci); j_pin_fill(); }
         else j_callabs((void*) jh_hci);
         if (fxd) jpatch26(fxj);
         fl.nz = 0;
+        if (j->fx == 18 && j->lva && (j->hb == 0xDB || j->hb == 0xDF) && j->fxi >= 0xC0) { j_x87_nzcv(); fl.kind = LZ_SUB; fl.sz = 8; fl.nz = 1; fl.pend = 0; fl.fz = 0; }
         break; }
     case JO_FCW:                                         /* (t = 2, 3: ldmxcsr / stmxcsr, below) fldcw (t = 0): fcw = [m16]; fnstcw (t = 1): [m16] = fcw. A faulting load leaves fcw unchanged, as in x87() */
         fl_flush(j->lvb); j_ea(j, &rb, &off);
@@ -1544,6 +1571,44 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
             a_mov(0, RCPU); j_callabs((void*) jh_cof);
             E(0xF1000400u | 0u << 5 | 31u);              /* subs xzr, x0, #1: host C = CF */
             fl.kind = LZ_CFX; fl.sz = sz; fl.nz = 1; fl.pend = 0;
+            break;
+        }
+        if ((j->t == 2 || j->t == 3) && (g_jopt & JOPT_SHFL)) {   /* rcl / rcr: rotation of the bits + 1 wide value CF:operand. x9 = value then the new CF / OF, x10 = count, x11 = result */
+            int bits = sz * 8, left = j->t == 2;
+            fl_flush(1); fl.nz = 0;
+            if (j->at == OT_MEM) j_ea(j, &rb, &off);
+            j_opld(9, j, 0, sz, rb, off);
+            if (j->cnt == 2) g_ld(10, RCX, 8, 0); else a_movi(10, j->imm);
+            a_andmask(10, 10, sz == 8 ? 6 : 5);
+            a_mov(11, 9);
+            u32 *none = a_cbz_fwd(0, 10);                       /* count 0: value and flags stay */
+            c_ld(1, OFF_RFL); a_andmask(1, 1, 1);               /* x1 = CF */
+            a_mov(2, 10);
+            if (sz < 4) { a_movi(3, (u64) bits + 1); a_div(1, 0, 4, 2, 3); a_msub(1, 2, 4, 3, 2); }      /* k = n % (bits + 1) */
+            a_movi(3, (u64)(sz == 8 ? 64 : bits + 1)); a_addsub(1, 1, 0, 3, 3, 2);                       /* x3 = (64 or bits + 1) - k */
+            if (sz < 8) {
+                a_logsh(1, 0, 9, 1, 0, bits);                   /* W = CF:v */
+                a_shv(1, left ? 0 : 1, 4, 0, 2); a_shv(1, left ? 1 : 0, 0, 0, 3); a_log(1, 1, 0, 4, 4, 0);
+                a_bfm(1, 0, 1, 4, bits, bits);                  /* the new CF */
+                a_andmask(11, 4, bits);
+            } else {                                            /* k = 1..63, x3 = 64 - k */
+                a_shv(1, left ? 0 : 1, 11, 9, 2);
+                if (left) { x_lsr(0, 9, 1); a_shv(1, 1, 0, 0, 3); } else { x_lsl(0, 9, 1); a_shv(1, 0, 0, 0, 3); }
+                a_log(1, 1, 0, 11, 11, 0);
+                if (left) { a_addi(1, 4, 2, 1, 0); a_shv(1, 0, 0, 1, 4); a_shv(1, 1, 4, 9, 3); }   /* CF goes to bit k - 1; new CF = bit 64 - k */
+                else { a_shv(1, 0, 0, 1, 3); a_addi(1, 4, 2, 1, 0); a_shv(1, 1, 4, 9, 4); }        /* CF goes to bit 64 - k; new CF = bit k - 1 */
+                a_log(1, 1, 0, 11, 11, 0); a_andmask(1, 4, 1);
+            }
+            a_bfm(1, 0, 2, 11, bits - 1, bits - 1);             /* msb of the result */
+            if (left) a_log(1, 2, 0, 2, 2, 1);                  /* OF = msb ^ CF */
+            else { a_bfm(1, 0, 4, 11, bits - 2, bits - 2); a_log(1, 2, 0, 2, 2, 4); }                  /* OF = msb ^ the bit below */
+            a_logsh(1, 9, 1, 2, 0, 11);
+            jpatch19(none);
+            if (j->at == OT_MEM) j_ea(j, &rb, &off);
+            j_opst(11, j, sz, rb, off);                         /* the store may fault: the flags are written after it */
+            u32 *keep = a_cbz_fwd(0, 10);
+            c_ld(0, OFF_RFL); a_movi(1, CF_ | OF_); a_log(1, 0, 1, 0, 0, 1); a_log(1, 1, 0, 0, 0, 9); c_st(0, OFF_RFL);
+            jpatch19(keep); fl.nz = 0; fl.pend = 0;
             break;
         }
         int viah = j->t == 2 || j->t == 3 || (sz < 4 && j->t >= 4 && (j->cnt == 2 || !(g_jopt & JOPT_INT)));
@@ -1964,20 +2029,37 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_BT: {                                        /* bt/bts/btr/btc r/m, r|imm8. x0 = value, x1 = bit, x3 = the selected bit, x4 = its mask */
         int bits = sz * 8, lg = sz == 2 ? 4 : sz == 4 ? 5 : 6, lgb = sz == 2 ? 1 : sz == 4 ? 2 : 3;
         int memf = j->at == OT_MEM, imm = j->bt == OT_IMM, rmw = j->t != 0, nb = (int) j->imm & (bits - 1);
-        if (j->lk) {                                     /* lock bts / btr / btc: memory only. The address and the bit are worked out here, the atomic update (and CF) is jh_btlock */
+        if (j->lk) {                                     /* lock bts / btr / btc: memory only. x0 = the address of the word, x1 = the bit, x10 = its mask: an ldaxr / stlxr loop as j_atomic() */
             fl_flush(1); fl.nz = 0;
             j_ea(j, &rb, &off);
             if (!imm) {
                 if (sz == 8) g_ld(1, j->br, 8, j->rex); else g_ldx(1, j->br, sz, 1, 8, j->rex);
                 a_asr(1, 3, 1, lg); a_andmask(1, 1, lg);
                 if (off >= 0) a_addi(0, 5, rb, (u32) off, 0); else a_addi(1, 5, rb, (u32) -off, 0);
-                a_addsh(5, 5, 3, lgb); a_mov(2, 5); a_mov(3, 1);
+                a_addsh(0, 5, 3, lgb);
+                a_movi(10, 1); a_shv(1, 0, 10, 10, 1);
             } else {
-                if (off >= 0) a_addi(0, 2, rb, (u32) off, 0); else a_addi(1, 2, rb, (u32) -off, 0);
-                a_movi(3, (u64) nb);
+                if (off >= 0) a_addi(0, 0, rb, (u32) off, 0); else a_addi(1, 0, rb, (u32) -off, 0);
+                a_movi(1, (u64) nb); a_movi(10, 1ULL << nb);
             }
-            a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t | (u64) sz << 4);
-            j_callraw((void*) jh_btlock); j_pin_fill(); fl.nz = 0;
+            a_andmask(17, 0, lgb); u32 *slow = a_cbz_fwd(1, 17);         /* exclusives fault on a misaligned address: plain accesses there, as the interpreter does */
+            for (int ex = 1; ex >= 0; ex--) {
+                u32 *loop = jcur, *done = NULL;
+                if (ex) a_ldaxr(sz, 9, 0); else a_ldst_s(jszl(sz), 1, 9, 0, 0);
+                if (j->t == 1) a_log(1, 1, 0, 11, 9, 10);         /* bts: orr */
+                else if (j->t == 2) a_log(1, 0, 1, 11, 9, 10);    /* btr: bic */
+                else a_log(1, 2, 0, 11, 9, 10);                   /* btc: eor */
+                if (ex) { a_stlxr(sz, 16, 11, 0); a_cbnz_back(16, loop); done = a_b_fwd(); jpatch19(slow); slow = done; }
+                else a_ldst_s(jszl(sz), 0, 11, 0, 0);
+            }
+            jpatch26(slow);
+            a_dmb_ish();
+            if (j->lva) {
+                a_shv(1, 1, 1, 9, 1); a_andmask(1, 1, 1);         /* x1 = the old bit */
+                a_mov(0, RCPU); j_callabs((void*) jh_btf);
+                E(0xF1000400u | 0u << 5 | 31u);                   /* subs xzr, x0, #1: host C = CF */
+                fl.kind = LZ_CFX; fl.sz = sz; fl.nz = 1; fl.pend = 0;
+            }
             break;
         }
         if (memf || j->lva) fl_flush(1);                 /* the flags other than CF are kept: memory must hold them exactly before anything can fault */
