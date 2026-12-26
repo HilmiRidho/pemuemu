@@ -530,6 +530,13 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
                 RF(c) &= ~(u64)(CF_ | OF_); if (cf) RF(c) |= CF_;
                 if (sgn(r, opsz) != sgn(dv, opsz)) RF(c) |= OF_;
                 szp(c, r, opsz); wrm(c, &in, &m, opsz, r);
+            } else if (n) {                                      /* 16 bit: a shift through dv:sr:dv (a count above 16 is undefined on x86, this is what Intel CPUs do) */
+                u64 x = dv << 32 | sr << 16 | dv, r; int cf;
+                if (o2 < 0xA8) { r = (x >> (32 - n)) & 0xffff; cf = (int)((x >> (48 - n)) & 1); }
+                else { r = (x >> n) & 0xffff; cf = (int)((x >> (n - 1)) & 1); }
+                RF(c) &= ~(u64)(CF_ | OF_); if (cf) RF(c) |= CF_;
+                if (sgn(r, 2) != sgn(dv, 2)) RF(c) |= OF_;
+                szp(c, r, 2); wrm(c, &in, &m, 2, r);
             }
             break; }
         case 0xAE: {

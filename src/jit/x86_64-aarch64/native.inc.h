@@ -93,7 +93,7 @@ static void j_adx(const JI *j) {
     fl_flush(1); fl.nz = 0; fl.pend = 0;
     a_ldst_u(0, 1, 0, RCPU, (u32) offsetof(CPU, lop));         /* ldrb w0, lop */
     u32 *exact = a_cbz_fwd(0, 0);
-    a_mov(0, RCPU); j_callabs((void*) jh_cf);
+    if (g_jopt & JOPT_NAT) { j_flags_cf(); } else { a_mov(0, RCPU); j_callabs((void*) jh_cf); };
     jpatch19(exact);
     if (j->bt == OT_MEM) { j_ea(j, &rb, &off); m_ld(sz, 0, 0, 1, rb, off); } else g_ld(1, j->br, sz, 0);
     g_ld(2, j->ar, sz, 0);

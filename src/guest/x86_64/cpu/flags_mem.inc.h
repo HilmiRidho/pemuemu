@@ -159,8 +159,8 @@ static u64 shiftop(CPU*c, int t, u64 v, unsigned n, int sz) {
         r = n >= (unsigned) bits ? 0 : v >> n; cf = n > (unsigned) bits ? 0 : (int)((v >> (n - 1)) & 1);
         of = sgn(v, sz); szp(c, r, sz); RF(c) &= ~(u64)AF_; break;
     case 7: {
-        s64 sv = sx(v, sz); unsigned k = n >= (unsigned) bits ? (unsigned) bits - 1 : n;
-        r = (u64)(sv >> k) & m; cf = (int)((sv >> (k ? k - 1 : 0)) & 1); of = 0; szp(c, r, sz); RF(c) &= ~(u64)AF_; break; }
+        s64 sv = sx(v, sz);                     /* n < 64 and sv is sign-extended: a count past the width gives sign bits, CF included */
+        r = (u64)(sv >> n) & m; cf = (int)((sv >> (n - 1)) & 1); of = 0; szp(c, r, sz); RF(c) &= ~(u64)AF_; break; }
     case 0: { unsigned k = n % bits; r = k ? ((v << k) | (v >> (bits - k))) & m : v; cf = (int)(r & 1); of = sgn(r, sz) ^ cf; break; }
     case 1: { unsigned k = n % bits; r = k ? ((v >> k) | (v << (bits - k))) & m : v; cf = sgn(r, sz); of = cf ^ (int)((r >> (bits - 2)) & 1); break; }
     case 2: case 3: {
