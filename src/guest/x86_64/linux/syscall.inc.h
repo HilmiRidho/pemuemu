@@ -254,7 +254,93 @@ static int sc_gate(CPU*c, int*noset, int a32, u64 n, u64 a0, u64 a1, u64 a2, u64
     return 0;
 }
 static long cdev_sys(CPU *c, int *noset);                /* console_dev.inc.h */
+/* A bad guest pointer must give -EFAULT as on Linux, not kill the program: the guest is mapped 1:1, so a handler that reads or writes it directly
+ * would take SIGSEGV in pemu's own code.  The host kernel is asked (works whatever the guest did with SIGSEGV, and needs no signal handler):
+ * rt_sigprocmask with an invalid `how` copies the set in first (EFAULT: unreadable); FUTEX_WAKE_OP "add 0" needs a writable word and leaves it unchanged.
+ * The page that holds the guest stack pointer is taken as valid, so the usual buffer on the stack costs no system call. */
+static int gp_page_ok(const CPU *c, u64 a, int wr) {
+    static u32 dummy;
+    if (a < 4096) return 0;                               /* never mapped here; rounded down it would look like NULL to the probe */
+    if (!((a ^ c->r[RSP]) >> 12)) return 1;
+    if (wr) return hs(HOP_futex, (long) &dummy, 5 /* FUTEX_WAKE_OP */ | 128 /* PRIVATE */, 0, 0, (long)(a & ~3ULL), 1L << 28 /* FUTEX_OP_ADD 0, CMP_EQ 0 */) != -EFAULT;
+    return hs(HOP_rt_sigprocmask, -1, (long)(a & ~7ULL), 0, 8, 0, 0) != -EFAULT;
+}
+/* len bytes at a; NULL is left to the handler (often a valid "not wanted") */
+static int gp_buf(const CPU *c, u64 a, u64 len, int wr) {
+    if (!a) return 1;
+    if (a + len < a) return 0;
+    for (u64 p = a; p < a + len; p = (p | 4095) + 1) if (!gp_page_ok(c, p, wr)) return 0;
+    return 1;
+}
+/* a buffer the call cannot do without: NULL is -EFAULT too */
+static int gp_req(const CPU *c, u64 a, u64 len) { return a && gp_buf(c, a, len, 1); }
+static int gp_strn(const CPU *c, u64 a, u64 max) {
+    if (!a) return 1;
+    for (u64 p = a; p - a < max; p = (p | 4095) + 1) {
+        if (!gp_page_ok(c, p, 0)) return 0;
+        if (memchr((const void*) (uintptr_t) p, 0, (size_t)(4096 - (p & 4095)))) return 1;
+    }
+    return 1;                                              /* too long: the caller's own length check answers */
+}
+static int gp_str(const CPU *c, u64 a) { return gp_strn(c, a, 4096); }
+/* argv / envp of execve: the NULL-terminated array and every string in it (a NULL array is an empty one) */
+static int gp_vec(const CPU *c, u64 a) {
+    if (!a) return 1;
+    for (u64 i = 0; i < 1UL << 18; i++, a += 8) {
+        if (!gp_buf(c, a, 8, 0)) return 0;
+        u64 s = *(u64u*) (uintptr_t) a;
+        if (!s) return 1;
+        if (s < 4096 || !gp_strn(c, s, 1UL << 17 /* MAX_ARG_STRLEN */)) return 0;
+    }
+    return 1;                                              /* too many: execve answers E2BIG */
+}
+static int gp_shmctl(const CPU *c, int cmd, u64 buf) {
+    switch (cmd & ~0x100 /* IPC_64 */) {
+    case 1:                    return buf && gp_buf(c, buf, 112, 0);   /* IPC_SET */
+    case 2: case 13: case 15:  return gp_req(c, buf, 112);             /* IPC_STAT, SHM_STAT(_ANY) */
+    case 3:                    return gp_req(c, buf, 72);              /* IPC_INFO */
+    case 14:                   return gp_req(c, buf, 48);              /* SHM_INFO */
+    default:                   return 1;
+    }
+}
+static int gp_args_ok(const CPU *c) {
+    u64 a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], a3 = c->r[10], a4 = c->r[8];
+    switch (c->r[RAX]) {
+    case 2: case 21: case 76: case 80: case 83: case 84: case 85: case 87: case 90: case 92: case 94: case 133: case 137: case 161:
+        return gp_str(c, a0);
+    case 82: case 86: case 88: case 188: case 189: case 191: case 192: case 197: case 198: return gp_str(c, a0) && gp_str(c, a1);
+    case 194: case 195: return gp_str(c, a0);
+    case 257: case 258: case 259: case 260: case 263: case 268: case 269: case 439: case 452: case 463: case 464: case 465: case 466:
+        return gp_str(c, a1);
+    case 264: case 265: case 316: return gp_str(c, a1) && gp_str(c, a3);
+    case 266: return gp_str(c, a0) && gp_str(c, a2);
+    case 4: case 6:   return gp_str(c, a0) && gp_req(c, a1, 144);
+    case 5:           return gp_req(c, a1, 144);
+    case 262:         return gp_str(c, a1) && gp_req(c, a2, 144);
+    case 332:         return gp_str(c, a1) && gp_req(c, a4, 256);
+    case 31:          return gp_shmctl(c, (int) a1, a2);
+    case 59:          return a0 && gp_str(c, a0) && gp_vec(c, a1) && gp_vec(c, a2);
+    case 322:         return gp_str(c, a1) && gp_vec(c, a2) && gp_vec(c, a3);
+    case 89:          return gp_str(c, a0) && ((s64) a2 <= 0 || gp_buf(c, a1, 1, 1));
+    case 267:         return gp_str(c, a1) && ((s64) a3 <= 0 || gp_buf(c, a2, 1, 1));
+    case 132:         return gp_str(c, a0) && gp_buf(c, a1, 16, 0);
+    case 235:         return gp_str(c, a0) && gp_buf(c, a1, 32, 0);
+    case 261:         return gp_str(c, a1) && gp_buf(c, a2, 32, 0);
+    case 437:         return gp_str(c, a1) && (a3 < 24 || a3 > 64 || gp_buf(c, a2, a3, 0));
+    case 13:          return a3 != 8 || (gp_buf(c, a1, 32, 0) && gp_buf(c, a2, 32, 1));
+    case 63:          return gp_req(c, a0, 390);
+    case 96:          return gp_buf(c, a0, 16, 1) && gp_buf(c, a1, 8, 1);
+    case 131:         return gp_buf(c, a0, 24, 0) && gp_buf(c, a1, 24, 1);
+    case 201:         return gp_buf(c, a0, 8, 1);
+    case 228:         return gp_buf(c, a1, 16, 1);
+    case 233:         return (int) a1 == 2 /* EPOLL_CTL_DEL */ || gp_buf(c, a3, 12, 0);
+    case 425:         return gp_buf(c, a1, 120, 1);
+    case 435:         return a1 < 64 || a1 > 4096 || gp_buf(c, a0, a1, 0);
+    default:          return 1;
+    }
+}
 static long gsys(CPU*c, int*noset) {
+    if (!gp_args_ok(c)) return -EFAULT;
     u64 n = c->r[RAX], a0 = c->r[RDI], a1 = c->r[RSI], a2 = c->r[RDX], a3 = c->r[10], a4 = c->r[8], a5 = c->r[9];
     long r;
     /* the guest's own seccomp filter, before anything else (proot/seccomp.inc.h).  An i386 guest was checked on its own numbers by compat32_gsys() already: what

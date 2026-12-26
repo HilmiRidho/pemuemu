@@ -105,6 +105,7 @@ e2e	read (0)	15
 e2e	readlinkat (267)	2
 e2e	recvfrom (45)	1
 e2e	rt_sigaction (13)	224
+e2e	rt_sigprocmask (14)	13
 e2e	sched_getaffinity (204)	2
 e2e	sendmsg (46)	1
 e2e	sendto (44)	1
