@@ -1193,51 +1193,94 @@ static void q_lanemask(int pd, unsigned bits, int vd, int vm) {           /* zer
 }
 
 static void vx_cmp(int pred, int dbl, int vd, int va, int vb, int vt);
-static void jg_ssen(const JI *j) {
+static void jg_ssen_ext(const JI *j);
+static void vx2_src(const JI *j, int bytes, int lo, int hi);
+static int jg_ssen_op(const JI *j, int k, int sz);
+static void vx_hz(int r);
+/* the forms with their own operand shapes (SN_RCP and after) */
+static void jg_ssen_ext(const JI *j) {
     int rb, off, k = j->t, sz = j->sz;
-    fl_flush(j->lvb);                                        /* a memory access or the shift count compare */
-    if (k == SN_PEXTR) {                                     /* umov w0, v1.<b|h|s|d>[i] */
-        int i = (int)(j->imm & ((16 >> sz) - 1));
-        q_ldc(1, OFF_X(j->br));
-        E((sz == 3 ? 0x4E003C00u : 0x0E003C00u) | (u32)((i << (sz + 1)) | 1 << sz) << 16 | 1u << 5 | 0u);
-        g_st(0, j->ar, sz == 3 ? 8 : 4, j->rex); return;
-    }
-    if (k == SN_MOVMSK) {                                    /* the sign bits of the lanes, gathered into a general register */
-        q_ldc(0, OFF_X(j->br));
-        q_shi(2, sz ? 64 : 32, 1, 0, sz ? 63 : 31);          /* ushr: 0 / 1 per lane */
-        if (!sz) E(0x6F001400u | 97u << 16 | 1u << 5 | 1u);  /* usra v1.2d, v1.2d, #31 */
-        E(0x0E013C00u | 1u << 5 | 0u);                       /* umov w0, v1.b[0] */
-        E(0x0E113C00u | 1u << 5 | 1u);                       /* umov w1, v1.b[8] */
-        a_logsh(1, 0, 0, 1, 0, sz ? 1 : 2);                  /* orr x0, x0, x1, lsl #1|#2 */
-        g_st(0, j->ar, 4, 0); return;
-    }
-    if (k == SN_PINSR) {                                     /* ins v0.<b|h|s|d>[i], w0 */
-        int i = (int)(j->imm & ((16 >> sz) - 1));
-        g_ld(0, j->br, sz == 3 ? 8 : 4, j->rex);
+    const int mem = j->bt == OT_MEM;
+    switch (k) {
+    case SN_RCP:                                             /* as the interpreter: exact 1 / x and 1 / sqrt(x) */
+        if (mem) { j_ea(j, &rb, &off); if (sz & 2) f_ldm(4, 1, rb, off); else q_ldm(1, rb, off); } else q_ldc(1, OFF_X(j->br));
+        if (sz & 1) q_2(0x6EA1F800u, 1, 1);                  /* fsqrt .4s */
+        q_dupx(4, 2, 0x3F800000u); q_3(0x6E20FC00u, 2, 2, 1);                                  /* fdiv .4s: 1 / x */
+        if (sz & 2) { q_ldc(0, OFF_X(j->ar)); vx_lane0(4, 0, 2); q_stc(0, OFF_X(j->ar)); } else q_stc(2, OFF_X(j->ar));
+        break;
+    case SN_CVTPI2F:
+        if (mem) { j_ea(j, &rb, &off); f_ldm(8, 1, rb, off); } else f_ldc(8, 1, OFF_MM(j->br));
+        E(0x0E043C00u | 1u << 5 | 0u); E(0x0E0C3C00u | 1u << 5 | 1u);                          /* umov w0, v1.s[0]; umov w1, v1.s[1] */
+        q_ldc(0, OFF_X(j->ar));                                                                /* cvtpi2ps keeps the upper two floats */
+        E((sz ? 0x1E620000u : 0x1E220000u) | 0u << 5 | 2u); E((sz ? 0x1E620000u : 0x1E220000u) | 1u << 5 | 3u);      /* scvtf s|d, w */
+        if (sz) { q_ins2d(0, 0, 2, 0); q_ins2d(0, 1, 3, 0); } else { q_ins4s(0, 0, 2, 0); q_ins4s(0, 1, 3, 0); }
+        q_stc(0, OFF_X(j->ar)); break;
+    case SN_CVTF2PI:
+        if (mem) { j_ea(j, &rb, &off); if (sz & 1) q_ldm(1, rb, off); else f_ldm(8, 1, rb, off); } else q_ldc(1, OFF_X(j->br));
+        if (sz & 1) q_pd2dq(0, 1, sz >> 1, 0, 2, 3); else q_ps2dq(0, 1, sz >> 1, 2, 3);
+        f_stc(8, 0, OFF_MM(j->ar)); break;
+    case SN_PHMINPOS:
+        if (mem) { j_ea(j, &rb, &off); q_ldm(1, rb, off); } else q_ldc(1, OFF_X(j->br));
+        E(0x0E023C00u | 1u << 5 | 0u); E(0x52800001u);       /* umov w0, v1.h[0]; mov w1, #0 */
+        for (int i = 1; i < 8; i++) {
+            E(0x0E003C00u | (u32)(i << 2 | 2) << 16 | 1u << 5 | 2u);                           /* umov w2, v1.h[i] */
+            E(0x52800003u | (u32) i << 5); E(0x6B00005Fu);                                     /* mov w3, #i; cmp w2, w0 */
+            E(0x1A803000u | 0u << 16 | 2u << 5 | 0u); E(0x1A803000u | 1u << 16 | 3u << 5 | 1u);   /* csel w0, w2, w0, lo; csel w1, w3, w1, lo */
+        }
+        a_logsh(1, 0, 0, 1, 0, 16); E(0x9E670000u);          /* orr x0, x0, x1, lsl #16; fmov d0, x0 */
+        q_stc(0, OFF_X(j->ar)); fl.nz = 0; break;
+    case SN_MPSADBW:
+        if (mem) { j_ea(j, &rb, &off); q_ldm(1, rb, off); } else q_ldc(1, OFF_X(j->br));
         q_ldc(0, OFF_X(j->ar));
-        E(0x4E001C00u | (u32)((i << (sz + 1)) | 1 << sz) << 16 | 0u << 5 | 0u);
-        q_stc(0, OFF_X(j->ar)); return;
+        q_stc(jg_ssen_op(j, k, sz), OFF_X(j->ar)); break;
+    case SN_PMOVMSKBM:
+        f_ldc(8, 0, OFF_MM(j->br)); q_shi(2, 8, 0, 0, 7); E(0x4E083C00u);                      /* ushr; umov x0, v0.d[0] */
+        a_movi(1, 0x0102040810204080ULL); E(0x9B017C00u); a_bfm(1, 0, 0, 0, 56, 63);           /* mul; lsr #56 */
+        g_st(0, j->ar, 4, 0); break;
+    case SN_PSHUFBM:
+        if (mem) { j_ea(j, &rb, &off); f_ldm(8, 1, rb, off); } else f_ldc(8, 1, OFF_MM(j->br));
+        f_ldc(8, 0, OFF_MM(j->ar));
+        q_dupx(4, 2, 0x87878787u); q_log(2, 1, 1, 2); q_3(0x4E000000u, 0, 0, 1);               /* tbl */
+        f_stc(8, 0, OFF_MM(j->ar)); break;
+    case SN_PALIGNRM: {
+        unsigned n = (unsigned) j->imm & 0xff;
+        if (mem) { j_ea(j, &rb, &off); f_ldm(8, 1, rb, off); } else f_ldc(8, 1, OFF_MM(j->br));
+        f_ldc(8, 0, OFF_MM(j->ar));
+        q_3(0x4EC03800u, 2, 1, 0); q_log(0, 3, 3, 3);        /* v2 = dst:src */
+        if (n < 16) q_3(0x6E000000u | n << 11, 0, 2, 3); else q_log(1, 0, 3, 3);
+        f_stc(8, 0, OFF_MM(j->ar)); break; }
+    case SN_MASKMOV: {                                       /* store the bytes of ar whose mask byte (br) has bit 7 set to [rdi] */
+        const int n = sz ? 16 : 8;
+        vm_ldc(!sz, 0, j->ar); vm_ldc(!sz, 1, j->br); g_ld(5, RDI, 8, 0);
+        for (int i = 0; i < n; i++) {
+            E(0x0E003C00u | (u32)(i << 1 | 1) << 16 | 1u << 5 | 0u);                             /* umov w0, v1.b[i] */
+            u32 *skip = a_tbnz_fwd(7, 0);
+            u32 *over = a_b_fwd();
+            jpatch14(skip);
+            E(0x0E003C00u | (u32)(i << 1 | 1) << 16 | 0u << 5 | 1u);                             /* umov w1, v0.b[i] */
+            m_st(1, 1, 5, i);
+            jpatch26(over);
+        }
+        break; }
+    case SN_MOVNTQ:
+        j_ea(j, &rb, &off); f_ldc(8, 0, OFF_MM(j->ar)); f_stm(8, 0, rb, off); break;
+    default: break;
     }
-    if (k == SN_CRC32) {                                     /* crc32c{b,h,w,x}: the x86 instruction is CRC-32C too. The source is read first (it may fault) */
-        if (j->bt == OT_MEM) j_ea(j, &rb, &off); else rb = off = 0;
-        j_opld(1, j, 1, sz, rb, off);
-        g_ld(0, j->ar, 4, j->rex);
-        E((sz == 8 ? 0x9AC05C00u : 0x1AC05000u | (u32)(sz == 1 ? 0 : sz == 2 ? 1 : 2) << 10) | 1u << 16 | 0u << 5 | 0u);
-        g_st(0, j->ar, 4, j->rex); return;
-    }
-    if (k == SN_ROUND && sz >= 2) {                          /* roundss / roundsd: element 0 only, the rest of the destination stays */
-        if (j->bt == OT_MEM) { j_ea(j, &rb, &off); f_ldm(sz == 2 ? 4 : 8, 1, rb, off); } else q_ldc(1, OFF_X(j->br));
-        q_ldc(0, OFF_X(j->ar));
-        q_frint(sz, (int) j->imm, 2, 1); vx_lane0(sz == 2 ? 4 : 8, 0, 2);
-        q_stc(0, OFF_X(j->ar)); return;
-    }
-    if (j->bt == OT_MEM) {
-        j_ea(j, &rb, &off);
-        if (k == SN_INSERTPS) f_ldm(4, 1, rb, off); else if ((k == SN_DUP && sz == 0) || k == SN_CVTDQ2PD) f_ldm(8, 1, rb, off); else q_ldm(1, rb, off);     /* movddup and cvtdq2pd read 8 bytes */
-    } else q_ldc(1, OFF_X(j->br));
-    q_ldc(0, OFF_X(j->ar));
+}
+/* the operation itself: v0 = destination (VEX: first source), v1 = source; returns the vreg that holds the result */
+static int jg_ssen_op(const JI *j, int k, int sz) {
     int res = 0;
     switch (k) {
+    case SN_MPSADBW: {
+        int so = (int)(j->imm & 3) * 4, dof = (int)((j->imm >> 2) & 1) * 4;
+        q_3(0x6E000000u | (u32) dof << 11, 2, 0, 0);         /* ext: the destination bytes from dof on */
+        q_log(0, 3, 3, 3);
+        for (int i = 0; i < 4; i++) {
+            q_3(0x6E000000u | (u32) i << 11, 4, 2, 2);                                         /* ext v4, v2, v2, #i */
+            q_2(0x4E000400u | (u32)((so + i) << 1 | 1) << 16, 5, 1);                           /* dup v5.16b, v1.b[so + i] */
+            q_3(0x6E207400u, 4, 4, 5); q_2(0x2F08A400u, 4, 4); q_v3(0, 1, 3, 3, 4);            /* uabd, uxtl, add .8h */
+        }
+        res = 3; break; }
     case SN_PMADDWD: q_3(0x0E60C000u, 2, 0, 1); q_3(0x4E60C000u, 3, 0, 1); q_3(0x4EA0BC00u, 0, 2, 3); break;          /* smull, smull2, addp .4s (wraps like pmaddwd) */
     case SN_PMADDUBSW:                                       /* unsigned dst bytes * signed src bytes, adjacent pairs added with signed saturation */
         q_2(0x2F08A400u, 2, 0); q_2(0x6F08A400u, 3, 0);      /* uxtl / uxtl2 v2, v3 = dst */
@@ -1248,6 +1291,16 @@ static void jg_ssen(const JI *j) {
     case SN_PMULH: q_3(sz ? 0x2E60C000u : 0x0E60C000u, 2, 0, 1); q_3(sz ? 0x6E60C000u : 0x4E60C000u, 3, 0, 1); q_3(0x4E405800u, 0, 2, 3); break;   /* (u|s)mull(2), uzp2 .8h */
     case SN_PMULHRSW: q_3(0x0E60C000u, 2, 0, 1); q_3(0x4E60C000u, 3, 0, 1); q_2(0x0F118C00u, 0, 2); q_2(0x4F118C00u, 0, 3); break;   /* rshrn / rshrn2 #15 */
     case SN_PMULDQ: q_2(0x0EA12800u, 0, 0); q_2(0x0EA12800u, 1, 1); q_3(0x0EA0C000u, 0, 0, 1); break;                      /* xtn, xtn, smull .2d */
+    case SN_UNPCK:                                           /* MMX punpck*: zip1 of the two 64-bit registers; the high form is its upper half */
+        q_3(0x4E003800u | (u32)(sz & 3) << 22, 0, 0, 1);
+        if (sz & 4) q_3(0x6E000000u | 8u << 11, 0, 0, 0);    /* ext v0.16b, v0.16b, v0.16b, #8 */
+        break;
+    case SN_PACKUS: q_2(0x2E212800u, 0, 0); break;           /* sqxtun v0.8b, v0.8h */
+    case SN_ABS: q_log(0, 2, 2, 2); q_v3(1, sz, 2, 2, 1); q_v3(6, sz, 0, 1, 2); break;         /* smax(x, 0 - x) */
+    case SN_CVTPS2PD:                                        /* two scalar fcvt d, s */
+        q_ins4s(3, 0, 1, 1); q_2(0x1E22C000u, 0, 1); q_2(0x1E22C000u, 3, 3); q_ins2d(0, 1, 3, 0); break;
+    case SN_CVTPD2PS:                                        /* two scalar fcvt s, d (each clears the rest of its vreg) */
+        q_ins2d(3, 0, 1, 1); q_2(0x1E624000u, 0, 1); q_2(0x1E624000u, 3, 3); q_ins4s(0, 1, 3, 0); break;
     case SN_PACKSS: q_2(0x0E214800u | (u32) sz << 22, 0, 0); q_2(0x4E214800u | (u32) sz << 22, 0, 1); break;              /* sqxtn, sqxtn2 */
     case SN_PHADD: {
         int lg = sz & 3;
@@ -1292,7 +1345,10 @@ static void jg_ssen(const JI *j) {
         u32 gt = (sz & 2) ? 0x6EE0E400u : 0x6EA0E400u;       /* fcmgt .2d / .4s */
         if (sz & 1) q_3(gt, 2, 0, 1); else q_3(gt, 2, 1, 0);
         q_3(0x6E601C00u, 2, 0, 1); res = 2; break; }         /* bsl v2, v0, v1 */
-    case SN_CMPP: vx_cmp((int)(j->imm & 7), sz, 2, 0, 1, 3); res = 2; break;                 /* legacy form: predicates 0..7 */
+    case SN_CMPP:                                            /* legacy form: predicates 0..7 */
+        vx_cmp((int)(j->imm & 7), sz & 1, 2, 0, 1, 3);
+        if (sz & 2) vx_lane0(sz == 2 ? 4 : 8, 0, 2); else res = 2;      /* cmpss / cmpsd: element 0 only, the rest of the destination stays */
+        break;
     case SN_HFP: {
         int pd = sz >> 2, op = sz & 3; u32 s = pd ? 1u << 22 : 0;
         if (op == 0) q_3(0x6E20D400u | s, 0, 0, 1);                                          /* faddp */
@@ -1319,7 +1375,224 @@ static void jg_ssen(const JI *j) {
         q_lanemask(sz, (unsigned) j->imm, 0, 3);
         break; }
     }
-    q_stc(res, OFF_X(j->ar));
+    return res;
+}
+static void vx_hz(int r);
+/* ---- VEX-only forms (SN_VSHUFPS and after). Memory is read before the first register write. */
+static void vx2_src(const JI *j, int bytes, int lo, int hi) {                /* the rm operand into vreg lo (and hi for 32 bytes) */
+    int rb, off;
+    if (j->bt != OT_MEM) { q_ldc(lo, OFF_X(j->br)); if (bytes == 32) q_ldc(hi, OFF_YH(j->br)); return; }
+    j_ea(j, &rb, &off); a_addi(off < 0, 5, rb, (u32)(off < 0 ? -off : off), 0);
+    if (bytes == 32) { q_ldm(hi, 5, 16); q_ldm(lo, 5, 0); }
+    else if (bytes == 16) q_ldm(lo, 5, 0);
+    else if (bytes >= 4) f_ldm(bytes, lo, 5, 0);
+    else { m_ld(2, 0, 0, 0, 5, 0); E(0x1E270000u | (u32) lo); }              /* fmov s, w0 */
+}
+static void jg_vx2(const JI *j) {
+    int k = j->t, sz = j->sz, L = j->hq, d = j->ar, s1 = j->hoff, imm = (int)(j->imm & 0xff), rb, off;
+    switch (k) {
+    case SN_VSHUFPS: case SN_VSHUFPD: case SN_VMOVLH: case SN_VMOVHL: case SN_VSHLV: case SN_VPERMILV:
+        vx2_src(j, L ? 32 : 16, 1, 5);
+        for (int h = 0; h <= L; h++) {
+            if (h) q_log(1, 1, 5, 5);
+            q_ldc(0, h ? OFF_YH(s1) : OFF_X(s1));
+            int res = 3;
+            if (k == SN_VSHUFPS) for (int i = 0; i < 4; i++) q_ins4s(3, i, i < 2 ? 0 : 1, (imm >> (2 * i)) & 3);
+            else if (k == SN_VSHUFPD) { q_ins2d(3, 0, 0, (imm >> (2 * h)) & 1); q_ins2d(3, 1, 1, (imm >> (2 * h + 1)) & 1); }
+            else if (k == SN_VMOVLH) { q_ins2d(3, 0, 0, 0); q_ins2d(3, 1, 1, 0); }
+            else if (k == SN_VMOVHL) { q_ins2d(3, 0, 1, 1); q_ins2d(3, 1, 0, 1); }
+            else if (k == SN_VSHLV) {                                        /* counts >= the width give 0 (sign fill for sra): clamp to the width, sshl / ushl */
+                const int lg = (sz & 1) ? 3 : 2, kind = sz >> 1;
+                q_dupx(lg == 3 ? 8 : 4, 2, lg == 3 ? 64 : 32);
+                q_3(0x6E203400u | (u32) lg << 22, 3, 1, 2); q_3(0x6E601C00u, 3, 2, 1);
+                if (kind) { q_log(0, 4, 4, 4); q_v3(1, lg, 3, 4, 3); }
+                q_3((kind == 2 ? 0x4E204400u : 0x6E204400u) | (u32) lg << 22, 3, 0, 3);
+            } else {                                                        /* vpermilps / pd with a vector control: tbl */
+                if (!sz) { q_dupx(4, 2, 3); q_log(2, 3, 1, 2); }
+                else { q_shi(2, 64, 3, 1, 1); q_dupx(8, 2, 1); q_log(2, 3, 3, 2); q_shi(6, 64, 3, 3, 3); q_3(0x4E802800u, 3, 3, 3); }
+                q_dupx(4, 2, sz ? 0x01010101u : 0x04040404u); q_v3(13, 2, 3, 3, 2);
+                if (!sz) q_dupx(4, 2, 0x03020100u); else q_dupx(8, 2, 0x0706050403020100ULL);
+                q_v3(0, 2, 3, 3, 2); q_3(0x4E000000u, 3, 0, 3);
+            }
+            q_stc(res, h ? OFF_YH(d) : OFF_X(d));
+        }
+        if (!L) vx_hz(d);
+        break;
+    case SN_VPERMD:
+        vx2_src(j, 32, 6, 7);
+        q_ldc(1, OFF_X(s1)); q_ldc(5, OFF_YH(s1));
+        for (int h = 0; h < 2; h++) {
+            q_dupx(4, 2, 7); q_log(2, 3, h ? 5 : 1, 2);
+            q_dupx(4, 2, 0x04040404u); q_v3(13, 2, 3, 3, 2); q_dupx(4, 2, 0x03020100u); q_v3(0, 2, 3, 3, 2);
+            q_3(0x4E002000u, 0, 6, 3); q_stc(0, h ? OFF_YH(d) : OFF_X(d));    /* tbl v0, {v6, v7}, v3 */
+        }
+        break;
+    case SN_VEXTEND: {                                                       /* vpmovsx / zx: sz & 7 = bw bd bq wd wq dq, bit 3 = signed */
+        static const u8 from[6] = { 0, 0, 0, 1, 1, 2 }, to[6] = { 1, 2, 3, 2, 3, 3 };
+        const int f = from[sz & 7], t = to[sz & 7], step = 16 >> (t - f);
+        vx2_src(j, step << L, 1, 5);
+        for (int h = 0; h <= L; h++) {
+            q_3(0x6E000000u | (u32)(h * step) << 11, 0, 1, 1);               /* ext: the next chunk of the source */
+            for (int e = f; e < t; e++) q_2(((sz & 8) ? 0x0F00A400u : 0x2F00A400u) | (u32)(8 << e) << 16, 0, 0);       /* sxtl / uxtl */
+            q_stc(0, h ? OFF_YH(d) : OFF_X(d));
+        }
+        if (!L) vx_hz(d);
+        break; }
+    case SN_VCVT:                                                            /* 0 ps2pd, 1 pd2ps, 2 dq2ps, 3 dq2pd */
+        vx2_src(j, (sz == 0 || sz == 3) ? 8 << L : 16 << L, 1, 5);
+        if (sz == 2) {
+            for (int h = 0; h <= L; h++) { q_2(0x4E21D800u, 0, h ? 5 : 1); q_stc(0, h ? OFF_YH(d) : OFF_X(d)); }
+            if (!L) vx_hz(d);
+        } else if (sz == 1) {
+            q_log(0, 4, 4, 4);
+            for (int h = 0; h <= L; h++) {
+                const int v = h ? 5 : 1;
+                q_ins2d(3, 0, v, 1); q_2(0x1E624000u, 0, v); q_2(0x1E624000u, 3, 3);
+                q_ins4s(4, 2 * h, 0, 0); q_ins4s(4, 2 * h + 1, 3, 0);
+            }
+            q_stc(4, OFF_X(d)); vx_hz(d);
+        } else {
+            for (int h = 0; h <= L; h++) {
+                q_3(0x6E000000u | (u32)(8 * h) << 11, 4, 1, 1);
+                if (sz == 0) { q_ins4s(3, 0, 4, 1); q_2(0x1E22C000u, 0, 4); q_2(0x1E22C000u, 3, 3); }
+                else { E(0x0E043C00u | 4u << 5 | 0u); E(0x0E0C3C00u | 4u << 5 | 1u); E(0x1E620000u | 0u << 5 | 0u); E(0x1E620000u | 1u << 5 | 3u); }
+                q_ins2d(0, 1, 3, 0); q_stc(0, h ? OFF_YH(d) : OFF_X(d));
+            }
+            if (!L) vx_hz(d);
+        }
+        break;
+    case SN_VRCP:                                                            /* sz bit 0: rsqrt, bit 1: scalar */
+        vx2_src(j, (sz & 2) ? 4 : L ? 32 : 16, 1, 5);
+        for (int h = 0; h <= L; h++) {
+            const int v = h ? 5 : 1;
+            if (sz & 1) q_2(0x6EA1F800u, v, v);
+            q_dupx(4, 2, 0x3F800000u); q_3(0x6E20FC00u, 2, 2, v);
+            if (sz & 2) { q_ldc(0, OFF_X(s1)); vx_lane0(4, 0, 2); q_stc(0, OFF_X(d)); } else q_stc(2, h ? OFF_YH(d) : OFF_X(d));
+        }
+        if (!L) vx_hz(d);
+        break;
+    case SN_VHALF:                                                           /* v(mov)lps / hps / lpd / hpd: sz bit 0 high half, bit 1 store */
+        if (sz & 2) {
+            j_ea(j, &rb, &off); q_ldc(0, OFF_X(d));
+            if (sz & 1) q_3(0x6E000000u | 8u << 11, 0, 0, 0);
+            f_stm(8, 0, rb, off);
+        } else {
+            vx2_src(j, 8, 1, 5); q_ldc(0, OFF_X(s1)); q_ins2d(0, sz & 1, 1, 0); q_stc(0, OFF_X(d)); vx_hz(d);
+        }
+        break;
+    case SN_VBCAST128: vx2_src(j, 16, 1, 5); q_stc(1, OFF_X(d)); q_stc(1, OFF_YH(d)); break;
+    case SN_VLOAD: vx2_src(j, L ? 32 : 16, 1, 5); q_stc(1, OFF_X(d)); if (L) q_stc(5, OFF_YH(d)); else vx_hz(d); break;
+    case SN_VFMAS: {                                                         /* sz: bit 0 pd, bit 1 fmsubadd, bits 2-3 0 = 132, 1 = 213, 2 = 231 */
+        const int dbl = sz & 1, order = sz >> 2;
+        const u32 w = dbl ? 1u << 22 : 0u;
+        vx2_src(j, L ? 32 : 16, 2, 5);
+        for (int h = 0; h <= L; h++) {
+            if (h) q_log(1, 2, 5, 5);
+            q_ldc(0, h ? OFF_YH(d) : OFF_X(d)); q_ldc(1, h ? OFF_YH(s1) : OFF_X(s1));
+            const int a = order == 0 ? 0 : 1, b = order == 1 ? 0 : 2, cc = order == 0 ? 1 : order == 1 ? 2 : 0;
+            q_log(1, 3, cc, cc); q_3(0x4E20CC00u | w, 3, a, b);                /* a * b + c */
+            q_2(0x6EA0F800u | w, 4, cc); q_3(0x4E20CC00u | w, 4, a, b);        /* a * b - c */
+            const int base = (sz & 2) ? 4 : 3, even = (sz & 2) ? 3 : 4;        /* fmaddsub: even lanes subtract, odd lanes add */
+            if (dbl) q_ins2d(base, 0, even, 0); else { q_ins4s(base, 0, even, 0); q_ins4s(base, 2, even, 2); }
+            q_stc(base, h ? OFF_YH(d) : OFF_X(d));
+        }
+        if (!L) vx_hz(d);
+        break; }
+    case SN_VMOVMSK:
+        for (int h = 0; h <= L; h++) {
+            q_ldc(0, h ? OFF_YH(j->br) : OFF_X(j->br));
+            q_shi(2, sz ? 64 : 32, 1, 0, sz ? 63 : 31);
+            if (!sz) E(0x6F001400u | 97u << 16 | 1u << 5 | 1u);
+            E(0x0E013C00u | 1u << 5 | 0u); E(0x0E113C00u | 1u << 5 | 1u);
+            a_logsh(1, 0, 0, 1, 0, sz ? 1 : 2);
+            if (L && !h) a_mov(2, 0);
+        }
+        if (L) a_logsh(1, 0, 2, 0, 0, sz ? 2 : 4);
+        g_st(0, d, 4, 0); break;
+    case SN_VPINSR: {
+        const int i = imm & ((16 >> sz) - 1);
+        if (j->bt == OT_MEM) { j_ea(j, &rb, &off); m_ld(1 << sz, 0, sz == 3, 0, rb, off); } else g_ld(0, j->br, sz == 3 ? 8 : 4, j->rex);
+        q_ldc(0, OFF_X(s1)); E(0x4E001C00u | (u32)((i << (sz + 1)) | 1 << sz) << 16); q_stc(0, OFF_X(d)); vx_hz(d);
+        break; }
+    default: break;
+    }
+}
+/* VEX.128 / VEX.256 forms of the same operations, one 128-bit lane at a time. Everything from memory is loaded before the first write, so a fault leaves every register as it was. */
+static void jg_vssen(const JI *j) {
+    int rb, off, k = j->t, sz = j->sz, L = j->hq, d = j->ar;
+    if (k >= SN_VSHUFPS) { jg_vx2(j); return; }
+    if (k == SN_PHMINPOS) { jg_ssen_ext(j); vx_hz(d); return; }
+    const int shift = k == SN_SHIFT, unary = k == SN_PSHUFW || k == SN_DUP;       /* shift: the count is one xmm for both lanes */
+    if (j->bt == OT_MEM) {
+        j_ea(j, &rb, &off);
+        a_addi(off < 0, 5, rb, (u32)(off < 0 ? -off : off), 0);
+        if (L && !shift) { q_ldm(5, 5, 16); q_ldm(1, 5, 0); }
+        else if (k == SN_DUP && sz == 0) f_ldm(8, 1, 5, 0); else if (k == SN_INSERTPS) f_ldm(4, 1, 5, 0); else q_ldm(1, 5, 0);
+    } else { q_ldc(1, OFF_X(j->br)); if (L && !shift) q_ldc(5, OFF_YH(j->br)); }
+    for (int h = 0; h <= L; h++) {
+        if (h && !shift) q_log(1, 1, 5, 5);
+        if (!unary) q_ldc(0, h ? OFF_YH(j->hoff) : OFF_X(j->hoff));
+        int res = jg_ssen_op(j, k, sz);
+        q_stc(res, h ? OFF_YH(d) : OFF_X(d));
+    }
+    if (!L) vx_hz(d);
+}
+static void jg_ssen(const JI *j) {
+    int rb, off, k = j->t, sz = j->sz;
+    fl_flush(j->lvb);                                        /* a memory access or the shift count compare */
+    if (j->sz2 == 1) { jg_vssen(j); return; }
+    if (k >= SN_RCP) { jg_ssen_ext(j); return; }
+    if (k == SN_PEXTR) {                                     /* umov w0, v1.<b|h|s|d>[i] */
+        int i = (int)(j->imm & (((j->mmx ? 8 : 16) >> sz) - 1));
+        vm_ldc(j->mmx, 1, j->br);
+        E((sz == 3 ? 0x4E003C00u : 0x0E003C00u) | (u32)((i << (sz + 1)) | 1 << sz) << 16 | 1u << 5 | 0u);
+        if (j->bt == OT_MEM) { j_ea(j, &rb, &off); m_st(1 << sz, 0, rb, off); } else g_st(0, j->ar, sz == 3 ? 8 : 4, j->rex);
+        return;
+    }
+    if (k == SN_MOVMSK) {                                    /* the sign bits of the lanes, gathered into a general register */
+        q_ldc(0, OFF_X(j->br));
+        q_shi(2, sz ? 64 : 32, 1, 0, sz ? 63 : 31);          /* ushr: 0 / 1 per lane */
+        if (!sz) E(0x6F001400u | 97u << 16 | 1u << 5 | 1u);  /* usra v1.2d, v1.2d, #31 */
+        E(0x0E013C00u | 1u << 5 | 0u);                       /* umov w0, v1.b[0] */
+        E(0x0E113C00u | 1u << 5 | 1u);                       /* umov w1, v1.b[8] */
+        a_logsh(1, 0, 0, 1, 0, sz ? 1 : 2);                  /* orr x0, x0, x1, lsl #1|#2 */
+        g_st(0, j->ar, 4, 0); return;
+    }
+    if (k == SN_PINSR) {                                     /* ins v0.<b|h|s|d>[i], w0 */
+        int i = (int)(j->imm & (((j->mmx ? 8 : 16) >> sz) - 1));
+        if (j->bt == OT_MEM) { j_ea(j, &rb, &off); m_ld(1 << sz, 0, sz == 3, 0, rb, off); } else g_ld(0, j->br, sz == 3 ? 8 : 4, j->rex);
+        vm_ldc(j->mmx, 0, j->ar);
+        E(0x4E001C00u | (u32)((i << (sz + 1)) | 1 << sz) << 16 | 0u << 5 | 0u);
+        vm_stc(j->mmx, 0, j->ar); return;
+    }
+    if (k == SN_MOVDQQ) {                                    /* the low 64 bits; movq2dq clears bits 64..127 (f_ldc zeroes the rest of the vreg) */
+        vm_ldc(!!sz, 0, j->br);
+        if (!sz) f_stc(8, 0, OFF_MM(j->ar)); else { f_stc(8, 0, OFF_X(j->ar)); E(0x6F00E400u | 1u); f_stc(8, 1, OFF_X(j->ar) + 8); }
+        return;
+    }
+    if (k == SN_CRC32) {                                     /* crc32c{b,h,w,x}: the x86 instruction is CRC-32C too. The source is read first (it may fault) */
+        if (j->bt == OT_MEM) j_ea(j, &rb, &off); else rb = off = 0;
+        j_opld(1, j, 1, sz, rb, off);
+        g_ld(0, j->ar, 4, j->rex);
+        E((sz == 8 ? 0x9AC05C00u : 0x1AC05000u | (u32)(sz == 1 ? 0 : sz == 2 ? 1 : 2) << 10) | 1u << 16 | 0u << 5 | 0u);
+        g_st(0, j->ar, 4, j->rex); return;
+    }
+    if (k == SN_ROUND && sz >= 2) {                          /* roundss / roundsd: element 0 only, the rest of the destination stays */
+        if (j->bt == OT_MEM) { j_ea(j, &rb, &off); f_ldm(sz == 2 ? 4 : 8, 1, rb, off); } else q_ldc(1, OFF_X(j->br));
+        q_ldc(0, OFF_X(j->ar));
+        q_frint(sz, (int) j->imm, 2, 1); vx_lane0(sz == 2 ? 4 : 8, 0, 2);
+        q_stc(0, OFF_X(j->ar)); return;
+    }
+    if (j->bt == OT_IMM) { a_movi(0, j->imm & 0xff); E(0x9E670001u); }      /* MMX shift by imm8: the count in d1 (fmov d1, x0) */
+    else if (j->bt == OT_MEM) {
+        j_ea(j, &rb, &off);
+        if (j->mmx || k == SN_CVTPS2PD) f_ldm(8, 1, rb, off); else if (k == SN_INSERTPS || (k == SN_CMPP && sz == 2)) f_ldm(4, 1, rb, off); else if ((k == SN_CMPP && sz == 3) || (k == SN_DUP && sz == 0) || k == SN_CVTDQ2PD) f_ldm(8, 1, rb, off); else q_ldm(1, rb, off);     /* movddup and cvtdq2pd read 8 bytes */
+    } else vm_ldc(j->mmx, 1, j->br);
+    vm_ldc(j->mmx, 0, j->ar);
+    if (j->mmx && (k == SN_PACKSS || k == SN_PACKUS || k == SN_PHADD || k == SN_PHADDSW)) {      /* these take both halves: join them into one 128-bit register */
+        q_3(0x4EC03800u, 0, 0, 1); q_log(1, 1, 0, 0);        /* zip1 v0.2d, v0.2d, v1.2d; mov v1, v0 */
+    }
+    vm_stc(j->mmx, jg_ssen_op(j, k, sz), j->ar);
 }
 
 /* ------------------------------------------------------------ AVX / AVX2 / FMA (JO_VX, see jdec_vx). Every source is loaded before anything is stored, so a fault leaves the registers as they were.
@@ -2518,12 +2791,20 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         q_stc(0, OFF_X(j->ar)); break; }
     case JO_PTEST:                                       /* ptest xmm, xmm/m128: ZF = (dst & src) == 0, CF = (src & ~dst) == 0, OF = SF = AF = PF = 0. Nothing else is written */
         fl_flush(j->lvb);
+        if (j->sz2 == 1) {                               /* vptest / vtestps / vtestpd, 128 or 256 bits: the same two masks, over both lanes, sign bits only for vtest */
+            vx2_src(j, j->hq ? 32 : 16, 1, 6);
+            if (!j->lva) break;
+            q_ldc(0, OFF_X(j->ar)); q_log(2, 2, 0, 1); q_log(3, 3, 1, 0);
+            if (j->hq) { q_ldc(0, OFF_YH(j->ar)); q_log(2, 4, 0, 6); q_log(3, 5, 6, 0); q_log(1, 2, 2, 4); q_log(1, 3, 3, 5); }
+            if (j->sz) { q_dupx(j->sz == 1 ? 4 : 8, 4, j->sz == 1 ? 0x80000000u : 0x8000000000000000ULL); q_log(2, 2, 2, 4); q_log(2, 3, 3, 4); }
+        } else {
         if (j->bt == OT_MEM) { j_ea(j, &rb, &off); q_ldm(1, rb, off); }          /* read even when the flags are dead: the access may fault */
         else if (j->lva) q_ldc(1, OFF_X(j->br));
         if (!j->lva) break;
         q_ldc(0, OFF_X(j->ar));
         q_log(2, 2, 0, 1);                               /* and v2, v0, v1 */
         q_log(3, 3, 1, 0);                               /* bic v3, v1, v0 */
+        }
         q_v3(15, 3, 4, 2, 2); q_log(1, 4, 4, 2); f_tox(8, 3, 4);                 /* x3 = v2.d[0] | v2.d[1]  (zip2 .2d brings the high half down) */
         q_v3(15, 3, 5, 3, 3); q_log(1, 5, 5, 3); f_tox(8, 5, 5);                 /* x5 = v3.d[0] | v3.d[1] */
         if (j->fuse == 3) {                              /* the jcc behind it (b / ae: fn 2, 3; e / ne: 4, 5) is the only reader: the host flags are what a sub would leave */

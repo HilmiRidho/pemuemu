@@ -606,8 +606,260 @@ static void j_x87_scale(u32 **sl) {
     a_mov(11, 2); a_mov(9, 3);
     j_x87_slot(0, NULL); j_x87_put();
 }
+/* ---- the rest of x87 that is plain integer work (JI.fx >= 25): 25 fnop / fdecstp / fincstp / ffree / ffreep, 26 fnstenv / fldenv / fnsave / frstor, 27 fbld, 28 fbstp,
+ * 29 fxtract, 30 fprem / fprem1.  Same rule as above: what is not plain leaves for the helper before anything changed.  x17 is clobbered by every guest access. */
+static void x_movr(int rd, int wide_off) { a_movi(17, (u64) wide_off); a_addsub(1, 0, 0, rd, RCPU, 17); }
+/* x17 = &st[(top + x[idx]) & 7], x[top] = top; uses x16 */
+static void j_x87_slotv(int top, int idx) {
+    a_addsub(0, 0, 0, 16, top, idx); a_andmask(16, 16, 3); x_movr(17, OFF_ST); a_addsh(17, 17, 16, 4);
+}
+/* leave unless "exponent 0" goes with "integer bit clear": the register and the 80-bit forms of everything else differ (unnormal, pseudo-denormal ...) */
+static void j_x87_canon(int m, int se, u32 **sl) {
+    a_andmask(16, se, 15); a_addsub(1, 1, 1, 31, 16, 31); a_cset(16, 1); x_lsr(10, m, 63);
+    a_log(1, 2, 0, 16, 16, 10); X_BAD(a_cbz_fwd(1, 16));
+}
+/* the st slot of x17 -> the 80-bit image: x2 = significand, x3 = sign / exponent. sl == NULL: already checked */
+static void j_x87_to80(u32 **sl) {
+    a_ldp(2, 3, 17, 0);
+    if (!X87_NATIVE) {
+        if (sl) { if (!a_logimm(1, 3, 31, 2, (1ULL << 49) - 1)) jpers_bad = 1; X_BAD(a_bcond_fwd(1)); }
+        x_extr(2, 3, 2, 49);
+        x_lsr(16, 3, 48); a_andmask(16, 16, 15);
+        u32 *z = a_cbz_fwd(0, 16); if (!a_logimm(1, 1, 2, 2, 1ULL << 63)) jpers_bad = 1; jpatch19(z);
+        x_lsr(3, 3, 48);
+    } else a_andmask(3, 3, 16);
+    if (sl) j_x87_canon(2, 3, sl);
+}
+/* fnstenv: the 28-byte image at [x5] (fcw, status word, full tag word, zeros); w9 = ftw scratch.  validate: leave for a register that the conversion does not take */
+static void j_x87_stenv(u32 **sl) {
+    a_ldst_u(0, 1, 9, RCPU, OFF_FTW); a_movi(11, 0); a_movi(4, 8);
+    u32 *loop = jcur;                                          /* physical register p = 7 .. 0 */
+    a_addi(1, 4, 4, 1, 0);
+    x_movr(17, OFF_ST); a_addsh(17, 17, 4, 4);
+    j_x87_to80(sl);                                            /* also the empty ones: fnsave stores them all */
+    a_movi(12, 3);
+    a_shv(1, 1, 16, 9, 4); a_andmask(16, 16, 1); u32 *empty = a_cbz_fwd(0, 16);
+    a_andmask(16, 3, 15); a_log(1, 1, 0, 10, 16, 2); a_movi(12, 1); u32 *zero = a_cbz_fwd(0, 10);
+    a_addi(1, 16, 16, 1, 0); a_movi(17, 0x7ffe); x_cmp(16, 17); a_movi(12, 0); u32 *normal = a_bcond_fwd(3);   /* b.lo: exponent 1 .. 0x7ffe */
+    a_movi(12, 2);
+    jpatch19(empty); jpatch19(zero); jpatch19(normal);
+    a_logsh(1, 11, 12, 11, 0, 2);                              /* tw = t | tw << 2 */
+    a_cbnz_back(4, loop);
+    /* x2 = fcw | status word << 32 */
+    a_ldst_u(1, 1, 0, RCPU, OFF_FSW); a_ldst_u(1, 1, 1, RCPU, OFF_FCW); a_ldst_u(2, 1, 3, RCPU, OFF_TOP);
+    a_log(0, 0, 1, 4, 0, 1); a_andmask(4, 4, 6);               /* pending unmasked */
+    a_movi(16, 0x477f); a_log(0, 0, 0, 0, 0, 16); a_logsh(1, 0, 0, 3, 0, 11);
+    u32 *none = a_cbz_fwd(0, 4); a_movi(16, 0x8080); a_log(0, 1, 0, 0, 0, 16); jpatch19(none);
+    a_logsh(1, 2, 1, 0, 0, 32);
+    m_st(8, 2, 5, 0); m_st(8, 11, 5, 8); a_movi(2, 0); m_st(8, 2, 5, 16); m_st(4, 2, 5, 24);
+}
+/* fldenv: fcw, fsw, top, ftw from [x5] */
+static void j_x87_ldenv(void) {
+    m_ld(2, 0, 0, 2, 5, 0); m_ld(2, 0, 0, 3, 5, 4); m_ld(2, 0, 0, 4, 5, 8);
+    a_ldst_u(1, 0, 2, RCPU, OFF_FCW);
+    a_movi(16, 0x477f); a_log(0, 0, 0, 2, 3, 16); a_ldst_u(1, 0, 2, RCPU, OFF_FSW);
+    x_lsr(3, 3, 11); a_andmask(3, 3, 3); a_ldst_u(2, 0, 3, RCPU, OFF_TOP);
+    /* ftw bit p = tag p != 3: the even bits of ~(tw & tw >> 1), packed together */
+    a_logsh(0, 4, 4, 4, 1, 1); a_log(0, 2, 1, 4, 4, 31);       /* and x4, x4, x4 lsr 1; eon with xzr = not */
+    if (!a_logimm(0, 0, 4, 4, 0x55555555u)) jpers_bad = 1;
+    a_logsh(1, 4, 4, 4, 1, 1); if (!a_logimm(0, 0, 4, 4, 0x33333333u)) jpers_bad = 1;
+    a_logsh(1, 4, 4, 4, 1, 2); if (!a_logimm(0, 0, 4, 4, 0x0f0f0f0fu)) jpers_bad = 1;
+    a_logsh(1, 4, 4, 4, 1, 4); a_ldst_u(0, 0, 4, RCPU, OFF_FTW);
+}
+static int j_x87_misc(const JI *j, u32 **sl) {
+    int k = j->fx, op = j->hb, mb = j->fxi, r = (mb >> 3) & 7, i = mb & 7;
+    if (k == 26) {                                             /* the environment: none of the four looks at a pending exception or touches C1 */
+        j_x87_addr(j);
+        if (op == 0xD9 && r == 4) { j_x87_ldenv(); return n_sl; }
+        if (op == 0xD9) {                                      /* fnstenv: masks every exception afterwards */
+            j_x87_stenv(sl);
+            a_ldst_u(1, 1, 0, RCPU, OFF_FCW); a_movi(16, 0x3f); a_log(0, 1, 0, 0, 0, 16); a_ldst_u(1, 0, 0, RCPU, OFF_FCW);
+            return n_sl;
+        }
+        if (r == 6) {                                          /* fnsave: environment, st(0..7), fninit */
+            j_x87_stenv(sl);
+            a_addi(0, 5, 5, 28, 0); a_movi(4, 0);
+            u32 *loop = jcur;
+            a_ldst_u(2, 1, 9, RCPU, OFF_TOP); j_x87_slotv(9, 4); j_x87_to80(NULL);
+            m_st(8, 2, 5, 0); m_st(2, 3, 5, 8);
+            a_addi(0, 5, 5, 10, 0); a_addi(0, 4, 4, 1, 0); a_addi(1, 16, 4, 8, 0); a_cbnz_back(16, loop);
+            a_movi(0, 0x37f); a_ldst_u(1, 0, 0, RCPU, OFF_FCW); a_ldst_u(1, 0, 31, RCPU, OFF_FSW); a_ldst_u(2, 0, 31, RCPU, OFF_TOP); a_ldst_u(0, 0, 31, RCPU, OFF_FTW);
+            return n_sl;
+        }
+        /* frstor: every access and every check in a first pass, so that the second one cannot fail */
+        a_addi(0, 9, 5, 28, 0); a_movi(4, 8);
+        u32 *check = jcur;
+        m_ld(8, 0, 0, 2, 9, 0); m_ld(2, 0, 0, 3, 9, 8); j_x87_canon(2, 3, sl);
+        a_addi(0, 9, 9, 10, 0); a_addi(1, 4, 4, 1, 0); a_cbnz_back(4, check);
+        j_x87_ldenv();
+        a_addi(0, 5, 5, 28, 0); a_movi(4, 0);
+        u32 *load = jcur;
+        m_ld(8, 0, 0, 2, 5, 0); m_ld(2, 0, 0, 3, 5, 8);
+        a_mov(11, 2); a_mov(9, 3);
+        a_ldst_u(2, 1, 3, RCPU, OFF_TOP); j_x87_slotv(3, 4); j_x87_put();
+        a_addi(0, 5, 5, 10, 0); a_addi(0, 4, 4, 1, 0); a_addi(1, 16, 4, 8, 0); a_cbnz_back(16, load);
+        return n_sl;
+    }
+    j_x87_enter(sl);
+    if (k == 25) {
+        if (op == 0xD9 && r == 6) {                            /* fdecstp / fincstp */
+            a_ldst_u(2, 1, 2, RCPU, OFF_TOP); a_addi(i == 6, 2, 2, 1, 0); a_andmask(2, 2, 3); a_ldst_u(2, 0, 2, RCPU, OFF_TOP);
+        } else if (op != 0xD9) {                               /* ffree (DD) / ffreep (DF, not st(0): that one underflows, left to the helper) */
+            a_ldst_u(2, 1, 2, RCPU, OFF_TOP); a_ldst_u(0, 1, 3, RCPU, OFF_FTW);
+            a_addi(0, 4, 2, (u32) i, 0); a_andmask(4, 4, 3);
+            a_movi(16, 1); a_shv(0, 0, 16, 16, 4); a_log(0, 0, 1, 3, 3, 16);
+            if (op == 0xDF) { a_shv(0, 1, 17, 3, 2); a_andmask(17, 17, 1); X_BAD(a_cbz_fwd(0, 17)); }
+            a_ldst_u(0, 0, 3, RCPU, OFF_FTW);
+            j_x87_clear_c1();
+            if (op == 0xDF) j_x87_pop();
+            return n_sl;
+        }
+        j_x87_clear_c1();
+        return n_sl;
+    }
+    if (k == 27) {                                             /* fbld: 18 packed BCD digits and a sign bit */
+        j_x87_addr(j);
+        m_ld(8, 0, 0, 2, 5, 0); m_ld(2, 0, 0, 3, 5, 8);
+        a_andmask(9, 3, 4); a_bfm(1, 0, 16, 3, 4, 7); a_movi(17, 10); a_mul(1, 16, 16, 17); a_addsub(1, 0, 0, 9, 9, 16);     /* byte 8 */
+        a_movi(4, 64);
+        u32 *loop = jcur;                                      /* bytes 7 .. 0 */
+        a_addi(1, 4, 4, 8, 0);
+        a_movi(17, 100); a_mul(1, 9, 9, 17);
+        a_shv(1, 1, 16, 2, 4); a_andmask(16, 16, 4); a_addsub(1, 0, 0, 9, 9, 16);
+        a_shv(1, 1, 16, 2, 4); a_bfm(1, 0, 16, 16, 4, 7); a_movi(17, 10); a_mul(1, 16, 16, 17); a_addsub(1, 0, 0, 9, 9, 16);
+        a_cbnz_back(4, loop);
+        a_movi(11, 0); a_movi(10, 0);                          /* (x11, x10) = significand, exponent */
+        u32 *zero = a_cbz_fwd(1, 9);
+        u32 *is0 = a_b_fwd();
+        jpatch19(zero);
+        a_clz(1, 4, 9); a_shv(1, 0, 11, 9, 4); a_movi(10, 16383 + 63); a_addsub(1, 1, 0, 10, 10, 4);
+        jpatch26(is0);
+        x_lsr(16, 3, 15); a_logsh(1, 9, 10, 16, 0, 15);        /* -0 keeps its sign */
+        a_ldst_u(2, 1, 4, RCPU, OFF_TOP); a_addi(1, 4, 4, 1, 0); a_andmask(4, 4, 3);
+        a_ldst_u(0, 1, 3, RCPU, OFF_FTW); a_shv(0, 1, 17, 3, 4); a_andmask(17, 17, 1); X_BAD(a_cbz_fwd(1, 17));
+        x_movr(17, OFF_ST); a_addsh(17, 17, 4, 4);
+        j_x87_put();
+        a_movi(16, 1); a_shv(0, 0, 16, 16, 4); a_log(0, 1, 0, 3, 3, 16); a_ldst_u(0, 0, 3, RCPU, OFF_FTW);
+        a_ldst_u(2, 0, 4, RCPU, OFF_TOP);
+        j_x87_clear_c1();
+        return n_sl;
+    }
+    if (k == 28) {                                             /* fbstp: st0 is a zero or a normal number whose rounded magnitude is below 10^18 */
+        j_x87_addr(j);
+        j_x87_slot(0, sl); j_x87_unpack_z(2, 3, sl);
+        a_movi(9, 0); a_movi(11, 0); a_movi(12, 0);
+        u32 *zero = a_cbz_fwd(0, 2);
+        a_andmask(16, 3, 15); a_movi(4, 16383); a_addsub(1, 1, 0, 16, 16, 4);                  /* x16 = E */
+        a_movi(4, 60); x_cmp(16, 4); X_BAD(a_bcond_fwd(10));
+        a_movi(9, 0); a_movi(10, 1);
+        a_movi(4, (u64) -1); x_cmp(16, 4); u32 *tiny = a_bcond_fwd(11);
+        u32 *half = a_bcond_fwd(0);
+        a_movi(4, 63); a_addsub(1, 1, 0, 4, 4, 16); a_shv(1, 1, 9, 2, 4);
+        a_addi(0, 4, 16, 1, 0); a_shv(1, 0, 10, 2, 4);
+        u32 *split = a_b_fwd();
+        jpatch19(half); a_mov(10, 2);
+        jpatch19(tiny); jpatch26(split);
+        j_x87_round(0);
+        a_addsub(1, 0, 0, 9, 9, 12);
+        a_movi(4, 1000000000000000000ULL); x_cmp(9, 4); X_BAD(a_bcond_fwd(2));
+        jpatch19(zero);
+        a_movi(10, 0); a_movi(4, 0);
+        u32 *loop = jcur;                                      /* two digits a byte */
+        a_movi(16, 100); a_div(1, 0, 17, 9, 16); a_msub(1, 2, 17, 16, 9); a_mov(9, 17);
+        a_movi(16, 10); a_div(1, 0, 17, 2, 16); a_msub(1, 2, 17, 16, 2); a_logsh(1, 2, 2, 17, 0, 4);
+        a_shv(1, 0, 17, 2, 4); a_log(1, 1, 0, 10, 10, 17);
+        a_addi(0, 4, 4, 8, 0); a_addi(1, 16, 4, 64, 0); a_cbnz_back(16, loop);
+        a_movi(16, 10); a_div(1, 0, 17, 9, 16); a_msub(1, 2, 17, 16, 9); a_logsh(1, 2, 2, 17, 0, 4);
+        x_lsr(16, 3, 15); a_logsh(1, 2, 2, 16, 0, 15);
+        m_st(8, 10, 5, 0); m_st(2, 2, 5, 8);
+        a_movi(12, 0); j_x87_setpe();                          /* C1 stays 0, as in x87m() */
+        j_x87_pop();
+        return n_sl;
+    }
+    if (k == 29) {                                             /* fxtract: st0 normal, room for the push */
+        j_x87_slot(0, sl); j_x87_unpack_z(2, 3, sl);
+        X_BAD(a_cbz_fwd(0, 2));
+        a_mov(11, 2);
+        x_lsr(9, 3, 15); x_lsl(9, 9, 15); a_movi(16, 16383); a_log(1, 1, 0, 9, 9, 16);         /* significand in [1, 2), same sign */
+        a_andmask(2, 3, 15); a_addsub(1, 1, 0, 2, 2, 16);                                      /* x2 = E */
+        a_ldst_u(2, 1, 4, RCPU, OFF_TOP); a_addi(1, 4, 4, 1, 0); a_andmask(4, 4, 3);
+        a_ldst_u(0, 1, 3, RCPU, OFF_FTW); a_shv(0, 1, 17, 3, 4); a_andmask(17, 17, 1); X_BAD(a_cbz_fwd(1, 17));
+        x_movr(17, OFF_ST); a_addsh(17, 17, 4, 4);
+        j_x87_put();
+        a_movi(16, 1); a_shv(0, 0, 16, 16, 4); a_log(0, 1, 0, 3, 3, 16); a_ldst_u(0, 0, 3, RCPU, OFF_FTW);
+        a_ldst_u(2, 0, 4, RCPU, OFF_TOP);
+        j_x87_fromint(11, 9);
+        j_x87_slot(1, NULL); j_x87_put();
+        j_x87_clear_c1();
+        return n_sl;
+    }
+    /* fprem / fprem1: exact shift and subtract.  st0 = (x2, x3), st1 = (x9, x10); x5 = quotient; x11 / x12 = exponents */
+    int near = i == 5;
+    j_x87_slot(1, sl); j_x87_unpack_z(9, 10, sl);
+    j_x87_slot(0, sl); j_x87_unpack_z(2, 3, sl);
+    X_BAD(a_cbz_fwd(0, 9));
+    a_movi(5, 0); a_movi(1, 0);                                /* quotient, C2 */
+    u32 *azero = a_cbz_fwd(0, 2);
+    a_andmask(11, 3, 15); a_andmask(12, 10, 15);
+    a_addsub(1, 1, 1, 4, 11, 12);                              /* x4 = d = ea - eb */
+    u32 *neg = a_bcond_fwd(4);                                 /* b.mi */
+    a_movi(16, 64); x_cmp(4, 16); u32 *full = a_bcond_fwd(11); /* d < 64 */
+    a_andmask(4, 4, 5); a_addi(0, 4, 4, 32, 0);                /* partial reduction: n = 32 + d % 32 steps at the scale of st0 */
+    a_addsub(1, 1, 0, 12, 11, 4); a_movi(1, 0x400);
+    jpatch19(full);
+    a_addsub(1, 1, 1, 16, 2, 9); a_csel(1, 2, 2, 16, 2); a_cset(5, 2);
+    u32 *nosteps = a_cbz_fwd(0, 4);
+    u32 *loop = jcur;
+    x_lsr(17, 2, 63); x_lsl(2, 2, 1); x_lsl(5, 5, 1);
+    a_addsub(1, 1, 1, 16, 2, 9); a_cset(10, 2); a_log(1, 1, 0, 17, 17, 10);
+    a_addsub(1, 1, 1, 31, 17, 31); a_csel(1, 1, 2, 16, 2); a_log(1, 1, 0, 5, 5, 17);
+    a_addi(1, 4, 4, 1, 0); a_cbnz_back(4, loop);
+    jpatch19(nosteps);
+    u32 *partial = a_cbz_fwd(1, 1);
+    if (near) {                                                /* round the quotient to nearest even */
+        a_addsub(1, 1, 0, 16, 9, 2); x_cmp(2, 16);
+        u32 *up = a_bcond_fwd(8);
+        u32 *below = a_bcond_fwd(1);
+        u32 *even = a_cbz_fwd(0, 5);                           /* tie: up only for an odd quotient */
+        a_andmask(17, 5, 1); u32 *even2 = a_cbz_fwd(0, 17);
+        jpatch19(up);
+        a_mov(2, 16); a_addi(0, 5, 5, 1, 0); if (!a_logimm(1, 2, 3, 3, 1ULL << 15)) jpers_bad = 1;
+        jpatch19(below); jpatch19(even); jpatch19(even2);
+    }
+    jpatch19(partial);
+    u32 *norm = a_b_fwd();
+    jpatch19(neg);                                             /* |st0| below the scale of st1 */
+    u32 *keep = NULL, *keep2 = NULL;
+    if (near) {
+        a_movi(16, (u64) -1); x_cmp(4, 16); keep = a_bcond_fwd(1);
+        x_cmp(2, 9); keep2 = a_bcond_fwd(9);                   /* b.ls */
+        a_addsub(1, 1, 0, 16, 2, 9); a_addsub(1, 1, 0, 2, 9, 16); a_movi(5, 1);                /* |st1| - |st0| at the scale of st0, sign flipped */
+        if (!a_logimm(1, 2, 3, 3, 1ULL << 15)) jpers_bad = 1;
+        a_mov(12, 11);
+    } else keep = a_b_fwd();
+    jpatch26(norm);
+    u32 *rzero = a_cbz_fwd(0, 2);
+    a_clz(1, 4, 2); a_shv(1, 0, 2, 2, 4);
+    a_addsub(1, 1, 1, 12, 12, 4); X_BAD(a_bcond_fwd(13));      /* b.le: a denormal result */
+    x_lsr(3, 3, 15); x_lsl(3, 3, 15); a_log(1, 1, 0, 3, 3, 12);
+    u32 *store = a_b_fwd();
+    jpatch19(rzero); x_lsr(3, 3, 15); x_lsl(3, 3, 15);
+    jpatch26(store);
+    a_mov(11, 2); a_mov(9, 3);
+    j_x87_slot(0, NULL); j_x87_put();
+    jpatch19(azero);
+    if (near) { jpatch19(keep); jpatch19(keep2); } else jpatch26(keep);
+    x_cmp(1, 31); a_csel(1, 1, 5, 31, 5);                      /* a partial reduction reports no quotient bits */
+    a_movi(16, 0x4700); a_log(0, 0, 1, 0, 0, 16); a_log(0, 1, 0, 0, 0, 1);
+    a_bfm(1, 0, 16, 5, 2, 2); a_logsh(1, 0, 0, 16, 0, 8);      /* q2 -> C0 */
+    a_bfm(1, 0, 16, 5, 1, 1); a_logsh(1, 0, 0, 16, 0, 14);     /* q1 -> C3 */
+    a_andmask(16, 5, 1); a_logsh(1, 0, 0, 16, 0, 9);           /* q0 -> C1 */
+    a_ldst_u(1, 0, 0, RCPU, OFF_FSW);
+    return n_sl;
+}
 static int j_x87_ext(const JI *j, u32 **sl) {
     n_sl = 0;
+    if (j->fx >= 25) return j_x87_misc(j, sl);
     int k = j->fx, op = j->hb, mb = j->fxi, r = (mb >> 3) & 7, i = mb & 7, mem = mb < 0xC0;
     if (k == 21) {
         if (op == 0xDB) {                                      /* fnclex / fninit: they do not look at pending exceptions */
