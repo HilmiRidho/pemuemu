@@ -1,0 +1,14 @@
+cqe32: 3 cqes
+  ud 7 res 0 flags 2 time 1
+  ud 7 res 1 flags 2 time 1
+  ud 7 res 2 flags 2 time 1
+cqe mixed: 6 cqes
+  ud 7 res 0 flags 8002 time 1
+  ud 7 res 1 flags 8002 time 1
+  ud 7 res 2 flags 8002 time 1
+plain ring: 1 cqes
+  ud 7 res -22 flags 0
+with payload: 0 cqes
+full cq: 2 cqes
+  ud 7 res 0 flags 2 time 1
+  ud 7 res 1 flags 2 time 1

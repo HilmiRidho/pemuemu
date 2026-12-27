@@ -84,7 +84,8 @@ struct core_bpf { uint16_t code; uint8_t jt, jf; uint32_t k; };                 
 struct sc_data { int32_t nr; uint32_t arch; uint64_t ip; uint64_t args[6]; };   /* struct seccomp_data: 64 bytes */
 struct sc_node { const struct sc_node *next; struct core_bpf *insn; uint32_t len; uint64_t seq; int tfd; };   /* immutable once published, never freed; tfd: the listener's filter side (USER_NOTIF), -1 = none */
 struct ur_res { uint32_t op_on, reg_on, allow, req, reg[2], op[8]; };      /* io_uring restrictions (struct io_restriction) */
-struct sc_task { const struct sc_node *own; int nnp, strict; struct ur_res ur; };            /* what a new thread inherits */
+struct ur_bpf;                                                                    /* io_uring BPF filters (uring_ext.inc.h) */
+struct sc_task { const struct sc_node *own; int nnp, strict; struct ur_res ur; const struct ur_bpf *ubpf; };            /* what a new thread inherits */
 
 static __thread struct sc_task core_sct;
 static const struct sc_node *sc_sync;     /* TSYNC filters, and every filter handed over by an exec: run by all threads */
@@ -94,6 +95,7 @@ static int sc_fd = -1;                         /* hidden --seccomp-fd: filters o
 
 #define PEMU_SC_ACTIVE() __builtin_expect(core_sct.own != NULL || __atomic_load_n(&sc_sync, __ATOMIC_ACQUIRE) != NULL || core_sct.strict || sc_gstrict, 0)
 static int sc_nnp(void) { return core_sct.nnp || sc_gnnp; }
+static int ur_bpf_fd = -1;                     /* hidden --uring-bpf-fd: task-wide io_uring BPF filters of the image that exec'd this one */
 static int opt_uring_res(const char *v) {                              /* --uring-res HEX: struct ur_res of the image that exec'd this one */
     unsigned char *b = (unsigned char *) &core_sct.ur; unsigned x;
     if (strlen(v) != 2 * sizeof core_sct.ur) return -1;

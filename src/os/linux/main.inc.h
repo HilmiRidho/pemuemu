@@ -27,6 +27,7 @@ int main(int argc, char**argv) {
     sysv_start();                                   /* System V IPC session (shm.inc.h): the launching pemu makes it, an execve'd one joins it; with or without a rootfs */
     pns_start();                                    /* PID namespaces: the session's table (pidns.inc.h) */
     pcap_pub();                                     /* the capability sets of this image in the shared table (fake_cap.inc.h) */
+    if (ur_bpf_import() < 0) return 127;            /* --uring-bpf-fd: the same for task-wide io_uring BPF filters */
     if (sc_import() < 0) return 127;                /* --seccomp-fd: the filters of the image that exec'd this one (fail closed) */
     if (start_monitor() < 0) return 1;
     if (getenv("PEMU_STRACE")) g_trace = 1;

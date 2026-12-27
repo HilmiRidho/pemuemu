@@ -7,8 +7,8 @@
  *   - mlockall: reports success, nothing is locked.
  *   - setrlimit(RLIMIT_NPROC): the host counts every process of the Android uid, not of the guest's user, so lowering it (rtkit: 3) breaks fork and
  *     pthread_create.  It is not applied.
- *   - /proc/pressure/memory (kernel/sched/psi.c): triggers with the kernel's rules, poll / ppoll report POLLPRI.  The host's stall times are out of
- *     reach, so pressure is ESTIMATED from the share of available memory (rte_stall_ppm).  epoll of a trigger is not emulated.
+ *   - /proc/pressure/memory (kernel/sched/psi.c): triggers with the kernel's rules, poll / ppoll / epoll report POLLPRI.  The host's stall times are out of
+ *     reach, so pressure is ESTIMATED from the share of available memory (rte_stall_ppm).  epoll: fake_proc.inc.h.
  * Pure C, no libc beyond host/rt/. */
 #define RTE_RR_FLAG 0x40000000                      /* SCHED_RESET_ON_FORK */
 #define RTE_CAP(c) PEMU_CAPABLE(c)
@@ -154,7 +154,8 @@ static long rte_poll(void *uf, unsigned long nf, long tmo_ms, long sm, const vol
         uint64_t now = rte_ms(); long slice = 100;
         if (tmo_ms >= 0) { long left = now >= end ? 0 : (long) (end - now); if (left < slice) slice = left; }
         short psi_rev[256]; int np = 0;
-        for (unsigned long i = 0; i < nf; i++) { psi_rev[i] = 0; if (t[i] && rte_psi_due(t[i], now)) { psi_rev[i] = (short) (a[i].ev & 2 /*POLLPRI*/); if (psi_rev[i]) np++; } }
+        for (unsigned long i = 0; i < nf; i++) { psi_rev[i] = 0; if (t[i] && rte_psi_due(t[i], now)) { psi_rev[i] = (short) (a[i].ev & 2 /*POLLPRI*/); }
+            if (t[i]) { psi_rev[i] |= (short) (a[i].ev & (0x1 | 0x4 | 0x40 | 0x100) /* DEFAULT_POLLMASK: always ready */); if (psi_rev[i]) np++; } }
         if (np) slice = 0;
         struct timespec ts = { slice / 1000, (slice % 1000) * 1000000L };
         long r = hs(HOP_ppoll, (long) a, (long) nf, (long) &ts, sm, 8, 0);

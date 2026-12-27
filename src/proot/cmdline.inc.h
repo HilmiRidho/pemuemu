@@ -51,6 +51,7 @@ static int core_opt(int argc, char **argv, int *a) {
     VOPT("-k", "--kernel-release", opt_kernel(v, 0));
     VOPT("-v", "--verbose", opt_verbose(v));
     VOPT(NULL, "--max-file-size", opt_maxfile(v));           /* no file of an image rootfs may reach this size (state.inc.h) */
+    VOPT(NULL, "--uring-bpf-fd", (ur_bpf_fd = atoi(v)) < 3 ? -1 : 0);   /* hidden: task io_uring BPF filters, as a sealed memfd */
     VOPT(NULL, "--uring-res", opt_uring_res(v));             /* hidden: task io_uring restrictions handed to a re-exec'd pemu */
     VOPT(NULL, "--fsize", opt_fsize(v));                     /* hidden: RLIMIT_FSIZE and quota handed to a re-exec'd pemu */
     VOPT(NULL, "--uts", opt_kernel(v, 1));                   /* hidden: state handed to a re-exec'd pemu */

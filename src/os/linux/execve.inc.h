@@ -9,6 +9,7 @@ static int is_guest_elf(const char*p) {                  /* an ELF file of this 
     return (h[4] == PEMU_ELF_CLASS && *(u16*)(h + 18) == PEMU_ELF_MACHINE) || (h[4] == ELFCLASS32 && *(u16*)(h + 18) == PEMU_ELF_MACHINE32);
 }
 static long do_execveat(int dirfd, const char*path, char**argv, char**envp, long flags);
+static long ur_bpf_export(int *fdout);                 /* uring_ext.inc.h */
 static long do_execve(const char*path, char**argv, char**envp) {
     if (img_on && path) {                                  /* execve("/proc/self/fd/N") of an fd of the image: what fexecve(N) does (systemd starts its units that way) */
         int pf = exec_fdpath(path); struct vfs_rec prc;
@@ -56,6 +57,10 @@ static long do_execve(const char*path, char**argv, char**envp) {
     { long se = sc_export(&scfd);
       if (se < 0) { exec_ids_undo(&ids); if (keep >= 0) host_close(keep); free(nv); return se; }
       if (scfd >= 0) { snprintf(scs, sizeof scs, "%d", scfd); nv[k++] = "--seccomp-fd"; nv[k++] = scs; } }
+    int ubfd = -1; char ubs[16];                           /* task io_uring BPF filters survive execve too (uring_ext.inc.h); no hand-over, no exec */
+    { long ue = ur_bpf_export(&ubfd);
+      if (ue < 0) { exec_ids_undo(&ids); if (keep >= 0) host_close(keep); if (scfd >= 0) host_close(scfd); free(nv); return ue; }
+      if (ubfd >= 0) { snprintf(ubs, sizeof ubs, "%d", ubfd); nv[k++] = "--uring-bpf-fd"; nv[k++] = ubs; } }
     char urs[2 * sizeof core_sct.ur + 1];                 /* task io_uring restrictions survive execve, with or without a rootfs */
     if (core_sct.ur.op_on || core_sct.ur.reg_on) {
         const unsigned char *b = (const unsigned char *) &core_sct.ur;

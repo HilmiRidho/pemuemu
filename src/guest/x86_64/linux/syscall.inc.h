@@ -666,6 +666,7 @@ static long gsys_raw(CPU*c, int*noset) {
     case 15: g_sigreturn(c); *noset = 1; return 0;
     case 232: case 281: {                             /* epoll_wait / epoll_pwait: guest events are packed (12 bytes) */
         int max = (int) a2; if (max <= 0 || max > 4096) return -EINVAL;
+        if (rte_nep) { long pr = rte_epoll_wait((int) a0, (uint8_t*) a1, max, (int) a3, n == 281 ? (long) a4 : 0, 0, rte_pending); if (pr != -ENOTSUP) return pr; }
         { long mr = mi_epoll_wait((int) a0, (uint8_t*) a1, max, (int) a3, n == 281 ? (long) a4 : 0); if (mr != -ENOTSUP) return mr; }      /* a set with /proc/mounts or mountinfo in it (fake_proc.inc.h) */
         struct epoll_event*ev = malloc(sizeof *ev * (size_t) max);
         if (!ev) return -ENOMEM;
@@ -679,6 +680,7 @@ static long gsys_raw(CPU*c, int*noset) {
         { const struct { int64_t s, ns; } *t = (const void*) a3; int tmo = -1;                                                              /* a set with a mounts file in it (fake_proc.inc.h) */
           if (t && (t->s < 0 || t->ns < 0 || t->ns >= 1000000000LL)) return -EINVAL;
           if (t) tmo = t->s > 2000000 ? 2000000000 : (int) ((t->s * 1000000000LL + t->ns + 999999) / 1000000);
+          if (rte_nep) { long pr = rte_epoll_wait((int) a0, (uint8_t*) a1, max, tmo, (long) a4, 0, rte_pending); if (pr != -ENOTSUP) return pr; }
           long mr = mi_epoll_wait((int) a0, (uint8_t*) a1, max, tmo, (long) a4); if (mr != -ENOTSUP) return mr; }
         struct epoll_event*ev = malloc(sizeof *ev * (size_t) max);
         if (!ev) return -ENOMEM;
@@ -691,6 +693,7 @@ static long gsys_raw(CPU*c, int*noset) {
     case 233: {                                       /* epoll_ctl: the x86_64 guest struct is packed (events@0, data@4, 12 bytes); the aarch64 host struct is not (data@8) */
         struct epoll_event ev, *p = NULL;
         if (a3) { memset(&ev, 0, sizeof ev); ev.events = *(u32u*) a3; ev.data.u64 = *(u64u*)(a3 + 4); p = &ev; }
+        { long mr; if (rte_psi_open && a1 <= 3 && rte_epoll((long) a0, (long) a1, (long) a2, p, &mr)) return mr; }      /* a fake PSI trigger */
         { long mr; if (a1 <= 3 && mi_epoll((long) a0, (long) a1, (long) a2, p, &mr)) return mr; }                 /* /proc/mounts, mountinfo: pollable (fake_proc.inc.h) */
         return hs(HOP_epoll_ctl, (long) a0, (long) a1, (long) a2, (long) p, 0, 0); }
     case 284: return hs(HOP_eventfd2, (long) a0, 0, 0, 0, 0, 0);

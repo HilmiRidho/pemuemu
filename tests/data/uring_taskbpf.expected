@@ -1,0 +1,19 @@
+nr_args 0: -22
+register: 0
+restrictions after: -1
+old ring: unix ok
+new ring: inet ok, unix denied
+ring DENY_REST: 0
+then: inet ok, unix denied
+strict size 0: -90
+bigger size: -90
+connect filter: 0
+connect allowed 0
+other port -13
+other address -13
+short address -13
+length 200 -22
+thread: inet ok, unix denied
+fork: inet ok, unix denied
+exec: inet ok, unix denied
+child status 0

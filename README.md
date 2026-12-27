@@ -75,11 +75,11 @@ Long forms: `--bind`, `--cwd`, `--env`, `--change-id`, `--link2symlink`, `--kern
 pemu is **not a security boundary**.
 
 - **Syscalls** follow Linux 7.3.6. The new mount API (`fsopen`, `move_mount`, `open_tree` ...), `listns` and `rseq` are not available. `futex_waitv` with several futexes needs Linux 5.16. i386 guests have no `io_uring`.
-- **io_uring** is emulated. Missing: zero-copy receive, `URING_CMD` except on sockets, socket TX timestamps and task-wide BPF filters.
+- **io_uring** is emulated. Missing: zero-copy receive, `URING_CMD` except on sockets, socket TX timestamps with `IP_RECVERR` or `SO_ZEROCOPY`.
 - **systemd as PID 1** (`pemu login NAME -- /sbin/init`): cgroups have no controllers and no accounting. Leave with `poweroff`, or `Ctrl-]` three times within a second.
   - Where the host refuses `AF_NETLINK` sockets (Android, most unprivileged Linux), mask `systemd-networkd`, `systemd-udevd` and `systemd-logind`.
   - If `dbus.socket` fails with `Address already in use`, start with a clean `/run`: `-b "$(mktemp -d):/run"`.
-- **rtkit, low-memory-monitor** (fake root, only where the host refuses): real-time policies and negative nice are recorded, not applied; `mlockall` locks nothing; lowering `RLIMIT_NPROC` is ignored; triggers on `/proc/pressure/memory` work with `poll` / `ppoll` (not `epoll`) and fire on an estimate from available memory; `chroot` in a rootfs works only for `/proc`.
+- **rtkit, low-memory-monitor** (fake root, only where the host refuses): real-time policies and negative nice are recorded, not applied; `mlockall` locks nothing; lowering `RLIMIT_NPROC` is ignored; triggers on `/proc/pressure/memory` work with `poll` / `ppoll` / `epoll` and fire on an estimate from available memory; `chroot` in a rootfs works only for `/proc`.
 - **power-profiles-daemon** needs no emulation (it has a `placeholder` driver). Its unit asks for `PrivateUsers=`, and user namespaces are refused: if it fails with `217/USER`, set `PrivateUsers=no` in a drop-in.
 - **PID fence**: signals and scheduling calls reach only the same login session. Not with `--host-pids` or `pemu -r`, and off (with a warning) if the host hides processes. `PEMU_PID_FENCE=0` disables it.
 - **Fake root** (`-i`, `--root-id`): virtual credentials and capabilities only.

@@ -341,6 +341,96 @@ static long mi_epoll_wait(int ep, uint8_t *out, int max, int tmo_ms, long sm) {
     free(h);
     return ret;
 }
+
+/* ---- epoll of a /proc/pressure/memory trigger (rtemu.inc.h; sd-event waits for memory pressure like this).  Same scheme as the mounts files above: an eventfd that
+ * never signals holds the place in the host set, the events are made here.  Kernel psi_trigger_poll(): always EPOLLIN | EPOLLOUT | EPOLLRDNORM | EPOLLWRNORM, EPOLLPRI
+ * once per event; EPOLLERR | EPOLLPRI while no trigger has been written.  The rest of the set (a mounts file included) is asked in slices of 100 ms. */
+struct rte_ep { int ep, fd, stand, fresh; uint32_t ev; uint64_t data, ino; };
+static struct rte_ep rte_eps[32];
+static int rte_nep;                                   /* entries in use: nothing is looked at while 0 */
+static void rte_ep_drop(struct rte_ep *e) { host_close(e->stand); e->stand = 0; rte_nep--; }
+/* 1: answered in *res (the call was about a trigger); op: 1 ADD, 2 DEL, 3 MOD */
+static int rte_epoll(long ep, long op, long fd, struct epoll_event *ev, long *res) {
+    core_lock();
+    struct rte_ep *e = NULL, *fr = NULL;
+    for (int i = 0; i < 32; i++) {
+        struct rte_ep *x = &rte_eps[i];
+        if (x->stand > 0 && x->ep == (int) ep && x->fd == (int) fd) e = x;
+        else if (x->stand <= 0 && !fr) fr = x;
+    }
+    struct stat st;
+    if (e && (host_fstat((int) fd, &st) != 0 || (uint64_t) st.st_ino != e->ino)) { rte_ep_drop(e); if (!fr) fr = e; e = NULL; }    /* closed, the number was reused */
+    if (!e) {
+        if (op != 1 || !rte_is_psi_fd((int) fd)) { core_unlock(); return 0; }
+        long sf = fr && ev && host_fstat((int) fd, &st) == 0 ? hs(HOP_eventfd2, 0, 0x80000 /*EFD_CLOEXEC*/, 0, 0, 0, 0) : -ENOSPC;
+        if (sf >= 0) {
+            *res = hs(HOP_epoll_ctl, ep, 1, sf, (long) ev, 0, 0);
+            if (*res == 0) { *fr = (struct rte_ep) { (int) ep, (int) fd, (int) sf, 1, ev->events, ev->data.u64, (uint64_t) st.st_ino }; rte_nep++; }
+            else host_close((int) sf);
+        } else *res = ev ? sf : -EFAULT;
+    } else if (op == 1) *res = -EEXIST;
+    else if (op == 2) { *res = hs(HOP_epoll_ctl, ep, 2, e->stand, 0, 0, 0); rte_ep_drop(e); }
+    else {
+        *res = hs(HOP_epoll_ctl, ep, op, e->stand, (long) ev, 0, 0);
+        if (*res == 0 && ev) { e->ev = ev->events; e->data = ev->data.u64; e->fresh = 1; }
+    }
+    core_unlock();
+    return 1;
+}
+/* epoll_wait / pwait / pwait2 on a set with a trigger.  out: the guest's packed events.  -ENOTSUP: the set has none. */
+static long rte_epoll_wait(int ep, uint8_t *out, int max, int tmo_ms, long sm, const volatile void *pend_flag, int (*pending)(const volatile void *)) {
+    int mine = 0;
+    core_lock(); for (int i = 0; i < 32; i++) if (rte_eps[i].stand > 0 && rte_eps[i].ep == ep) mine = 1; core_unlock();
+    if (!mine) return -ENOTSUP;
+    if (max <= 0 || max > 4096) return -EINVAL;
+    struct epoll_event *h = malloc(sizeof *h * (size_t) max);
+    if (!h) return -ENOMEM;
+    uint64_t end = rte_ms() + (tmo_ms < 0 ? 0 : (uint64_t) tmo_ms);
+    long ret;
+    for (;;) {
+        if (pending(pend_flag)) { ret = -EINTR; break; }
+        int n = 0;
+        uint64_t now = rte_ms();
+        core_lock();
+        for (int i = 0; i < 32 && n < max; i++) {
+            struct rte_ep *e = &rte_eps[i];
+            if (e->stand <= 0 || e->ep != ep) continue;
+            struct stat st;
+            struct epoll_event same; memset(&same, 0, sizeof same); same.events = e->ev; same.data.u64 = e->data;
+            if (host_fstat(e->fd, &st) != 0 || (uint64_t) st.st_ino != e->ino ||                  /* the trigger was closed */
+                hs(HOP_epoll_ctl, ep, 3, e->stand, (long) &same, 0, 0) < 0) { rte_ep_drop(e); continue; }  /* or the set, and its number reused */
+            if (!e->ev) continue;                                                                 /* disabled by ONESHOT */
+            struct rte_psi *t = rte_psi_of(e->fd);
+            uint32_t res = 0x1 | 0x4 | 0x40 | 0x100;
+            int event = 1;
+            if (!t) res |= MI_ERR | MI_PRI;
+            else if (rte_psi_due(t, now)) res |= MI_PRI;
+            else event = 0;
+            if ((e->ev & MI_ET) && !event && !e->fresh) continue;
+            e->fresh = 0;
+            uint32_t rep = res & (e->ev | MI_ERR | MI_HUP);
+            if (!rep) continue;
+            *(uint32_t*) (out + 12 * n) = rep; memcpy(out + 12 * n + 4, &e->data, 8); n++;
+            if (e->ev & MI_ONESHOT) e->ev = 0;
+        }
+        core_unlock();
+        long slice = 100;
+        if (tmo_ms >= 0) { long left = now >= end ? 0 : (long) (end - now); if (left < slice) slice = left; }
+        if (n) slice = 0;
+        if (n < max) {
+            long r = mi_epoll_wait(ep, out + 12 * n, max - n, (int) slice, sm);
+            if (r == -ENOTSUP) {
+                r = hs(HOP_epoll_pwait, ep, (long) h, max - n, slice, sm, 8);
+                for (long i = 0; i < r; i++) { uint8_t *g = out + 12 * (n + i); *(uint32_t*) g = h[i].events; memcpy(g + 4, &h[i].data.u64, 8); }
+            }
+            if (r < 0) { ret = n ? n : r; break; }
+            n += (int) r;
+        }
+        if (n || (tmo_ms >= 0 && rte_ms() >= end)) { ret = n; break; }
+    }
+    free(h);
+    return ret;
+}
 /* A memfd is always read-write, the /proc file it stands for was opened read-only: open it again with O_RDONLY, so that F_GETFL says so and a write is EBADF.
  * The descriptor keeps its number (the lowest free one, as open() promises).  When the reopen fails the read-write one stays (is_fake_ro answers F_GETFL). */
 static long fake_ro(long fd, long hf) {

@@ -184,16 +184,32 @@ static long ur_sock_cmd(struct ur *r, struct ur_req *q, long fd) {
 #define UR_BPF_SZ_STRICT 2u
 struct ur_flt { struct ur_flt *next; u32 len; struct core_bpf insn[]; };
 struct ur_bpf { struct ur_flt *f[UR_OP_LAST]; u8 deny[UR_OP_LAST]; };
-static u8 ur_bpf_pdu(u32 op) { return op == UR_OP_SOCKET ? 12 : (op == UR_OP_OPENAT || op == UR_OP_OPENAT2) ? 24 : 0; }
+static u8 ur_bpf_pdu(u32 op) { return op == UR_OP_SOCKET ? 12 : op == UR_OP_CONNECT ? 24 : (op == UR_OP_OPENAT || op == UR_OP_OPENAT2) ? 24 : 0; }
 static void ur_bpf_free(struct ur *r) {
     if (!r->bpf) return;
     for (int i = 0; i < UR_OP_LAST; i++) while (r->bpf->f[i]) { struct ur_flt *f = r->bpf->f[i]; r->bpf->f[i] = f->next; free(f); }
     free(r->bpf); r->bpf = NULL;
 }
-static long ur_bpf_run(struct ur *r, struct ur_req *q) {      /* 0 or -EACCES */
+/* what io_connect_prep + io_connect_bpf_populate do: the address is copied at submission, so the program cannot change it after the filter has seen it */
+static long ur_bpf_connect(struct ur_req *q, u8 *out) {
+    int len = (int) QOFF(q);
+    if (len < 0 || len > (int) sizeof q->sa) return -EINVAL;
+    memset(q->sa, 0, sizeof q->sa);
+    if (len && guest_copy(0, (void *) QADDR(q), q->sa, (size_t) len) < 0) return -EFAULT;
+    *(u64 *) (q->sqe + 16) = (u64) q->sa;
+    const u8 *a = (const u8 *) q->sa;
+    if (len < 2) return 0;
+    u16 fam = *(const u16 *) a; *(u32 *) out = fam;
+    if (fam == 2 /* AF_INET */ && len >= 16) { memcpy(out + 4, a + 2, 2); memcpy(out + 8, a + 4, 4); }
+    else if (fam == 10 /* AF_INET6 */ && len >= 24 /* SIN6_LEN_RFC2133 */) { memcpy(out + 4, a + 2, 2); memcpy(out + 8, a + 8, 16); }
+    return 0;
+}
+static long ur_bpf_run(struct ur *r, struct ur_req *q) {      /* 0, -EACCES, or what preparing the filter's data failed with */
     u8 op = QOP(q);
-    if (r->bpf->deny[op]) return -EACCES;
-    if (!r->bpf->f[op]) return 0;
+    const struct ur_bpf *set[2] = { r->tbpf, r->bpf };
+    int any = 0;
+    for (int s = 0; s < 2; s++) if (set[s]) { if (set[s]->deny[op]) return -EACCES; if (set[s]->f[op]) any = 1; }
+    if (!any) return 0;
     u64 ctx[8] = {0}; u8 *b = (u8 *) ctx;                     /* the size of struct seccomp_data, which sc_run() takes */
     ctx[0] = QUD(q); b[8] = op; b[9] = QFL(q); b[10] = ur_bpf_pdu(op);
     if (op == UR_OP_SOCKET) { u32 *s = (u32 *) (b + 16); s[0] = (u32) QFD(q); s[1] = (u32) QOFF(q) & 0xf; s[2] = QLEN(q); }
@@ -204,11 +220,12 @@ static long ur_bpf_run(struct ur *r, struct ur_req *q) {      /* 0 or -EACCES */
         if (!(how[0] & 010000000 /* O_PATH */)) how[0] |= 0100000 /* O_LARGEFILE, as the kernel's prep adds */;
         memcpy(b + 16, how, sizeof how);
     }
-    for (struct ur_flt *f = r->bpf->f[op]; f; f = f->next)
+    else if (op == UR_OP_CONNECT) { long e = ur_bpf_connect(q, b + 16); if (e < 0) return e; }
+    for (int s = 0; s < 2; s++) if (set[s]) for (const struct ur_flt *f = set[s]->f[op]; f; f = f->next)
         if (!sc_run(f->insn, f->len, (const struct sc_data *) ctx)) return -EACCES;
     return 0;
 }
-static long ur_reg_bpf(struct ur *r, u64 arg, u32 nr) {
+static long ur_bpf_parse(u64 arg, u32 nr, struct ur_flt **out, u32 *opp, u32 *flagsp) {
     u8 a[72]; long e;
     if (nr != 1) return -EINVAL;
     if (!arg || guest_copy(0, (void *) arg, a, sizeof a) < 0) return -EFAULT;
@@ -233,8 +250,75 @@ static long ur_reg_bpf(struct ur *r, u64 arg, u32 nr) {
         else if ((in->code == (PB_LD | PB_W | PB_ABS) && in->k >= UR_BPF_CTX) || in->code == (PB_ALU | PB_MOD | PB_K) || in->code == (PB_ALU | PB_MOD | PB_X)) { free(f); return -EINVAL; }
     }
     if ((e = sc_check(f->insn, len)) < 0) { free(f); return e; }
+    *out = f; *opp = op; *flagsp = flags;
+    return 0;
+}
+/* put f in front of b's list; DENY_REST denies every opcode that has no filter, neither in b nor in the set below it (base: the task's, for a ring) */
+static void ur_bpf_add(struct ur_bpf *b, const struct ur_bpf *base, struct ur_flt *f, u32 op, u32 flags) {
+    f->next = b->f[op]; b->f[op] = f;
+    if (flags & UR_BPF_DENY_REST) for (u32 i = 0; i < UR_OP_LAST; i++) if (i != op && !b->f[i] && !(base && base->f[i])) b->deny[i] = 1;
+}
+static long ur_reg_bpf(struct ur *r, u64 arg, u32 nr) {
+    struct ur_flt *f; u32 op, flags;
+    long e = ur_bpf_parse(arg, nr, &f, &op, &flags);
+    if (e) return e;
     if (!r->bpf && !(r->bpf = calloc(1, sizeof *r->bpf))) { free(f); return -ENOMEM; }
-    f->next = r->bpf->f[op]; r->bpf->f[op] = f;
-    if (flags & UR_BPF_DENY_REST) for (u32 i = 0; i < UR_OP_LAST; i++) if (i != op && !r->bpf->f[i]) r->bpf->deny[i] = 1;
+    ur_bpf_add(r->bpf, r->tbpf, f, op, flags);
+    return 0;
+}
+/* fd == -1 (io_register_bpf_filter_task).  A task's set is never changed or freed once installed: threads, children and rings share it, a new filter makes a copy */
+static long ur_reg_task_bpf(u64 arg, u32 nr) {
+    if (!sc_nnp() && !PEMU_CAPABLE(PCAP_SYS_ADMIN)) return -EACCES;
+    struct ur_flt *f; u32 op, flags;
+    long e = ur_bpf_parse(arg, nr, &f, &op, &flags);
+    if (e) return e;
+    struct ur_bpf *b = calloc(1, sizeof *b);
+    if (!b) { free(f); return -ENOMEM; }
+    if (core_sct.ubpf) memcpy(b, core_sct.ubpf, sizeof *b);
+    ur_bpf_add(b, NULL, f, op, flags);
+    core_sct.ubpf = b;
+    return 0;
+}
+/* execve: the set goes to the new image in a sealed memfd, one record {opcode, length} + instructions per filter, length 0 = deny */
+static long ur_bpf_export(int *fdout) {
+    const struct ur_bpf *b = core_sct.ubpf;
+    *fdout = -1;
+    if (!b) return 0;
+    long fd = host_syscall_e(HOP_memfd_create, "pemu-uring-bpf", 2 /* MFD_ALLOW_SEALING */);
+    if (fd < 0) return -errno;
+    int ok = 1;
+    for (u32 op = 0; op < UR_OP_LAST && ok; op++) {
+        u32 h[2] = { op, 0 };
+        if (b->deny[op] && host_write((int) fd, h, sizeof h) != (ssize_t) sizeof h) ok = 0;
+        for (const struct ur_flt *f = b->f[op]; f && ok; f = f->next) {
+            size_t n = (size_t) f->len * sizeof f->insn[0];
+            h[1] = f->len;
+            if (host_write((int) fd, h, sizeof h) != (ssize_t) sizeof h || host_write((int) fd, f->insn, n) != (ssize_t) n) ok = 0;
+        }
+    }
+    if (!ok || host_lseek((int) fd, 0, SEEK_SET) < 0 || host_fcntl((int) fd, 1033 /* F_ADD_SEALS */, 1 | 2 | 4 | 8) < 0) { host_close((int) fd); return -EIO; }
+    *fdout = (int) fd;
+    return 0;
+}
+static int ur_bpf_import(void) {                              /* 0, or -1: the image must not run without its filters */
+    int fd = ur_bpf_fd; ur_bpf_fd = -1;
+    if (fd < 0) return 0;
+    struct ur_bpf *b = calloc(1, sizeof *b);
+    int ok = 0;
+    while (b) {
+        u32 h[2];
+        ssize_t n = host_read(fd, h, sizeof h);
+        if (n == 0) { ok = 1; break; }
+        if (n != (ssize_t) sizeof h || h[0] >= UR_OP_LAST || h[1] > 4096) break;
+        if (!h[1]) { b->deny[h[0]] = 1; continue; }
+        struct ur_flt *f = malloc(sizeof *f + (size_t) h[1] * sizeof f->insn[0]);
+        if (!f) break;
+        f->len = h[1];
+        if (host_read(fd, f->insn, (size_t) h[1] * sizeof f->insn[0]) != (ssize_t) ((size_t) h[1] * sizeof f->insn[0]) || sc_check(f->insn, h[1]) < 0) { free(f); break; }
+        f->next = b->f[h[0]]; b->f[h[0]] = f;
+    }
+    host_close(fd);
+    if (!ok) return -1;
+    core_sct.ubpf = b;
     return 0;
 }

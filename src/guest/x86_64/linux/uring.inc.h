@@ -18,12 +18,11 @@
  *   - Links (IO_LINK / IO_HARDLINK), IO_DRAIN, CQE_SKIP_SUCCESS, LINK_TIMEOUT, multishot accept / recv / read / poll / timeout, ASYNC_CANCEL, timeouts with a completion
  *     count, provided buffers (legacy and ring), registered files and buffers, direct descriptors (file_index), eventfd, personalities, restrictions, probe,
  *     registered ring fds, NAPI registration (the settings and the static ids are kept and answered; no busy polling happens), EXT_ARG waits, SQE128 / CQE32, SQE_MIXED (NOP128 and URING_CMD128 take two entries), CQE_MIXED (a 32-byte CQE takes two slots, a filler CQE before the wrap), SQ_REWIND, RECVSEND_BUNDLE (several provided buffers in one send / recv, the append-retry of recv, a CQE per send bundle; SEND with IOSQE_BUFFER_SELECT), MEM_REGION (registered wait arguments, IORING_ENTER_EXT_ARG_REG), RW_ATTR (the PI attribute is validated; no file here has integrity metadata, so it answers EINVAL like a plain file), NO_MMAP, REGISTERED_FD_ONLY (with NO_MMAP: setup returns a registered ring index, no fd), R_DISABLED, CQ overflow list (IORING_FEAT_NODROP) are implemented, as are SQPOLL, URING_CMD
- *     on sockets, WAITID, FUTEX_WAIT / WAKE / WAITV, per-ring BPF filters and ring resizing (the last four in uring_ext.inc.h).
+ *     on sockets, WAITID, FUTEX_WAIT / WAKE / WAITV, BPF filters (per ring and task-wide, with the CONNECT data) and ring resizing (the last four in uring_ext.inc.h).
  *
  * Not implemented (answered like a kernel without the feature, and left out of IORING_REGISTER_PROBE so a program falls back):
- *   - zero-copy receive (RECV_ZC, zcrx: it takes a hardware receive queue of a network card), URING_CMD on files other than sockets (NVMe passthrough) and
- *     SOCKET_URING_OP_TX_TIMESTAMP,
- *     task-wide (fd -1) restrictions and BPF filters, a BPF payload for CONNECT.
+ *   - zero-copy receive (RECV_ZC, zcrx: it takes a hardware receive queue of a network card), URING_CMD on files other than sockets (NVMe passthrough),
+ *     SOCKET_URING_OP_TX_TIMESTAMP on a socket with IP_RECVERR or SO_ZEROCOPY.
  *   - Polling the ring fd with poll / epoll (a memfd is always readable).  After fork() the child keeps the ring but not the requests in flight; registered
  *     resources are per process.  A process that only received the ring fd (SCM_RIGHTS) can map the rings, not enter them.
  *
@@ -310,6 +309,7 @@ struct ur_req {
     u16 rev;                                          /* URS_POLL: the events that woke it */
     u32 svc;                                          /* POLL_ADD multishot: the io_uring_enter generation that last posted for it */
     struct ur_job *job;                               /* URS_WORK: the worker (uring_async.inc.h) */
+    u64 sa[16];                                       /* CONNECT under a BPF filter: the address the filter saw, and the one connected to */
     u64 how[8];                                       /* OPENAT2: struct open_how as it was at submission (ur_prep_how) */
     u64 blim; u32 bdone; u8 bpol;                     /* RECVSEND_BUNDLE send: bytes wanted by the next bundle, bytes of the current one already sent, it had to wait (then it ends after this bundle) */
     u8 big;                                           /* its CQE is a 32-byte one (NOP with CQE32): IORING_CQE_F_32 on a CQE_MIXED ring */
@@ -370,6 +370,7 @@ struct ur {
     u64 map_base;                                     /* where the current rings start in the memfd (IORING_REGISTER_RESIZE_RINGS appends new ones) */
     s64 sq_idle, sq_idle_dl;                          /* SQPOLL: sq_thread_idle in ns, when the ring counts as idle */
     u8 foreign;                                       /* SQPOLL ring inherited by fork(): the parent's thread consumes its SQ */
+    const struct ur_bpf *tbpf;                        /* the task's filters as they were at setup */
     struct ur_bpf *bpf;                               /* IORING_REGISTER_BPF_FILTER (uring_ext.inc.h) */
 };
 
@@ -877,7 +878,7 @@ static long ur_setup(u32 entries, u8 *pp) {
     r->no_sqarray = !!(flags & UR_SETUP_NO_SQARRAY);
     r->sq_array = r->no_sqarray ? NULL : (u32*) (r->rings + arr_off);
     r->enabled = !(flags & UR_SETUP_R_DISABLED); r->clock = 1; r->gen = 1;
-    r->res = core_sct.ur; r->res_inherited = core_sct.ur.reg_on;
+    r->res = core_sct.ur; r->res_inherited = core_sct.ur.reg_on; r->tbpf = core_sct.ubpf;
     if (flags & UR_SETUP_SQPOLL) {
         u32 idle = *(u32*) (pr + 16);
         r->sq_idle = (idle ? idle : 1000) * 1000000LL; r->sq_idle_dl = ur_mono() + r->sq_idle;
@@ -1227,6 +1228,49 @@ static int ur_bundle(struct ur *r, struct ur_req *q, long fd, s32 *res, u32 *fl)
     }
 }
 static int ur_wait_retry(struct ur_req *q) { q->state = URS_RETRY; q->deadline = ur_mono() + UR_RETRY_NS; return 1; }
+
+/* ---- SOCKET_URING_OP_TX_TIMESTAMP (Linux 7.3.6 io_uring/cmd_net.c io_uring_cmd_timestamp): multishot, one 32-byte CQE per TX timestamp of the socket error queue.
+ * The kernel picks the timestamps out of the queue; recvmsg() can only take its head, so nothing is read that could be lost: without SOF_TIMESTAMPING_OPT_TSONLY
+ * the timestamps carry payload (the kernel skips those too), and with IP(V6)_RECVERR or SO_ZEROCOPY, which queue other things, it is EOPNOTSUPP. */
+static int ur_cq_room32(struct ur *r) {
+    u32 tail = *ur_w(r, UR_RING_TAIL_CQ), used = tail - ur_ld(r, UR_RING_HEAD_CQ), need = 1;
+    if (r->flags & UR_SETUP_CQE_MIXED) need = (tail & r->cq_mask) + 1 == r->cq_entries ? 3 : 2;
+    return !r->ovf && used <= r->cq_entries && r->cq_entries - used >= need;
+}
+static int ur_opt_int(struct ur *r, long fd, int level, int name) { int v = 0; u32 l = 4; return SYS(55, fd, level, name, &v, &l, 0) < 0 ? 0 : v; }
+static int ur_tx_timestamp(struct ur *r, struct ur_req *q, long fd, s32 *res) {
+    if (!(r->flags & (UR_SETUP_CQE32 | UR_SETUP_CQE_MIXED))) { *res = -EINVAL; return 0; }
+    if (!q->armed) return ur_wait_poll(q, fd, 8 /* POLLERR */);              /* as io_cmd_poll_multishot: arm first */
+    if (!(ur_opt_int(r, fd, 1, 37 /* SO_TIMESTAMPING */) & (1 << 11) /* OPT_TSONLY */)) return ur_wait_retry(q);
+    if (ur_opt_int(r, fd, 0, 11 /* IP_RECVERR */) || ur_opt_int(r, fd, 41, 25 /* IPV6_RECVERR */) || ur_opt_int(r, fd, 1, 60 /* SO_ZEROCOPY */)) { *res = -EOPNOTSUPP; return 0; }
+    ur_flush_ovf(r);
+    int taken = 0;
+    for (;;) {
+        u64 ctl[32];
+        struct { void *name; u32 namelen, pad; void *iov; u64 iovlen; void *control; u64 controllen; u32 flags, pad2; } m;
+        memset(&m, 0, sizeof m); m.control = ctl; m.controllen = sizeof ctl;
+        if (!ur_cq_room32(r)) { *res = -ENOBUFS; return 0; }                /* checked first: a timestamp that was read cannot be put back */
+        if (SYS(47, fd, &m, 0x2000 | 0x40 /* MSG_ERRQUEUE | MSG_DONTWAIT */, 0, 0, 0) < 0) break;
+        taken = 1;
+        const s64 *ts = NULL; const u32 *ee = NULL;
+        for (u64 off = 0; off + 16 <= m.controllen; ) {                     /* cmsghdr: u64 len, int level, int type */
+            const u8 *c = (const u8*) ctl + off; u64 n = *(const u64*) c; int lv = *(const int*) (c + 8), ty = *(const int*) (c + 12);
+            if (n < 16 || n > m.controllen - off) break;
+            if (lv == 1 && (ty == 37 || ty == 65) && n >= 16 + 48) ts = (const s64*) (c + 16);      /* SCM_TIMESTAMPING: three timespecs */
+            if (((lv == 0 && ty == 11) || (lv == 41 && ty == 25)) && n >= 16 + 16) ee = (const u32*) (c + 16); /* struct sock_extended_err */
+            off += (n + 7) & ~7ULL;
+        }
+        if (!ts || !ee || ((const u8*) ee)[4] != 4 /* SO_EE_ORIGIN_TIMESTAMPING */) continue;
+        int hw = ts[4] || ts[5];
+        if (!hw && !ts[0] && !ts[1]) continue;
+        u32 fl = UR_CQE_F_MORE | (ee[2] /* ee_info: type */ << 17) | (hw ? 1u << 16 : 0) | ((r->flags & UR_SETUP_CQE_MIXED) ? UR_CQE_F_32 : 0);
+        ur_try_post(r, QUD(q), (s32) ee[3] /* ee_data: key */, fl, (u64) ts[hw ? 4 : 0], (u64) ts[hw ? 5 : 1]);
+    }
+    /* nothing to take but the descriptor still reports an event (a socket error, a hangup): POLLERR cannot be masked, so look again later */
+    struct { int fd; short ev, rev; } p = { (int) fd, 0, 0 };
+    if (!taken && SYS(7, &p, 1, 0, 0, 0, 0) > 0) return ur_wait_retry(q);
+    return ur_wait_poll(q, fd, 8);
+}
 
 static long ur_resolve(struct ur *r, struct ur_req *q) {         /* the descriptor of the SQE: a registered file or a plain one */
     s32 fd = QFD(q);
@@ -1593,7 +1637,12 @@ static int ur_exec(struct ur *r, struct ur_req *q, s32 *res, u32 *fl) {
 
     case UR_OP_WAITID: return ur_waitid(r, q, res);
     case UR_OP_FUTEX_WAIT: case UR_OP_FUTEX_WAKE: case UR_OP_FUTEX_WAITV: return ur_futex(r, q, res);
-    case UR_OP_URING_CMD: case UR_OP_URING_CMD128: RET(ur_sock_cmd(r, q, fd));
+    case UR_OP_URING_CMD: case UR_OP_URING_CMD128:
+        if ((u32) QOFF(q) == 4 /* SOCKET_URING_OP_TX_TIMESTAMP */ && !QXF(q)) {
+            int dom = 0; u32 dl = 4;
+            if (SYS(55, fd, 1 /* SOL_SOCKET */, 39 /* SO_DOMAIN */, &dom, &dl, 0) >= 0) return ur_tx_timestamp(r, q, fd, res);
+        }
+        RET(ur_sock_cmd(r, q, fd));
 
     /* ---- buffers */
     case UR_OP_PROVIDE_BUFFERS: {
@@ -1692,7 +1741,7 @@ static long ur_prep(struct ur *r, struct ur_req *q) {
         break;
     }
     if (op == UR_OP_OPENAT2) { long e = ur_prep_how(q); if (e < 0) return e; }
-    return r->bpf ? ur_bpf_run(r, q) : 0;
+    return (r->bpf || r->tbpf) ? ur_bpf_run(r, q) : 0;
 }
 
 static long ur_submit(struct ur *r, u32 nr) {
@@ -2086,7 +2135,7 @@ static long ur_reg_restrictions(struct ur *r, u64 arg, u32 nr) {
 
 /* fd == -1: restrictions of the task (io_register_restrictions_task), copied into every ring it sets up from now on */
 static long ur_reg_task_restrictions(u64 arg, u32 nr) {
-    if (core_sct.ur.op_on || core_sct.ur.reg_on) return -EPERM;
+    if (core_sct.ur.op_on || core_sct.ur.reg_on || core_sct.ubpf) return -EPERM;   /* task BPF filters count as registered restrictions */
     if (!sc_nnp() && !PEMU_CAPABLE(PCAP_SYS_ADMIN)) return -EACCES;
     if (nr != 1) return -EINVAL;
     u8 h[16]; long e = ur_gin(h, arg, sizeof h); if (e < 0) return e;       /* struct io_uring_task_restriction: flags, nr_res, resv[3] */
@@ -2258,7 +2307,7 @@ static long ur_napi_unregister(struct ur *r, u64 arg, u32 nr) {
 }
 
 /* ---- IORING_REGISTER_QUERY (uapi/linux/io_uring/query.h) and the "blind" opcodes ----
- * With fd == -1 the kernel takes no ring: SEND_MSG_RING, QUERY, and the task-wide RESTRICTIONS / BPF_FILTER (BPF_FILTER is not emulated: EINVAL).
+ * With fd == -1 the kernel takes no ring: SEND_MSG_RING, QUERY, and the task-wide RESTRICTIONS / BPF_FILTER.
  * QUERY is a chain of struct io_uring_query_hdr { next_entry, query_data, query_op, size, result, resv[3] } (40 bytes); each entry is answered in place:
  * `result` gets the error of that entry, `size` the bytes written, the rest of the guest's buffer (up to its own `size`) is zeroed. */
 #define UR_QUERY_OPCODES 0
@@ -2338,6 +2387,7 @@ static long ur_register_blind(u32 op, u64 arg, u32 nr) {
     case UR_REG_RESTRICTIONS: return ur_reg_task_restrictions(arg, nr);
     case UR_REG_SEND_MSG_RING: return ur_send_msg_ring(arg, nr);
     case UR_REG_QUERY: return ur_query(arg, nr);
+    case UR_REG_BPF_FILTER: return ur_reg_task_bpf(arg, nr);
     }
     return -EINVAL;
 }
