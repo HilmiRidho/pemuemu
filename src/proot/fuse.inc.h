@@ -63,7 +63,7 @@
  *     sent an INTERRUPT; no notification is ever handled; an error of FLUSH is not reported (nothing maps to the close() of a fetch);
  *   - the server must run as a separate process (or thread) from whoever first touches the mount: a server that touches its own mount before it reads
  *     requests would wait for itself, as it would on a real kernel;
- *   - at most FUSE_NTAB (32) mounts at a time in a session (FUSE mounts, squashfs / tmpfs mounts and plain binds made by mount(2) share the table); a server that dies without umount leaves its clients with ENOTCONN (their connection closes).
+ *   - at most FUSE_NTAB (PEMU_MAXB + 32) mounts at a time in a session (-b binds, FUSE mounts, squashfs / tmpfs mounts and plain binds made by mount(2) share the table); a server that dies without umount leaves its clients with ENOTCONN (their connection closes).
  * Pure C, no libc: only hs()/host_*() and the libc-free runtime of host/rt/ are used. */
 #ifndef PEMU_FUSE_H
 #define PEMU_FUSE_H
@@ -130,14 +130,18 @@ struct fuse_pollfd { int fd; short events, revents; };
 #define FUSE_POLLERR 8
 #define FUSE_POLLHUP 16
 /* ---- state of this process */
-#define FUSE_NTAB 32
+#define FUSE_NTAB (PEMU_MAXB + 32)                          /* every -b bind has a place, and 32 are left for mount(2) */
 struct fuse_tab_e { volatile uint32_t used; char g[PATH_MAX], h[PATH_MAX]; char fs[64], src[128]; uint32_t flags, uid, gid, opts; };   /* fs / src / flags / uid / gid / opts: what /proc/mounts shows */
 #define FUSE_OPT_ALLOW_OTHER 1u
 #define FUSE_OPT_DEFAULT_PERMS 2u
 struct fuse_minfo { char fs[64], src[128]; uint32_t flags, uid, gid, opts; int idx; };
 #define SQ_NLOOP 32                                         /* loop devices of a session (loopdev.inc.h) */
 struct sq_loop { volatile uint32_t used, kind, ino, flags, mounts; uint64_t off, szlimit, size; char h[PATH_MAX], name[64]; };      /* kind: 0 = no backing file, 1 = a host file (h), 2 = a file of the image (ino) */
-struct fuse_tab { volatile uint32_t gen, lpseen; struct fuse_tab_e e[FUSE_NTAB]; struct sq_loop lp[SQ_NLOOP]; volatile uint32_t no_mntns; };       /* lpseen: a loop device was ever opened (loopdev.inc.h) */       /* the shared table of mounts: gen is odd while an edit runs */
+/* virtual scheduling of rtemu.inc.h: shared by the processes of the session */
+#define RTE_N 256
+struct rte_ent { int tid, policy, prio, nice, has_policy, has_nice; uint64_t start; };
+struct rte_shared { volatile uint32_t lock; struct rte_ent e[RTE_N]; };
+struct fuse_tab { struct rte_shared rte; volatile uint32_t gen, lpseen; struct fuse_tab_e e[FUSE_NTAB]; struct sq_loop lp[SQ_NLOOP]; volatile uint32_t no_mntns; };       /* lpseen: a loop device was ever opened (loopdev.inc.h) */       /* the shared table of mounts: gen is odd while an edit runs */
 static char fuse_base[PATH_MAX];                        /* "<tmp>/.pemu-fuse-<uid>-<pid>/" (trailing slash, a real path); "" = FUSE off */
 static size_t fuse_bl;
 static pid_t fuse_owner;                                /* the launching pemu: removes fuse_base when the session ends */
@@ -902,15 +906,15 @@ static void bindtab_del(const char *g, const char *h) {
 }
 /* path_r(): another process mounted or unmounted a FUSE file system since we looked: make our bind table say the same */
 static void fuse_sync(void) {
-    static __thread struct { char g[PATH_MAX], h[PATH_MAX]; } snap[FUSE_NTAB]; int n;
+    static struct { char g[PATH_MAX], h[PATH_MAX]; } snap[FUSE_NTAB]; int n;       /* one per process, used under core_lock() */
     uint32_t g1;
+    core_lock();
     for (;;) {
         g1 = __atomic_load_n(&fuse_tab->gen, __ATOMIC_ACQUIRE); if (g1 & 1u) { sched_yield(); continue; }
         n = 0; for (int i = 0; i < FUSE_NTAB; i++) if (fuse_tab->e[i].used) { memcpy(snap[n].g, fuse_tab->e[i].g, PATH_MAX); memcpy(snap[n].h, fuse_tab->e[i].h, PATH_MAX); n++; }
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&fuse_tab->gen, __ATOMIC_RELAXED) == g1) break;
     }
-    core_lock();
     for (int i = 1; i < core_nb; i++) {                                    /* gone: our entry names a cache that is no longer in the table */
         int fz = fuse_on(core_b[i].h);
         if (core_b[i].off || (!fz && !core_b[i].tabbed)) continue;

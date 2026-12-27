@@ -53,7 +53,7 @@ static long pns_procpath(long dirfd, u64 gpath, struct pns_path *out) {
     char in[PATH_MAX], base[PATH_MAX], full[2 * PATH_MAX];
     if (!gpath || !pns_str(gpath, in, sizeof in) || !*in) return 0;
     size_t trusted = 0;                                 /* this much of `full` came from the host and already holds host numbers */
-    if (in[0] == '/') snprintf(full, sizeof full, "%.*s", PATH_MAX - 1, in);
+    if (in[0] == '/') snprintf(full, sizeof full, "%s%.*s", path_procroot && !under_proc(in) ? "/proc" : "", PATH_MAX - 8, in);   /* after chroot("/proc") */
     else {
         if (!(dirfd == AT_FDCWD ? pns_link("/proc/self/cwd", base, sizeof base) : pns_fdlink((int) dirfd, base, sizeof base))) return 0;
         if (core_on && dirfd == AT_FDCWD) snprintf(base, sizeof base, "%s", core_cwd);

@@ -65,6 +65,14 @@ static long sock_mirror_stat(const char *gc, struct img_st *o) {
     o->atime = (uint32_t) s.st_atime; o->mtime = (uint32_t) s.st_mtime; o->ctime = (uint32_t) s.st_ctime;
     return 0;
 }
+/* chown of a socket: the image answers ENOENT, as for chmod.  The new owner is NOT recorded (stat keeps showing the one above); the call succeeds for
+ * whoever could chown a file of the image.  -ENOENT: not a socket. */
+static long sock_mirror_chown(const char *gc, uint32_t uid, uint32_t gid) {
+    struct img_st st; long r = sock_mirror_stat(gc, &st); if (r < 0) return r;
+    uint32_t fu = 0, fg = 0;
+    if (PV_CRED(&fu, &fg) && ((uid != 0xffffffffu && uid != st.uid) || (gid != 0xffffffffu && gid != st.gid && gid != fg && !PV_INGRP(gid)))) return -EPERM;
+    return 0;
+}
 /* ---- AF_UNIX addresses (bind, connect, sendto, sendmsg, sendmmsg) and their results (getsockname,
  * getpeername, recvfrom, recvmsg, accept). Guest paths map to host paths and back.
  * unix_prep: 0 = unchanged, 1 = rewritten into *o (close *tfd afterwards if >= 0), <0 = -errno.

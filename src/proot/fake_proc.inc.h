@@ -356,6 +356,13 @@ static long fake_ro(long fd, long hf) {
 /* memfd with the fake content; LONG_MIN = `g` is not a fake file */
 static long fakeproc_open(const char *g, long hf) {
     if (strncmp(g, "/proc/", 6)) return LONG_MIN;
+    if (rte_psi_wanted(g)) {                                  /* rtemu.inc.h: reads as an idle system, takes one trigger */
+        static const char idle[] = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+        long pf = hs(HOP_memfd_create, (long) "pemu-psi", (hf & O_CLOEXEC) ? 1 : 0, 0, 0, 0, 0);
+        if (pf < 0) return pf;
+        if (host_write((int) pf, idle, sizeof idle - 1) != (long) sizeof idle - 1 || host_lseek((int) pf, 0, SEEK_SET) < 0) { host_close((int) pf); return -EIO; }
+        rte_psi_open = 1; return pf;
+    }
     char b[PEMU_FP]; int n = fakeproc(g, b, sizeof b);
     if (n < 0) return LONG_MIN;
     int wr = (hf & (O_WRONLY | O_RDWR)) != 0;

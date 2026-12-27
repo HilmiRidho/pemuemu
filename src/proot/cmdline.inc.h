@@ -254,7 +254,16 @@ static int core_finish(void) {
         }
         ord[k] = i;
     }
-    for (int k = 0; k < no; k++) { const struct core_pb *b = &core_pb[ord[k]]; bind_user(b->h, b->g, b->must); }
+    /* They also go into the session's shared mount table, as binds made by mount(2) do: the `umount` that runs is a child process, and without
+     * this it only edited its own copy of the bind table ("Failed unmounting sdcard.mount" at a systemd shutdown).  Not in a re-exec'd pemu: the
+     * entries are there already, or were removed. */
+    for (int k = 0; k < no; k++) {
+        const struct core_pb *b = &core_pb[ord[k]];
+        if (bind_user(b->h, b->g, b->must) != 0 || core_reexec) continue;
+        for (int i = 1; i < core_nb; i++) if (!core_b[i].off && !core_b[i].raw && core_b[i].ord == core_ord) {
+            bindtab_pub(core_b[i].g, core_b[i].h); core_b[i].tabbed = 1;
+        }
+    }
     if (init_cwd() < 0) return -1;
     if (core_verbose > 0) {
         for (int i = 0; i < core_nb; i++) if (!core_b[i].off) {

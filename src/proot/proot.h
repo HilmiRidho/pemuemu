@@ -94,6 +94,7 @@ static void vfs_fifo_drop(uint32_t ino);
 #include "deny.inc.h"
 #include "pidfence.inc.h"
 #include "seccomp.inc.h"
+#include "rtemu.inc.h"         /* virtual real-time scheduling, mlockall, /proc/pressure/memory (rtkit, low-memory-monitor) */
 #include "fake_proc.inc.h"
 #include "open.inc.h"
 #include "audio.inc.h"         /* --audio: dummy ALSA /dev/snd (controlC0, pcmC0D0p) */

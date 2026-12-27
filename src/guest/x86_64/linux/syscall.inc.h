@@ -86,6 +86,7 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     case 170: case 171: { long r; if (set_uts_name(n == 171, (const char*) a0, (size_t) a1, &r)) RET(r);
                           RET(core_force(hs(n == 170 ? HOP_sethostname : HOP_setdomainname, (long) a0, (long) a1, 0, 0, 0, 0))); }
     }
+    if (fakeroot && rte_sys(n, a0, a1, a2, a3, res)) return 1;       /* RT scheduling, mlockall, PSI triggers (proot/rtemu.inc.h) */
     if (fakeroot) switch (n) {                    /* identity: proot's fake_id0 */
     case 102: RET(idcall(PEMU_GETUID, 0, 0, 0));      case 107: RET(idcall(PEMU_GETEUID, 0, 0, 0));
     case 104: RET(idcall(PEMU_GETGID, 0, 0, 0));      case 108: RET(idcall(PEMU_GETEGID, 0, 0, 0));
@@ -391,6 +392,7 @@ static long xattrat_map(u64 *n, u64 *a0, u64 *a1, u64 *a2, u64 *a3, u64 *a4, u64
  * must be openable for reading, and a symlink (AT_SYMLINK_NOFOLLOW) cannot be opened, so it answers EOPNOTSUPP; a file system without that ioctl answers EOPNOTSUPP. */
 static long gsys_body(CPU *c, int *noset);
 static unsigned g_futex_rq;                                 /* the number of futex requeues so far (see the untimed FUTEX_WAIT in gsys_raw) */
+static int rte_pending(const volatile void *p) { (void) p; return *PENDP() != 0; }
 static long gsub(CPU *c, u64 n, u64 a0, u64 a1, u64 a2, u64 a3) {
     u64 sv[7] = { c->r[RAX], c->r[RDI], c->r[RSI], c->r[RDX], c->r[10], c->r[8], c->r[9] }; int ns = 0;
     c->r[RAX] = n; c->r[RDI] = a0; c->r[RSI] = a1; c->r[RDX] = a2; c->r[10] = a3; c->r[8] = 0; c->r[9] = 0;
@@ -519,6 +521,11 @@ static long gsys_raw(CPU*c, int*noset) {
             if (fr != -ETIMEDOUT) return fr;
             if (__atomic_load_n(&g_futex_rq, __ATOMIC_SEQ_CST) != rq0) return 0;
         }
+    }
+    if (rte_npsi && (n == 7 || n == 271)) {                /* a set with a fake PSI trigger (proot/rtemu.inc.h) */
+        long tmo = (int) a2 < 0 ? -1 : (long) (int) a2;
+        if (n == 271) { u64 ts[2]; tmo = -1; if (a2) { if (guest_copy(0, (void*) a2, ts, 16) < 0) return -EFAULT; tmo = (long) (ts[0] * 1000 + ts[1] / 1000000); } }
+        long pr = rte_poll((void*) a0, (unsigned long) a1, tmo, n == 271 ? (long) a3 : 0, 0, rte_pending); if (pr != -ENOTSUP) return pr;
     }
     switch (n) {
 #ifdef HAVE_JIT

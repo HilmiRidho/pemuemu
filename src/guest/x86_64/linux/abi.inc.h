@@ -26,11 +26,25 @@ static void cv_stat(const struct stat*s, u8*g, const struct own_ov*ov) {   /* ov
     *(s64*)(g + 88) = s->st_mtim.tv_sec; *(s64*)(g + 96) = s->st_mtim.tv_nsec;
     *(s64*)(g + 104) = s->st_ctim.tv_sec; *(s64*)(g + 112) = s->st_ctim.tv_nsec;
 }
+/* The owner of /proc/<pid> is that process's user.  The general mapping shows the host user's files as the CALLER's, so uid 101 (rtkit) took a root
+ * process for its own.  Only the directory itself, by a path: what rtkit-daemon compares with the uid of its D-Bus client. */
+static void proc_owner(const char *p, const struct stat *st, struct own_ov *ov) {
+    if (!fakeroot || ov->valid || !p || st->st_uid != huid || !S_ISDIR(st->st_mode)) return;
+    if (under_proc(p)) p += 5; else if (!path_procroot || p[0] != '/') return;
+    while (*p == '/') p++;
+    int pid = 0; for (; *p >= '0' && *p <= '9' && pid < 100000000; p++) pid = pid * 10 + (*p - '0');
+    struct idslot s;
+    if (!pid || *p) return;
+    if (pid == (int) host_getpid()) { ov->uid = core_uid[1]; ov->gid = core_gid[1]; }
+    else if (idtab_lookup((pid_t) pid, &s)) { ov->uid = s.eu; ov->gid = s.eg; }
+    else { ov->uid = PEMU_PUID(st->st_uid); ov->gid = PEMU_PGID(st->st_gid); }        /* wrote nothing down: the session's base ids, as for its status */
+    ov->valid = 1;
+}
 static long g_stat(long dirfd, const char*p, u8*out, long flags) {
     struct stat st;
     struct own_ov ov = {0};
     long r = callat_ov(HOP_newfstatat, dirfd, p, !(flags & 0x100), (long) &st, flags, 0, 0, &ov);
-    if (r == 0) cv_stat(&st, out, &ov);
+    if (r == 0) { proc_owner(p, &st, &ov); cv_stat(&st, out, &ov); }
     return r;
 }
 #ifndef MAP_FIXED_NOREPLACE

@@ -79,10 +79,12 @@ pemu is **not a security boundary**.
 - **systemd as PID 1** (`pemu login NAME -- /sbin/init`): cgroups have no controllers and no accounting. Leave with `poweroff`, or `Ctrl-]` three times within a second.
   - Where the host refuses `AF_NETLINK` sockets (Android, most unprivileged Linux), mask `systemd-networkd`, `systemd-udevd` and `systemd-logind`.
   - If `dbus.socket` fails with `Address already in use`, start with a clean `/run`: `-b "$(mktemp -d):/run"`.
+- **rtkit, low-memory-monitor** (fake root, only where the host refuses): real-time policies and negative nice are recorded, not applied; `mlockall` locks nothing; lowering `RLIMIT_NPROC` is ignored; triggers on `/proc/pressure/memory` work with `poll` / `ppoll` (not `epoll`) and fire on an estimate from available memory; `chroot` in a rootfs works only for `/proc`.
+- **power-profiles-daemon** needs no emulation (it has a `placeholder` driver). Its unit asks for `PrivateUsers=`, and user namespaces are refused: if it fails with `217/USER`, set `PrivateUsers=no` in a drop-in.
 - **PID fence**: signals and scheduling calls reach only the same login session. Not with `--host-pids` or `pemu -r`, and off (with a warning) if the host hides processes. `PEMU_PID_FENCE=0` disables it.
 - **Fake root** (`-i`, `--root-id`): virtual credentials and capabilities only.
 - **Namespaces**: PID namespaces are emulated (at most 128 namespaces, 32768 tasks). There is no mount namespace, so binds stay session-wide and systemd starts services without their sandbox. Other new namespaces are refused.
-- **FUSE / AppImage**: read-only snapshot, writes stay in the cache, big files are fetched whole, no device nodes. At most 32 mounts per session, shared with squashfs, tmpfs and binds.
+- **FUSE / AppImage**: read-only snapshot, writes stay in the cache, big files are fetched whole, no device nodes. At most 96 mounts per session, shared with squashfs, tmpfs and binds (`-b` included).
 - **Rootfs**: in an image, a directory cannot be bound elsewhere, and `mount --bind FILE FILE` copies the content. No cloud or desktop variants, no BSDs, no zstd dictionaries. Old directory rootfs are not found.
 
 ## Files and environment

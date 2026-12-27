@@ -235,6 +235,8 @@ static long core_chroot(const char *path) {
     long r = core_path(AT_FDCWD, path, 1, h, sizeof h, gc); if (r < 0) return r;
     if (r == 1) return -EPERM;
     if (!strcmp(gc, "/")) return 0;
+    /* rtkit-daemon confines itself to /proc and then opens "/<pid>/stat": only that new root is emulated.  It does not stop "..", and execve forgets it. */
+    if (img_on && !strcmp(gc, "/proc")) { path_procroot = 1; core_lock(); strcpy(core_cwd, "/proc"); core_unlock(); (void) !host_chdir("/proc"); return 0; }
     if (img_on) return PLOG_REFUSE(EPERM, "chroot: not supported with an image rootfs (the root is the image file system)");
     if (host_stat(h, &st) < 0) return -errno;
     if (!S_ISDIR(st.st_mode)) return -ENOTDIR;

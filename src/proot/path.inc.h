@@ -123,8 +123,13 @@ static int audit_proc_file(const char *g) {
     if (!strncmp(p, "task/", 5)) { p += 5; while (*p >= '0' && *p <= '9') p++; if (*p != '/') return 0; p++; }
     return p == b;
 }
+static int path_procroot;              /* this process did chroot("/proc") in an image rootfs (mount.inc.h): its absolute paths start there */
+/* already below /proc: pns_procpath() translates the PID of such a path and hands it on in this form (the new root has no "proc" of its own) */
+static int under_proc(const char *p) { return !strncmp(p, "/proc", 5) && (!p[5] || p[5] == '/'); }
 static long path_r(long dfd, const char *p, int follow, char *host, size_t hsz, char *gout, unsigned rf) {
     if (!core_on || !p || !*p) return 1;
+    char pr[PATH_MAX];
+    if (path_procroot && p[0] == '/' && !under_proc(p) && !(rf & PEMU_RS_IN_ROOT)) { if (snprintf(pr, sizeof pr, "/proc%s", p) >= (int) sizeof pr) return -ENAMETOOLONG; p = pr; }
     fuse_sync_check();                                   /* a FUSE mount made or removed by another process (fuse.inc.h) */
     char base[PATH_MAX], gc[PATH_MAX]; long fd2g_img = 0;
     if (p[0] == '/' && !(rf & PEMU_RS_IN_ROOT)) strcpy(base, "/");

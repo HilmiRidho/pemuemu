@@ -465,7 +465,9 @@ static int img_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *
         const char *p = (const char*) (n == 260 ? a1 : a0); u64 u = n == 260 ? a2 : a1, g = n == 260 ? a3 : a2; long dfd = n == 260 ? (long) a0 : (long) AT_FDCWD;
         int fol = n == 260 ? !(a4 & 0x100) : n == 92, ofd = pis_fdref(dfd, p, n == 260 && (a4 & 0x1000), fol, &rc);
         if (ofd >= 0) { r = vfs_chown_ino(rc.ino, (uint32_t) u, (uint32_t) g); if (r == 0) PV_NOTIFY_FD(PVN_ATTRIB, ofd, rc.ino); RET(r); }
-        PATH(dfd, p, fol, 0); RET(vfs_chown(IMG_ROOT, gc, 0, (uint32_t) u, (uint32_t) g)); }
+        PATH(dfd, p, fol, 0); r = vfs_chown(IMG_ROOT, gc, 0, (uint32_t) u, (uint32_t) g);
+        if (r == -ENOENT) r = sock_mirror_chown(gc, (uint32_t) u, (uint32_t) g);       /* an AF_UNIX socket (xrdp-sesman chowns its own) */
+        RET(r); }
     case 133: case 259: {
         const char *p = (const char*) (n == 133 ? a0 : a1); u64 md = n == 133 ? a1 : a2, dv = n == 133 ? a2 : a3;
         PATH(n == 133 ? (long) AT_FDCWD : (long) a0, p, 0, 0);
