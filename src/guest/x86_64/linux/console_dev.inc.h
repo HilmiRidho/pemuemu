@@ -2,7 +2,7 @@
  * tty_jobctrl.c).  SPDX-License-Identifier: Apache-2.0
  * A descriptor of the console is the guest end of a socket; here it is made to look like character device 5:1: stat, open, ioctl, readlink, job control.
  * Not covered: all opens share one file description (O_NONBLOCK is not set per open); end of file, SIGTTIN and TOSTOP not through io_uring;
- * a session leader killed by a signal hangs nothing up, VTIME with VMIN > 0 is ignored, tty_nr in /proc/<pid>/stat stays 0. */
+ * a session leader killed by a signal hangs nothing up, tty_nr in /proc/<pid>/stat stays 0.  (VMIN and VTIME of a non-canonical read are kept by the terminal of the host: tests/integration/console_vmin.sh.) */
 static uint64_t cdev_opened[16];                 /* descriptors this process got by open: their close is reported to inotify */
 static void cdev_closed(void) { pn_event(PVN_CLOSE_WRITE, 0, NULL, 0, con_ino(CON_RDEV), 0); }
 static int cdev_fd(u64 fd) { struct stat st; return host_fstat((int) fd, &st) == 0 && S_ISSOCK(st.st_mode) && (uint64_t) st.st_ino == con_st->ino; }

@@ -179,7 +179,7 @@ static long ur_sock_cmd(struct ur *r, struct ur_req *q, long fd) {
 }
 
 /* ---- BPF filters on opcodes (IORING_REGISTER_BPF_FILTER, per ring): classic BPF over struct io_uring_bpf_ctx, run by the same interpreter as guest seccomp */
-#define UR_BPF_CTX 40u                                /* user_data@0 opcode@8 sqe_flags@9 pdu_size@10, aux data@16 (open: flags, mode, resolve; socket: family, type, protocol) */
+#define UR_BPF_CTX 40u                                /* user_data@0 opcode@8 sqe_flags@9 pdu_size@10, aux data@16 (open: flags, mode, resolve; socket: family, type, protocol; connect: family, port@4 and address@8, network order) */
 #define UR_BPF_DENY_REST 1u
 #define UR_BPF_SZ_STRICT 2u
 struct ur_flt { struct ur_flt *next; u32 len; struct core_bpf insn[]; };

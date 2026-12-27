@@ -267,6 +267,46 @@ int main(int argc, char **argv) {
         s = sqe(&B, IORING_OP_SOCKET, AF_INET, 1); s->off = SOCK_DGRAM; run1(&B, &c); CHECK("bpf-earlier-filter-kept", c.res >= 0); close(c.res);
         close(B.fd);
 
+        /* CONNECT: the context holds family, port (network order) and the address, filled only as far as addr_len covers the sockaddr (struct io_uring_bpf_ctx.connect, 24 bytes at 16) */
+        { struct ring C; CHECK("bpf-connect-ring", ring_init(&C, 8, 0) == 0);
+          int ls = socket(AF_INET, SOCK_STREAM, 0); struct sockaddr_in la = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) }; socklen_t ll = sizeof la;
+          CHECK("bpf-connect-listener", ls >= 0 && bind(ls, (struct sockaddr *) &la, sizeof la) == 0 && listen(ls, 4) == 0 && getsockname(ls, (struct sockaddr *) &la, &ll) == 0);
+          struct sock_filter cf[] = {                                   /* AF_UNIX: yes; AF_INET: only the listener's port; any other family: no */
+              BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16),
+              BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 4, 0),
+              BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 0, 2),
+              BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 20),
+              BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, la.sin_port, 1, 0),   /* the two bytes of the port, as they lie in the sockaddr (the pad behind them is zero) */
+              BPF_STMT(BPF_RET | BPF_K, 0), BPF_STMT(BPF_RET | BPF_K, 1) };
+          CHECK("bpf-connect-strict-size", add_filter(C.fd, IORING_OP_CONNECT, 2, cf, (int) (sizeof cf / sizeof cf[0]), 0) == -1 && errno == EMSGSIZE);
+          CHECK("bpf-connect-filter", add_filter(C.fd, IORING_OP_CONNECT, 0, cf, (int) (sizeof cf / sizeof cf[0]), 24) == 0);
+          struct sockaddr_in to = la; s = sqe(&C, IORING_OP_CONNECT, socket(AF_INET, SOCK_STREAM, 0), 1); s->addr = (uint64_t) (uintptr_t) &to; s->off = sizeof to;
+          run1(&C, &c); CHECK("bpf-connect-port-allowed", c.res == 0);
+          struct sockaddr_in other = la; other.sin_port = (uint16_t) (la.sin_port ^ 0x0100);
+          s = sqe(&C, IORING_OP_CONNECT, socket(AF_INET, SOCK_STREAM, 0), 1); s->addr = (uint64_t) (uintptr_t) &other; s->off = sizeof other; run1(&C, &c); CHECK("bpf-connect-port-denied", c.res == -EACCES);
+          s = sqe(&C, IORING_OP_CONNECT, socket(AF_INET, SOCK_STREAM, 0), 1); s->addr = (uint64_t) (uintptr_t) &to; s->off = 8; run1(&C, &c); CHECK("bpf-connect-short-length-has-no-port", c.res == -EACCES);
+          s = sqe(&C, IORING_OP_CONNECT, socket(AF_INET, SOCK_STREAM, 0), 1); s->addr = (uint64_t) (uintptr_t) &to; s->off = 2; run1(&C, &c); CHECK("bpf-connect-family-only-has-no-port", c.res == -EACCES);
+          struct sockaddr_un un = { .sun_family = AF_UNIX }; strcpy(un.sun_path, "/nonexistent/ur_sock");
+          s = sqe(&C, IORING_OP_CONNECT, socket(AF_UNIX, SOCK_STREAM, 0), 1); s->addr = (uint64_t) (uintptr_t) &un; s->off = sizeof un; run1(&C, &c); CHECK("bpf-connect-unix-allowed", c.res == -ENOENT);
+          struct sockaddr_in6 v6 = { .sin6_family = AF_INET6, .sin6_port = la.sin_port, .sin6_addr = IN6ADDR_LOOPBACK_INIT };
+          s = sqe(&C, IORING_OP_CONNECT, socket(AF_INET6, SOCK_STREAM, 0), 1); s->addr = (uint64_t) (uintptr_t) &v6; s->off = sizeof v6; run1(&C, &c); CHECK("bpf-connect-other-family-denied", c.res == -EACCES);
+          struct ring D; CHECK("bpf-connect-v6-ring", ring_init(&D, 8, 0) == 0);
+          struct sock_filter f6[] = {                                   /* AF_INET6 and the address ::1: the four words at 24, 28, 32, 36 (the last holds byte 01 first) */
+              BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 0, 9),
+              BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 24), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 7),
+              BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 28), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 5),
+              BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 32), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3),
+              BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 36), BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x01000000u, 0, 1),
+              BPF_STMT(BPF_RET | BPF_K, 1), BPF_STMT(BPF_RET | BPF_K, 0) };
+          CHECK("bpf-connect-v6-filter", add_filter(D.fd, IORING_OP_CONNECT, 0, f6, (int) (sizeof f6 / sizeof f6[0]), 24) == 0);
+          s = sqe(&D, IORING_OP_CONNECT, socket(AF_INET6, SOCK_STREAM, 0), 1); s->addr = (uint64_t) (uintptr_t) &v6; s->off = sizeof v6; run1(&D, &c); CHECK("bpf-connect-v6-loopback-allowed", c.res != -EACCES);
+          struct sockaddr_in6 v6b = v6; v6b.sin6_addr.s6_addr[15] = 2;
+          s = sqe(&D, IORING_OP_CONNECT, socket(AF_INET6, SOCK_STREAM, 0), 1); s->addr = (uint64_t) (uintptr_t) &v6b; s->off = sizeof v6b; run1(&D, &c); CHECK("bpf-connect-v6-address-denied", c.res == -EACCES);
+          s = sqe(&D, IORING_OP_CONNECT, socket(AF_INET6, SOCK_STREAM, 0), 1); s->addr = (uint64_t) (uintptr_t) &v6; s->off = 20; run1(&D, &c); CHECK("bpf-connect-v6-short-length-has-no-address", c.res == -EACCES);
+          s = sqe(&D, IORING_OP_CONNECT, socket(AF_INET, SOCK_STREAM, 0), 1); s->addr = (uint64_t) (uintptr_t) &to; s->off = sizeof to; run1(&D, &c); CHECK("bpf-connect-v6-filter-denies-inet", c.res == -EACCES);
+          s = sqe(&D, IORING_OP_CONNECT, socket(AF_INET6, SOCK_STREAM, 0), 1); s->addr = (uint64_t) (uintptr_t) &v6; s->off = 200; run1(&D, &c); CHECK("bpf-connect-length-over-128", c.res == -EINVAL);
+          close(C.fd); close(D.fd); close(ls); }
+
         /* the open_how a filter has judged is the one that is used, even if the program rewrites it while the request waits in a chain */
         { struct ring H; CHECK("bpf-how-ring", ring_init(&H, 8, 0) == 0);
           CHECK("bpf-openat2-filter", add_filter(H.fd, IORING_OP_OPENAT2, 0, ro, 4, 24) == 0);
