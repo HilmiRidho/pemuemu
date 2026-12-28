@@ -40,6 +40,7 @@
 #include "exa.h"
 #include "drm_fourcc.h"
 #include "opaque.h"
+#include "dpmsproc.h"
 
 #include "lorie.h"
 
@@ -836,6 +837,9 @@ void lorieChoreographerFrameCallback(__unused long t, AChoreographer* d) {
     }
 }
 
+/* The server registers the DPMS extension only if a screen has this hook. Android owns the panel power, so nothing to do here. */
+static void lorieDPMS(unused ScreenPtr pScreen, unused int level) {}
+
 static Bool lorieScreenInit(ScreenPtr pScreen, unused int argc, unused char **argv) {
     static int eventFd = -1;
     pScreenPtr = pScreen;
@@ -870,6 +874,10 @@ static Bool lorieScreenInit(ScreenPtr pScreen, unused int argc, unused char **ar
     pvfb->SetWindowPixmap = pScreenPtr->SetWindowPixmap;
     pScreen->CloseScreen = lorieCloseScreen;
     pScreen->SetWindowPixmap = lorieSetWindowPixmap;
+
+    pScreen->DPMS = lorieDPMS;
+    /* No idle blanking: unset timeouts would default to ScreenSaverTime (10 minutes). Clients may still set their own. */
+    DPMSStandbyTime = DPMSSuspendTime = DPMSOffTime = 0;
 
     ShmRegisterFbFuncs(pScreen);
     miSyncShmScreenInit(pScreen);

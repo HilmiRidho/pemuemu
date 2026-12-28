@@ -175,6 +175,24 @@ static void img_write_if_missing(const char *path, const char *text, int replace
 }
 static int img_isdir(const char *path) { uint32_t ino; struct img_st st; return vfs_lookup(IMG_ROOT, path, 1, &ino) == 0 && img_stat(ino, &st) == 0 && S_ISDIR(st.mode); }
 static int img_exists(const char *path) { uint32_t ino; return vfs_lookup(IMG_ROOT, path, 1, &ino) == 0; }
+/* logind makes /run/user/UID (0700, the user's) at login; pemu login runs no logind, so it is made here for every ordinary user of /etc/passwd */
+static void login_runtime_dirs(void) {
+    char t[32768];
+    if (img_text("/etc/passwd", t, sizeof t) <= 0) return;
+    img_dir("/run", 0755); img_dir("/run/user", 0755);
+    for (char *line = t, *next; line && *line; line = next) {
+        next = strchr(line, '\n'); if (next) *next++ = 0;
+        char *f = strchr(line, ':'); if (f) f = strchr(f + 1, ':');          /* name:x:UID:GID:... */
+        if (!f) continue;
+        char *end; long uid = strtol(f + 1, &end, 10); if (*end != ':' || uid < 1000 || uid >= 60000) continue;
+        long gid = strtol(end + 1, &end, 10); if (*end != ':') continue;
+        char d[48]; snprintf(d, sizeof d, "/run/user/%ld", uid);
+        uint32_t ino; struct img_st st;
+        img_dir(d, 0700);
+        if (vfs_lookup(IMG_ROOT, d, 0, &ino) == 0 && img_stat(ino, &st) == 0 && S_ISDIR(st.mode) && st.uid == 0)
+            (void) vfs_chown(IMG_ROOT, d, 0, (uint32_t) uid, (uint32_t) gid);
+    }
+}
 /* login(1) and init / systemd start the session with an environment of their own, so the -e variables (DISPLAY, GALLIUM_DRIVER ... from the APK) would be
  * lost: they are also written where a login shell reads them.  The file is rewritten on every pemu login, and removed when there is no -e. */
 static void login_env_file(const char *img, const char *const *env, int ne) {
@@ -224,6 +242,26 @@ static void login_hostname(const char *name) {
     snprintf(o, sizeof o, "%s%s127.0.1.1 %s\n", t, n && t[n - 1] != '\n' ? "\n" : "", h);
     (void) vfs_unlink(IMG_ROOT, "/etc/hosts", 0); img_write_if_missing("/etc/hosts", o, 0);
 }
+/* Without an init / logind nobody makes these, and a non-root user cannot: /tmp/.ICE-unix (libICE wants it root's) and /run/user/UID (XDG_RUNTIME_DIR,
+ * where iceauth keeps ICEauthority) for every regular user of /etc/passwd.  A booted init mounts over or remakes them as usual. */
+static void login_session_dirs(void) {
+    img_dir("/tmp/.ICE-unix", 01777); img_fixmode("/tmp/.ICE-unix", 01777, 01777);
+    char t[16384]; if (img_text("/etc/passwd", t, sizeof t) <= 0) return;
+    img_dir("/run", 0755); img_dir("/run/user", 0755);
+    for (char *l = t, *next; *l; l = next) {
+        next = strchr(l, '\n'); if (next) *next++ = 0; else next = l + strlen(l);
+        char *p = strchr(l, ':'); if (p) p = strchr(p + 1, ':'); if (!p) continue;      /* name:x:uid:gid:... */
+        char *e; unsigned long uid = strtoul(p + 1, &e, 10); if (e == p + 1 || *e != ':' || uid < 1000 || uid >= 60000) continue;
+        unsigned long gid = strtoul(e + 1, NULL, 10);
+        char d[48]; snprintf(d, sizeof d, "/run/user/%lu", uid);
+        uint32_t ino; struct img_st st;
+        img_dir(d, 0700);
+        if (vfs_lookup(IMG_ROOT, d, 0, &ino) == 0 && img_stat(ino, &st) == 0 && S_ISDIR(st.mode) && st.uid == 0) {   /* new, or left root's: the user's */
+            (void) vfs_chown(IMG_ROOT, d, 0, (uint32_t) uid, (uint32_t) gid);
+            (void) vfs_chmod(IMG_ROOT, d, 0, 0700);
+        }
+    }
+}
 /* *shell: the first of bash / sh that exists (the last one when none does), *has_root: /root is a directory */
 static int login_img_prep(const char *img, const char *name, const char **shell, int *has_root) {
     long r = img_peek(img);
@@ -239,6 +277,9 @@ static int login_img_prep(const char *img, const char *name, const char **shell,
     img_write_if_missing("/etc/resolv.conf", "nameserver 8.8.8.8\nnameserver 8.8.4.4\n", 1);
     img_write_if_missing("/etc/hosts", "127.0.0.1 localhost\n::1 localhost\n", 1);
     login_hostname(name);
+    login_session_dirs();
+    img_dir("/tmp/.ICE-unix", 01777); img_fixmode("/tmp/.ICE-unix", 01777, 01777);     /* libICE makes it only as root */
+    login_runtime_dirs();
     if (img_isdir("/etc/apt/apt.conf.d")) img_write_if_missing("/etc/apt/apt.conf.d/99pemu-nosandbox", "APT::Sandbox::User \"root\";\n", 0);
     *shell = sh[2]; for (int k = 0; k < 3; k++) if (img_exists(sh[k])) { *shell = sh[k]; break; }
     *has_root = img_isdir("/root");
