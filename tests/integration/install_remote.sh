@@ -28,15 +28,20 @@ cat > "$T/proxy.py" <<'PY'
 import os, socketserver, ssl, sys
 T = sys.argv[1]
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(T + "/cert.pem", T + "/key.pem")
-def headers(f):
+def headers(f, got=None):
     first = f.readline()
-    while f.readline() not in (b"\r\n", b""): pass
+    while True:
+        l = f.readline()
+        if l in (b"\r\n", b""): break
+        if got is not None: got.append(l.strip())
     return first.split()
 class H(socketserver.BaseRequestHandler):
     def handle(self):
         f = self.request.makefile("rb", buffering=0)
-        req = headers(f)
+        got = []
+        req = headers(f, got)
         if not req or req[0] != b"CONNECT": return
+        with open(T + "/auth", "ab") as log: log.write(b"".join(l + b"\n" for l in got if l.lower().startswith(b"proxy-authorization:")))
         self.request.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
         s = ctx.wrap_socket(self.request, server_side=True)
         path = headers(s.makefile("rb"))[1].decode()
@@ -101,5 +106,13 @@ cp "$T/sums.good" "$D/SHA256SUMS"
 : > "$T/empty"
 out=$("$P" install </dev/null 2>&1); [ $? = 1 ] || bad "empty image list body: want exit 1"
 echo "$out" | grep -q 'cannot download' || bad "empty image list body: want 'cannot download', got: $out"
+rm -f "$T/empty"
+# a proxy URL with user:password (percent-encoded), with and without the scheme: sent as Basic auth on CONNECT
+PORT=$(cat "$T/port")
+for px in "http://us%40er:p%3Ass@127.0.0.1:$PORT" "us%40er:p%3Ass@127.0.0.1:$PORT"; do
+  : > "$T/auth"; https_proxy="$px" "$P" install </dev/null >/dev/null 2>&1 || bad "list through $px failed"
+  grep -qx "Proxy-Authorization: Basic $(printf 'us@er:p:ss' | python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')" "$T/auth" || bad "wrong proxy auth for $px: $(cat "$T/auth")"
+done
+: > "$T/auth"; "$P" install </dev/null >/dev/null 2>&1; [ -s "$T/auth" ] && bad "proxy auth sent without credentials"
 [ $rc = 0 ] && echo "install_remote: ok"
 exit $rc

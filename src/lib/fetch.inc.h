@@ -3,7 +3,7 @@
  *
  *   fetch_url(url, out, &buf, &len)   out == NULL: the body goes to a malloc'd, NUL terminated *buf (*len bytes, at most 32 MiB);  out != NULL: the body is saved to that file, with a progress line on stderr.  0 = ok
  *
- * What it does:  http:// and https://, redirects (301/302/303/307/308, at most 8), Content-Length / chunked / until-close bodies, IPv4 only, an https_proxy (http://host:port, CONNECT),
+ * What it does:  http:// and https://, redirects (301/302/303/307/308, at most 8), Content-Length / chunked / until-close bodies, IPv4 only, an https_proxy ([http://][user:pass@]host[:port], CONNECT, Basic auth; no_proxy),
  *                names from /etc/hosts, resolvers from /etc/resolv.conf ($PREFIX/etc/resolv.conf) or 1.1.1.1 / 8.8.8.8 when there is none.
  * TLS 1.3 only, one cipher suite (TLS_CHACHA20_POLY1305_SHA256), one group (x25519).  Every record is authenticated and the server's Finished is checked, but the server's CERTIFICATE IS NOT
  * VERIFIED (that needs X.509, RSA / ECDSA and a CA store): the traffic is encrypted, a man in the middle is not detected.
@@ -414,11 +414,11 @@ static int nf_line(char *l, size_t cap) {                /* one line without the
 }
 
 /* ---------------------------------------------------------------- URL, HTTP, the sink */
-struct nf_url { char host[256], path[2048]; int port, https; };
+struct nf_url { char host[256], path[2048], user[512]; int port, https; };   /* user: "name:password" as written in the URL, only ever sent to a proxy */
 static int nf_parse_url(const char *u, struct nf_url *o) {
     memset(o, 0, sizeof *o);
     if (!strncasecmp(u, "https://", 8)) { o->https = 1; u += 8; o->port = 443; } else if (!strncasecmp(u, "http://", 7)) { u += 7; o->port = 80; } else return -1;
-    size_t hl = strcspn(u, "/?#"); const char *at = memchr(u, '@', hl); if (at) { hl -= (size_t) (at + 1 - u); u = at + 1; }
+    size_t hl = strcspn(u, "/?#"); const char *at = memchr(u, '@', hl); if (at) { if ((size_t) (at - u) < sizeof o->user) memcpy(o->user, u, (size_t) (at - u)); hl -= (size_t) (at + 1 - u); u = at + 1; }
     const char *c = memchr(u, ':', hl); size_t nl = c ? (size_t) (c - u) : hl;
     if (!nl || nl >= sizeof o->host || u[0] == '[') return -1;
     memcpy(o->host, u, nl);
@@ -443,23 +443,54 @@ static int nf_sink_put(struct nf_sink *s, const unsigned char *p, size_t n) {
     memcpy(s->buf + s->n, p, n); s->n += n; s->buf[s->n] = 0; s->total += n; return 0;
 }
 static void nf_close(void) { if (nf.fd >= 0) host_close(nf.fd); nf.fd = -1; }
-static const char *nf_proxy(const struct nf_url *u, struct nf_url *px) {
-    if (!u->https) return NULL;
-    const char *e = getenv("https_proxy"); if (!e || !*e) e = getenv("HTTPS_PROXY"); if (!e || !*e) return NULL;
-    const char *nop = getenv("no_proxy"); if (!nop) nop = getenv("NO_PROXY");
-    if (nop) { size_t hl = strlen(u->host); for (const char *p = nop; *p; ) { size_t l = strcspn(p, ", "); const char *q = p; if (*q == '.') { q++; l--; } if (*q == '*' && q[1] == '.') { q += 1; l -= 1; } if (l && ((l == hl && !strncasecmp(q, u->host, l)) || (l < hl && u->host[hl - l - 1] == '.' && !strncasecmp(q, u->host + hl - l, l)))) return NULL; p += strcspn(p, ", "); p += strspn(p, ", "); } }
-    return nf_parse_url(e, px) == 0 && !px->https ? e : NULL;
+/* is `host` listed in no_proxy?  "*" = every host; "example.com", ".example.com" and "*.example.com" = the domain and its subdomains */
+static int nf_noproxy(const char *host) {
+    const char *p = getenv("no_proxy"); if (!p) p = getenv("NO_PROXY"); if (!p) return 0;
+    size_t hl = strlen(host);
+    while (*p) {
+        size_t l = strcspn(p, ", "); const char *q = p; p += l; p += strspn(p, ", ");
+        if (l == 1 && *q == '*') return 1;
+        if (l && *q == '*') { q++; l--; }
+        if (l && *q == '.') { q++; l--; }
+        if (l && l <= hl && !strncasecmp(q, host + hl - l, l) && (l == hl || host[hl - l - 1] == '.')) return 1;
+    }
+    return 0;
+}
+/* the proxy for `u` into *px: 1 = use it, 0 = connect directly (plain HTTP always does) */
+static int nf_proxy(const struct nf_url *u, struct nf_url *px) {
+    if (!u->https) return 0;
+    const char *e = getenv("https_proxy"); if (!e || !*e) e = getenv("HTTPS_PROXY");
+    if (!e || !*e || nf_noproxy(u->host)) return 0;
+    char full[1024]; snprintf(full, sizeof full, "%s%s", strstr(e, "://") ? "" : "http://", e);
+    return nf_parse_url(full, px) == 0 && !px->https;
+}
+static int nf_hex(char c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; }
+/* "Proxy-Authorization: Basic ...\r\n" for the percent-encoded "name:password" of a proxy URL; empty without one.  cap >= 720 */
+static void nf_proxy_auth(const char *user, char *out, size_t cap) {
+    static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    unsigned char d[512]; size_t n = 0; out[0] = 0; if (!*user) return;
+    for (const char *p = user; *p && n < sizeof d; p++) {
+        int hi, lo;
+        if (*p == '%' && (hi = nf_hex(p[1])) >= 0 && (lo = nf_hex(p[2])) >= 0) { d[n++] = (unsigned char) (hi << 4 | lo); p += 2; }
+        else d[n++] = (unsigned char) *p;
+    }
+    size_t o = (size_t) snprintf(out, cap, "Proxy-Authorization: Basic ");
+    for (size_t i = 0; i < n && o + 8 < cap; i += 3) {
+        uint32_t v = (uint32_t) d[i] << 16 | (i + 1 < n ? (uint32_t) d[i + 1] << 8 : 0) | (i + 2 < n ? d[i + 2] : 0);
+        out[o++] = t[v >> 18]; out[o++] = t[(v >> 12) & 63]; out[o++] = i + 1 < n ? t[(v >> 6) & 63] : '='; out[o++] = i + 2 < n ? t[v & 63] : '=';
+    }
+    snprintf(out + o, cap - o, "\r\n");
 }
 /* one GET.  Returns 0 = done, 1 = redirect (*loc), -1 = error */
 static int nf_has(const char *h, const char *w) { size_t n = strlen(w); for (; *h; h++) if (!strncasecmp(h, w, n)) return 1; return 0; }   /* case-insensitive strstr */
 static int nf_got_status;                                 /* set once a status line arrived: after that a failure is not retried */
 static int nf_get_once(const struct nf_url *u, struct nf_sink *sk, char *loc, size_t locsz) {
-    unsigned char ip[4]; struct nf_url px; const char *proxy = nf_proxy(u, &px);
+    unsigned char ip[4]; struct nf_url px; int proxy = nf_proxy(u, &px); char auth[720] = ""; if (proxy) nf_proxy_auth(px.user, auth, sizeof auth);
     nf_got_status = 0; nf.fd = -1; nf.tls = 0; nf.eof = 0; nf.pp = nf.pl = 0; nf.cenc = nf.senc = 0; nf.cseq = nf.sseq = 0; nf.hsl = 0;
     if (nf_resolve(proxy ? px.host : u->host, ip) < 0) { nf_err("cannot resolve", proxy ? px.host : u->host); return -1; }
     nf.fd = nf_tcp(ip, proxy ? px.port : u->port); if (nf.fd < 0) { nf_err("cannot connect to", proxy ? px.host : u->host); return -1; }
     if (proxy) {
-        char rq[600]; int n = snprintf(rq, sizeof rq, "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n\r\n", u->host, u->port, u->host, u->port);
+        char rq[1400]; int n = snprintf(rq, sizeof rq, "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n%s\r\n", u->host, u->port, u->host, u->port, auth);
         char l[512]; int code = 0;
         if (nf_sendall(nf.fd, rq, (size_t) n) || nf_line(l, sizeof l) || sscanf(l, "HTTP/%*s %d", &code) != 1) { nf_err("proxy", "no answer"); nf_close(); return -1; }
         if (code != 200) { nf_got_status = 1; char m[64]; snprintf(m, sizeof m, "the proxy refused the connection (HTTP %d)", code); nf_err(m, NULL); nf_close(); return -1; }
