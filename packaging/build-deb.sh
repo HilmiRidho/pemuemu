@@ -8,10 +8,10 @@ flavor=$1 arch=$2 version=$3 bindir=$4 outdir=$5
 [ -n "$outdir" ] || { echo "usage: $0 debian|termux ARCH VERSION BINDIR OUTDIR" >&2; exit 2; }
 here=$(cd "$(dirname "$0")/.." && pwd)
 case "$flavor" in
-  # pemu is one static binary with no libc: nothing to depend on. curl or wget is only needed by `pemu install NAME`;
+  # pemu is one static binary with no libc: nothing to depend on (downloads are built in);
   # nothing is needed to unpack a rootfs: pemu reads .tar, .gz, .xz, .lzma, .bz2 and .zst itself.
-  debian) prefix=/usr; deps=""; rec="curl | wget"; sug="" ;;
-  termux) prefix=/data/data/com.termux/files/usr; deps=""; rec="curl"; sug="" ;;
+  debian) prefix=/usr; deps=""; sug="" ;;
+  termux) prefix=/data/data/com.termux/files/usr; deps=""; sug="" ;;
   *) echo "unknown flavor $flavor" >&2; exit 2 ;;
 esac
 pkg=$(mktemp -d); trap 'rm -rf "$pkg"' EXIT
@@ -29,7 +29,6 @@ size=$(du -sk "$root$prefix" | cut -f1)
   echo "Priority: optional"
   echo "Installed-Size: $size"
   [ -z "$deps" ] || echo "Depends: $deps"
-  [ -z "$rec" ] || echo "Recommends: $rec"
   [ -z "$sug" ] || echo "Suggests: $sug"
   [ -z "$PEMU_HOMEPAGE" ] || echo "Homepage: $PEMU_HOMEPAGE"
   echo "Description: user-space CPU emulator with built-in proot (chroot, bind mounts, fake root)"

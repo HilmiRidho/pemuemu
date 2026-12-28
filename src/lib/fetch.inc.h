@@ -1,4 +1,4 @@
-/* src/lib/fetch.inc.h - pemu's own downloader (a small curl / wget): DNS over UDP, HTTP/1.1, HTTPS with TLS 1.3.  Pure C, no libc, no external program.
+/* src/lib/fetch.inc.h - pemu's own downloader (HTTP and HTTPS): DNS over UDP, HTTP/1.1, HTTPS with TLS 1.3.  Pure C, no libc, no external program.
  * Fragment of proot.h (not self-contained): uses sha_init / sha_update / sha_final (decompress_ext.inc.h), host_* and host_syscall_e(HOP_*) (host/host.h). SPDX-License-Identifier: Apache-2.0
  *
  *   fetch_url(url, out, &buf, &len)   out == NULL: the body goes to a malloc'd, NUL terminated *buf (*len bytes, at most 32 MiB);  out != NULL: the body is saved to that file, with a progress line on stderr.  0 = ok
@@ -6,8 +6,7 @@
  * What it does:  http:// and https://, redirects (301/302/303/307/308, at most 8), Content-Length / chunked / until-close bodies, IPv4 only, an https_proxy (http://host:port, CONNECT),
  *                names from /etc/hosts, resolvers from /etc/resolv.conf ($PREFIX/etc/resolv.conf) or 1.1.1.1 / 8.8.8.8 when there is none.
  * TLS 1.3 only, one cipher suite (TLS_CHACHA20_POLY1305_SHA256), one group (x25519).  Every record is authenticated and the server's Finished is checked, but the server's CERTIFICATE IS NOT
- * VERIFIED (that needs X.509, RSA / ECDSA and a CA store): the traffic is encrypted, a man in the middle is not detected.  core_fetch (src/proot/subcmd.inc.h) uses curl / GNU wget, which verify
- * the certificate, and calls this client first unless PEMU_FETCH_INSECURE=0 or PEMU_FETCH_EXTERNAL is set.
+ * VERIFIED (that needs X.509, RSA / ECDSA and a CA store): the traffic is encrypted, a man in the middle is not detected.
  */
 
 /* ---------------------------------------------------------------- crypto: SHA-256 HMAC / HKDF (the hash is dec_sha), ChaCha20-Poly1305, X25519 */

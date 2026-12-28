@@ -22,9 +22,11 @@ static const struct { const char *name, *text; unsigned mode; int root; } cg_tab
     { "cgroup.max.descendants",  "max\n",                                     0644, 1 },
     { "cgroup.max.depth",        "max\n",                                     0644, 1 },
     { "cgroup.stat",             "nr_descendants 0\nnr_dying_descendants 0\n", 0444, 1 },
+    { "cgroup.stat.local",       "frozen_usec 0\n",                           0444, 0 },
     { "cgroup.freeze",           "0\n",                                       0644, 0 },
     { "cgroup.kill",             "",                                          0200, 0 },
-    { "cpu.stat",                "usage_usec 0\nuser_usec 0\nsystem_usec 0\n", 0444, 1 },
+    { "cpu.stat",                "usage_usec 0\nuser_usec 0\nsystem_usec 0\nnice_usec 0\n", 0444, 1 },
+    { "cpu.stat.local",          "",                                          0444, 1 },      /* empty without the cpu controller */
 };
 static int cg_under(const char *host) {
     size_t n = strlen(cg_dir);

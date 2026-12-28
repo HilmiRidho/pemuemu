@@ -12,27 +12,13 @@ AVX, AVX2, FMA, F16C, XSAVE and FSGSBASE are implemented (interpreter; not AVX-5
 
 Static i386 programs also run (experimental, [docs/COMPAT32.md](docs/COMPAT32.md)).
 
-## Firmware (`--bios`)
-
-A rootfs sees a UEFI machine in `/sys` by default: `/sys/firmware/efi`, the SMBIOS tables and `/sys/class/dmi/id`, with the BIOS identity of
-`firmware/OVMF.fd`. `--bios FILE` reads another OVMF build, `--bios none` shows the host's `/sys`. The firmware is read, never executed: no boot
-services, no ACPI tables, and `efivars` is empty. Without a rootfs the option has no effect.
-
-## Sound (PulseAudio, Android app only)
-
-    pulse                                        # in the app's shell, before `pemu login`; `pulse stop` stops it
-    apt install pulseaudio-utils && pactl info   # in the guest
-
-The guest gets `PULSE_SERVER` automatically. Playback only. Server log: `~/.pemu/pulse/log`. Details: [docs/ANDROID-APP.md](docs/ANDROID-APP.md).
-This is separate from `--audio`, which is a dummy ALSA device without sound.
-
 ## Install
 
 - **.deb** (Releases, or Actions artifacts for development builds): `apt install ./pemu_<version>_<target>.deb`, target `debian_arm64`, `debian_amd64` or `termux_aarch64`. `apt remove pemu` keeps rootfs images (`pemu remove NAME` deletes them).
 - **APK**: see [docs/ANDROID-APP.md](docs/ANDROID-APP.md).
 - **Source** (only a C compiler): `./build.sh` builds `./build/pemu` and runs the tests. Variables: `CC`, `OUT`, `ARCH`, `OPT` (optimisation flags), `NATIVE=1` (tune for this CPU, not for a `.deb`), `SKIP_TESTS=1` (required for cross builds).
 
-`pemu install` uses the built-in downloader, which does **not** verify certificates. Set `PEMU_FETCH_INSECURE=0` to require `curl` or GNU `wget`, which do.
+`pemu install` uses the built-in downloader, which does **not** verify certificates.
 
 ## Usage
 
@@ -96,8 +82,6 @@ pemu is **not a security boundary**.
 |---|---|
 | `PEMU_ROOTFS_DIR` | rootfs folder |
 | `PEMU_TMPDIR=/abs` | FUSE cache, `/dev/shm`, SysV IPC (default `~/.pemu/tmp`, never host `/tmp`; prefer tmpfs) |
-| `PEMU_FETCH_INSECURE=0` | require `curl` / GNU `wget` with certificate check (default `1`: built-in downloader, no check) |
-| `PEMU_FETCH_EXTERNAL=1` | never use the built-in downloader |
 | `PEMU_ALLOW_UNCHECKED=1` | install downloads without a SHA-256 |
 | `PEMU_JIT=0` | disable the JIT |
 | `PEMU_JIT_CACHE=/abs` | keep translated blocks (off by default) |
@@ -125,15 +109,27 @@ The JIT cache (`jit-<binary hash>.pjc`) reuses a block only for the same bytes, 
 | symptom | fix |
 |---|---|
 | `FUSE off: no pemu temp directory` | set `PEMU_TMPDIR` to a writable path (FUSE, `/dev/shm`, SysV IPC need it) |
-| Electron/Chromium SUID sandbox error | use `--no-sandbox` |
-| missing `libXXX.so` | install it in the rootfs |
 | `unknown option` | options go after NAME; `--` before a command starting with `-` |
 | SHA-256 mismatch | nothing was installed; retry, report if it repeats |
 | silent failure | check `pemu.log` or use `-strace` |
 
-## Android app: X11 and GPU
+## Android app: X11, GPU and sound
 
 The APK includes Termux:X11's X server and virglrenderer. **Because of the GPL-3.0 X server, the APK is distributed under GPL-3.0**; the rest stays Apache-2.0. Usage: [docs/ANDROID-APP.md](docs/ANDROID-APP.md), sources: [x11/README.md](x11/README.md).
+
+### Sound (PulseAudio)
+
+    pulse                                        # in the app's shell, before `pemu login`; `pulse stop` stops it
+    apt install pulseaudio-utils && pactl info   # in the guest
+
+The guest gets `PULSE_SERVER` automatically. Playback only. Server log: `~/.pemu/pulse/log`. Details: [docs/ANDROID-APP.md](docs/ANDROID-APP.md).
+This is separate from `--audio`, which is a dummy ALSA device without sound.
+
+## Firmware (`--bios`)
+
+A rootfs sees a UEFI machine in `/sys` by default: `/sys/firmware/efi`, the SMBIOS tables and `/sys/class/dmi/id`, with the BIOS identity of
+`firmware/OVMF.fd`. `--bios FILE` reads another OVMF build, `--bios none` shows the host's `/sys`. The firmware is read, never executed: no boot
+services, no ACPI tables, and `efivars` is empty. Without a rootfs the option has no effect.
 
 ## Development
 

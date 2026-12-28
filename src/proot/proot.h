@@ -115,6 +115,6 @@ static void vfs_fifo_drop(uint32_t ino);
 #include "setup.inc.h"
 #include "console.inc.h"       /* /dev/console of an init: a pty of its own, relayed to the user's terminal */
 #include "cmdline.inc.h"
-#include "../lib/fetch.inc.h"          /* pemu's own small curl: DNS, HTTP, HTTPS (TLS 1.3), used by `pemu install` when the system has no curl or wget */
+#include "../lib/fetch.inc.h"          /* pemu's own downloader: DNS, HTTP, HTTPS (TLS 1.3), used by `pemu install` */
 #include "subcmd.inc.h"
 #endif /* PEMU_ROOT_H */

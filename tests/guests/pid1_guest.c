@@ -40,6 +40,7 @@ int main(void) {
     ok("/sys/fs/cgroup is cgroup2", statfs("/sys/fs/cgroup", &sf) == 0 && sf.f_type == 0x63677270, errno);
     ok("mkdir a cgroup", mkdir("/sys/fs/cgroup/init.scope", 0755) == 0, errno);
     ok("it has cgroup.procs and cgroup.events", stat("/sys/fs/cgroup/init.scope/cgroup.procs", &st) == 0 && has("/sys/fs/cgroup/init.scope/cgroup.events", "populated 0"), errno);
+    ok("cgroup.stat.local, cpu.stat with nice_usec, cpu.stat.local", has("/sys/fs/cgroup/init.scope/cgroup.stat.local", "frozen_usec 0") && has("/sys/fs/cgroup/init.scope/cpu.stat", "nice_usec 0") && stat("/sys/fs/cgroup/cpu.stat.local", &st) == 0, errno);
     int cp = open("/sys/fs/cgroup/init.scope/cgroup.procs", O_WRONLY); ok("a process is moved into it (write to cgroup.procs)", cp >= 0 && write(cp, "0\n", 2) == 2, errno);
     {   /* what systemd's executor (posix_spawn_wrapper) does for every unit: clone3 with CLONE_INTO_CGROUP | CLONE_PIDFD, the cgroup being an fd of the unit's directory */
         struct { unsigned long long flags, pidfd, child_tid, parent_tid, exit_signal, stack, stack_size, tls, set_tid, set_tid_size, cgroup; } ca;

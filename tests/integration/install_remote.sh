@@ -1,15 +1,15 @@
 #!/bin/sh
-# pemu install (list) / pemu install NAME [--release R] (download into NAME.img) / pemu remove, against a fake curl that serves a local image list and rootfs.tar.xz:
+# pemu install (list) / pemu install NAME [--release R] (download into NAME.img) / pemu remove, against a fake HTTPS proxy that serves a local image list and rootfs.tar.xz:
 # no network needed.  Checks: only amd64 + the default variant are listed, no cloud / desktop / BSD, a distro with several releases needs --release when
 # stdin is not a terminal, the URL is built from the index path, the rootfs unpacks into the image NAME.img (dev/ left out, no rootfs directory is made), a failed download leaves nothing behind, 'uninstall' is gone.
 # The download is checked against the SHA256SUMS of its build directory: a match installs, a wrong hash is refused (nothing left behind), a missing list is refused unless PEMU_ALLOW_UNCHECKED=1.
 # usage: tests/integration/install_remote.sh [BUILD_DIR]
 cd "$(dirname "$0")/../.."
 B=${1:-build}
-for t in tar xz sha256sum; do command -v $t >/dev/null 2>&1 || { echo "install_remote: $t missing, skipping"; exit 0; }; done
+for t in tar xz sha256sum python3 openssl; do command -v $t >/dev/null 2>&1 || { echo "install_remote: $t missing, skipping"; exit 0; }; done
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 P="$(pwd)/$B/pemu"; [ -x "$P" ] || P="$B/pemu"
-mkdir -p "$T/bin" "$T/home" "$T/rf/usr/bin" "$T/rf/bin" "$T/rf/etc" "$T/rf/dev" "$T/srv/images/debian/trixie/amd64/default/20261118_05:24"
+mkdir -p "$T/home" "$T/rf/usr/bin" "$T/rf/bin" "$T/rf/etc" "$T/rf/dev" "$T/srv/images/debian/trixie/amd64/default/20261118_05:24"
 echo ok > "$T/rf/etc/os-release"; echo x > "$T/rf/dev/node"
 tar -C "$T/rf" -cf - . | xz > "$T/srv/images/debian/trixie/amd64/default/20261118_05:24/rootfs.tar.xz"
 D="$T/srv/images/debian/trixie/amd64/default/20261118_05:24"; ( cd "$D" && sha256sum rootfs.tar.xz > SHA256SUMS )
@@ -23,20 +23,43 @@ alpine;3.10;amd64;default;20261109_13:00;/images/alpine/3.10/amd64/default/20261
 freebsd;15.1;amd64;default+ufs;20261117_10:35;/images/freebsd/15.1/amd64/default+ufs/20261117_10:35/
 ubuntu;noble;amd64;desktop;20261118_07:42;/images/ubuntu/noble/amd64/desktop/20261118_07:42/
 IDX
-cat > "$T/bin/curl" <<EOS
-#!/bin/sh
-out=""; url=""
-while [ \$# -gt 0 ]; do case "\$1" in -o) out="\$2"; shift 2;; --retry|--connect-timeout|--proto|--proto-redir) shift 2;; -*) shift;; *) url="\$1"; shift;; esac; done
-echo "\$url" >> "$T/urls"
-case "\$url" in
-  https://images.linuxcontainers.org/meta/1.0/index-system) cat "$T/srv/index";;
-  https://images.linuxcontainers.org/*) f="$T/srv\${url#https://images.linuxcontainers.org}"; [ -f "\$f" ] || exit 22
-     if [ -n "\$out" ]; then cp "\$f" "\$out"; else cat "\$f"; fi;;
-  *) exit 6;;
-esac
-EOS
-chmod +x "$T/bin/curl"; chmod -R a+rX "$T"
-export PATH="$T/bin:$PATH" HOME="$T/home" PEMU_FETCH_EXTERNAL=1; rc=0   # no built-in client: it would reach the real server when there is a network
+# pemu's downloader goes through https_proxy (CONNECT).  The fake proxy ends the TLS itself (the certificate is not checked) and serves $T/srv.
+cat > "$T/proxy.py" <<'PY'
+import os, socketserver, ssl, sys
+T = sys.argv[1]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(T + "/cert.pem", T + "/key.pem")
+def headers(f):
+    first = f.readline()
+    while f.readline() not in (b"\r\n", b""): pass
+    return first.split()
+class H(socketserver.BaseRequestHandler):
+    def handle(self):
+        f = self.request.makefile("rb", buffering=0)
+        req = headers(f)
+        if not req or req[0] != b"CONNECT": return
+        self.request.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+        s = ctx.wrap_socket(self.request, server_side=True)
+        path = headers(s.makefile("rb"))[1].decode()
+        with open(T + "/urls", "a") as log: log.write("https://" + req[1].decode().rsplit(":", 1)[0] + path + "\n")
+        p = T + "/srv" + ("/index" if path == "/meta/1.0/index-system" else path)
+        code, body = 404, b""
+        if os.path.exists(T + "/empty"): code = 200
+        elif os.path.isfile(p): code, body = 200, open(p, "rb").read()
+        s.sendall(b"HTTP/1.1 %d X\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % (code, len(body)) + body)
+        try: s.unwrap()
+        except OSError: pass
+srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H); srv.daemon_threads = True
+with open(T + "/port.tmp", "w") as f: f.write(str(srv.server_address[1]))
+os.rename(T + "/port.tmp", T + "/port")
+srv.serve_forever()
+PY
+openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=test -days 1 -keyout "$T/key.pem" -out "$T/cert.pem" >/dev/null 2>&1 || { echo "install_remote: openssl req failed"; exit 1; }
+python3 "$T/proxy.py" "$T" & PX=$!
+trap 'kill $PX 2>/dev/null; rm -rf "$T"' EXIT
+i=0; while [ ! -f "$T/port" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+[ -f "$T/port" ] || { echo "install_remote: the fake proxy did not start"; exit 1; }
+chmod -R a+rX "$T"
+export HOME="$T/home" https_proxy="http://127.0.0.1:$(cat "$T/port")" no_proxy=; rc=0
 bad() { echo "install_remote: $*"; rc=1; }
 out=$("$P" install </dev/null 2>/dev/null)
 echo "$out" | grep -q '^  alpine .*3\.10 3\.9' || bad "list: alpine releases (3.10 before 3.9) missing: $out"
@@ -74,9 +97,9 @@ echo "$out" | grep -q 'warning.*not checked' || bad "no SHA256SUMS: a warning is
 cp "$T/sums.good" "$D/SHA256SUMS"
 "$P" install alpine --release 3.9 </dev/null >/dev/null 2>&1; [ $? = 1 ] || bad "missing file on the server: want exit 1"
 [ -e "$HOME/.pemu/rootfs/alpine.img" ] || [ -e "$HOME/.pemu/rootfs/.alpine.download" ] && bad "failed download left files behind"
-# a curl that exits 0 with an EMPTY body (captive portal, truncated reply) is a failed download, not an empty image list: it must be reported as such
-mkdir -p "$T/bin0"; printf '#!/bin/sh\nexit 0\n' > "$T/bin0/curl"; chmod +x "$T/bin0/curl"
-out=$(PATH="$T/bin0:$PATH" "$P" install </dev/null 2>&1); [ $? = 1 ] || bad "empty image list body: want exit 1"
+# a server that answers 200 with an EMPTY body (captive portal, truncated reply) is a failed download, not an empty image list: it must be reported as such
+: > "$T/empty"
+out=$("$P" install </dev/null 2>&1); [ $? = 1 ] || bad "empty image list body: want exit 1"
 echo "$out" | grep -q 'cannot download' || bad "empty image list body: want 'cannot download', got: $out"
 [ $rc = 0 ] && echo "install_remote: ok"
 exit $rc

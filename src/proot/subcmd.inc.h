@@ -74,20 +74,20 @@ static void core_usage(FILE *f) {
           "      --no-uring             io_uring answers ENOSYS\n"
           "  -v, --verbose N            log level\n"
           "  -strace, -nojit            trace syscalls / disable the JIT\n\n"
-          "Install and remove options:\n"
+          "Install, resize and remove options:\n"
           "  install  --release R       choose a release (scripts: no prompt)\n"
           "  install  --size SIZE       image size (default 8G)\n"
           "  install  --strip N         drop N leading path parts of a tarball\n"
+          "  resize   --size SIZE       same as the SIZE argument\n"
           "  remove   -y, --yes         do not ask first\n\n"
           "Environment:\n"
           "  PEMU_ROOTFS_DIR       folder for root filesystems\n"
           "  PEMU_TMPDIR=DIR       temp dir (default ~/.pemu/tmp)\n"
-          "  PEMU_FETCH_EXTERNAL=1 no built-in downloader\n"
-          "  PEMU_FETCH_INSECURE=0 check certificates (default 1: no check)\n"
           "  PEMU_ALLOW_UNCHECKED=1 install without a SHA-256\n"
           "  PEMU_JIT=0            disable the JIT\n"
           "  PEMU_JIT_CACHE=DIR    keep translated code\n"
           "  PEMU_JIT_OPT=MASK     JIT translations to use (debugging)\n"
+          "  PEMU_X87_LEAN=0|1     bit-level x87 (default 1 on aarch64)\n"
           "  PEMU_STRACE=1         trace system calls\n"
           "  PEMU_STRACE_FILE=F    append the trace to a file\n"
           "  PEMU_SET_ENV=A=1,B=2  extra guest variables\n"
@@ -175,24 +175,6 @@ static void img_write_if_missing(const char *path, const char *text, int replace
 }
 static int img_isdir(const char *path) { uint32_t ino; struct img_st st; return vfs_lookup(IMG_ROOT, path, 1, &ino) == 0 && img_stat(ino, &st) == 0 && S_ISDIR(st.mode); }
 static int img_exists(const char *path) { uint32_t ino; return vfs_lookup(IMG_ROOT, path, 1, &ino) == 0; }
-/* logind makes /run/user/UID (0700, the user's) at login; pemu login runs no logind, so it is made here for every ordinary user of /etc/passwd */
-static void login_runtime_dirs(void) {
-    char t[32768];
-    if (img_text("/etc/passwd", t, sizeof t) <= 0) return;
-    img_dir("/run", 0755); img_dir("/run/user", 0755);
-    for (char *line = t, *next; line && *line; line = next) {
-        next = strchr(line, '\n'); if (next) *next++ = 0;
-        char *f = strchr(line, ':'); if (f) f = strchr(f + 1, ':');          /* name:x:UID:GID:... */
-        if (!f) continue;
-        char *end; long uid = strtol(f + 1, &end, 10); if (*end != ':' || uid < 1000 || uid >= 60000) continue;
-        long gid = strtol(end + 1, &end, 10); if (*end != ':') continue;
-        char d[48]; snprintf(d, sizeof d, "/run/user/%ld", uid);
-        uint32_t ino; struct img_st st;
-        img_dir(d, 0700);
-        if (vfs_lookup(IMG_ROOT, d, 0, &ino) == 0 && img_stat(ino, &st) == 0 && S_ISDIR(st.mode) && st.uid == 0)
-            (void) vfs_chown(IMG_ROOT, d, 0, (uint32_t) uid, (uint32_t) gid);
-    }
-}
 /* login(1) and init / systemd start the session with an environment of their own, so the -e variables (DISPLAY, GALLIUM_DRIVER ... from the APK) would be
  * lost: they are also written where a login shell reads them.  The file is rewritten on every pemu login, and removed when there is no -e. */
 static void login_env_file(const char *img, const char *const *env, int ne) {
@@ -246,7 +228,7 @@ static void login_hostname(const char *name) {
  * where iceauth keeps ICEauthority) for every regular user of /etc/passwd.  A booted init mounts over or remakes them as usual. */
 static void login_session_dirs(void) {
     img_dir("/tmp/.ICE-unix", 01777); img_fixmode("/tmp/.ICE-unix", 01777, 01777);
-    char t[16384]; if (img_text("/etc/passwd", t, sizeof t) <= 0) return;
+    char t[32768]; if (img_text("/etc/passwd", t, sizeof t) <= 0) return;
     img_dir("/run", 0755); img_dir("/run/user", 0755);
     for (char *l = t, *next; *l; l = next) {
         next = strchr(l, '\n'); if (next) *next++ = 0; else next = l + strlen(l);
@@ -278,8 +260,6 @@ static int login_img_prep(const char *img, const char *name, const char **shell,
     img_write_if_missing("/etc/hosts", "127.0.0.1 localhost\n::1 localhost\n", 1);
     login_hostname(name);
     login_session_dirs();
-    img_dir("/tmp/.ICE-unix", 01777); img_fixmode("/tmp/.ICE-unix", 01777, 01777);     /* libICE makes it only as root */
-    login_runtime_dirs();
     if (img_isdir("/etc/apt/apt.conf.d")) img_write_if_missing("/etc/apt/apt.conf.d/99pemu-nosandbox", "APT::Sandbox::User \"root\";\n", 0);
     *shell = sh[2]; for (int k = 0; k < 3; k++) if (img_exists(sh[k])) { *shell = sh[k]; break; }
     *has_root = img_isdir("/root");
@@ -393,21 +373,6 @@ static int core_list(void) {
     if (!found) fputs("pemu: no rootfs installed (see: pemu install)\n", stderr);
     return 0;
 }
-/* fork+exec without a shell. rfd != NULL: child's stdout is returned through *rfd, otherwise it goes to /dev/null. stderr is silenced. */
-static int core_spawn(char *const av[], int *rfd) {
-    int p[2] = { -1, -1 };
-    if (rfd && pipe(p) < 0) return -1;
-    pid_t pid = host_fork();
-    if (pid < 0) { if (rfd) { host_close(p[0]); host_close(p[1]); } return -1; }
-    if (pid == 0) {
-        int nul = host_open("/dev/null", O_RDWR);
-        if (rfd) { host_dup2(p[1], 1); host_close(p[0]); host_close(p[1]); } else if (nul >= 0) host_dup2(nul, 1);
-        if (nul >= 0) { host_dup2(nul, 2); host_dup2(nul, 0); if (nul > 2) host_close(nul); }
-        execvp(av[0], av); host_exit(127);
-    }
-    if (rfd) { host_close(p[1]); *rfd = p[0]; }
-    return pid;
-}
 /* mkdir -p */
 static int mkpath(const char *path) {
     char t[PATH_MAX]; snprintf(t, sizeof t, "%s", path);
@@ -415,66 +380,14 @@ static int mkpath(const char *path) {
     if (host_mkdir(t, 0755) != 0 && errno != EEXIST) { fprintf(stderr, "pemu: %s: %s\n", t, strerror(errno)); return -1; }
     return 0;
 }
-/* stdout and stdin go to /dev/null, stderr stays visible (progress bars).  Returns the exit status: 127 = program not found, -1 = fork failed */
-static int run_visible(char *const av[]) {
-    pid_t pid = host_fork(); if (pid < 0) return -1;
-    if (pid == 0) {
-        int nul = host_open("/dev/null", O_RDWR);
-        if (nul >= 0) { host_dup2(nul, 1); host_dup2(nul, 0); if (nul > 2) host_close(nul); }
-        execvp(av[0], av); host_exit(127);
-    }
-    int st = 0; if (host_waitpid(pid, &st, 0) < 0) return -1;
-    return WIFEXITED(st) ? WEXITSTATUS(st) : 255;
-}
-/* HTTPS: curl or GNU wget, which verify the server certificate.  pemu's own client (fetch.inc.h: TLS 1.3, encrypted but the certificate is NOT checked)
- * is the default; PEMU_FETCH_INSECURE=0 turns it off.  Other wgets (BusyBox) are not used: they may accept any certificate.
+/* Downloads use pemu's own client (fetch.inc.h): TLS 1.3, encrypted, but the server certificate is NOT checked.
  * out == NULL: the body is returned in *buf (malloc'd, NUL terminated, *len bytes); out != NULL: the body is saved to that file and the progress shows on stderr.  0 = ok */
 static int env_on(const char *n) { const char *v = getenv(n); return v && *v && strcmp(v, "0"); }
-static int wget_is_gnu(void) {
-    char *av[] = { "wget", "--version", NULL }; int rfd = -1, pid = core_spawn(av, &rfd), st = 0; char b[64]; size_t n = 0;
-    if (pid < 0) return 0;
-    for (;;) { ssize_t r = host_read(rfd, b + n, sizeof b - n); if (r <= 0) break; n += (size_t) r; if (n == sizeof b) break; }
-    host_close(rfd); host_waitpid(pid, &st, 0);
-    return n >= 9 && !memcmp(b, "GNU Wget ", 9);
-}
 static int core_fetch(const char *url, const char *out, char **buf, size_t *len) {
-    char *cg[] = { "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "20", (char*) url, NULL };
-    char *wg[] = { "wget", "-q", "-O", "-", (char*) url, NULL };
-    char *cf[] = { "curl", "-fL", "--proto", "=https", "--proto-redir", "=https", "--retry", "2", "--connect-timeout", "20", "-#", "-o", (char*) out, (char*) url, NULL };
-    char *wf[] = { "wget", "-O", (char*) out, (char*) url, NULL };
-    const char *ins = getenv("PEMU_FETCH_INSECURE");                 /* unset or empty = 1 */
-    if ((!ins || strcmp(ins, "0")) && !env_on("PEMU_FETCH_EXTERNAL")) {
-        core_err("pemu: warning: the server certificate is NOT verified (PEMU_FETCH_INSECURE=0 to require curl / GNU wget)\n");
-        if (fetch_url(url, out, buf, len) == 0) return 0;
-        if (out) host_unlink(out);
-    }
-    int notfound = 0;
-    for (int t = 0; t < 2; t++) {
-        char **av = out ? (t ? wf : cf) : (t ? wg : cg);
-        int rc;
-        if (t && !wget_is_gnu()) break;
-        if (out) rc = run_visible(av);
-        else {
-            int rfd = -1, pid = core_spawn(av, &rfd), st = 0; size_t cap = 1 << 16, n = 0; char *b = NULL;
-            if (pid < 0) return -1;
-            b = malloc(cap); FILE *f = b ? fdopen(rfd, "r") : NULL;
-            if (!f) { free(b); host_close(rfd); host_waitpid(pid, NULL, 0); return -1; }
-            for (;;) {
-                if (cap - n < 4096) { if (cap >= (32u << 20)) break; char *nb = realloc(b, cap *= 2); if (!nb) break; b = nb; }
-                size_t r = fread(b + n, 1, cap - n - 1, f); if (r == 0) break; n += r;
-            }
-            fclose(f); host_waitpid(pid, &st, 0); rc = WIFEXITED(st) ? WEXITSTATUS(st) : 255;
-            if (rc == 0 && n) { b[n] = 0; *buf = b; *len = n; return 0; }
-            free(b);
-            if (rc == 0) return -1;                     /* exit 0 but an empty body: *buf is not set, callers must not treat it as success */
-        }
-        if (rc == 0) return 0;
-        if (rc != 127) return -1;                       /* the tool ran and failed (network, HTTP error): wget would not do better */
-        notfound++;
-    }
-    if (notfound)
-        core_err("pemu: no curl or GNU wget to verify the server: install one, or unset PEMU_FETCH_INSECURE to download WITHOUT verification\n");
-    return -1;
+    core_err("pemu: warning: the server certificate is NOT verified\n");
+    if (fetch_url(url, out, buf, len) != 0) { if (out) host_unlink(out); return -1; }
+    if (!out && !*len) { free(*buf); *buf = NULL; return -1; }     /* an empty body is a failed download */
+    return 0;
 }
 /* ---- the image list of images.linuxcontainers.org: one entry per (distro, release), amd64, the plain "default" variant (or the first non-cloud one when a distro has none) */
 typedef struct { char *distro, *release, *variant, *date, *path; int rank; } PemuImg;
