@@ -786,6 +786,24 @@ static long gsys_raw(CPU*c, int*noset) {
         return -ENOSYS;
     }
 }
+/* .pemu/pemu.log: the three steps of a spawn (open the cgroup directory, clone3, execve of /proc/.../fd/N) when they fail,
+ * with what the descriptor names and whether pemu's own binary is still there (systemd: "Failed to spawn executor"). */
+static void spawn_diag(unsigned long long n, u64 a0, u64 a1, u64 a2, long r) {
+    const char *p = NULL, *what;
+    if (n == 435) what = "clone3";
+    else if (r != -ENOENT) return;
+    else if (n == 59) { what = "execve"; p = (const char*) (uintptr_t) a0; if (!p || strncmp(p, "/proc/", 6)) return; }
+    else if (n == 322) { what = "execveat"; p = (const char*) (uintptr_t) a1; }
+    else if (n == 257 && (a2 & 010200000) == 010200000 /* O_PATH | O_DIRECTORY */) {
+        what = "openat"; p = (const char*) (uintptr_t) a1; if (!p || !strstr(p, "/cgroup")) return; }
+    else return;
+    char fdl[300] = ""; const char *f = p ? strstr(p, "/fd/") : NULL;
+    if (f) { char l[64]; snprintf(l, sizeof l, "/proc/self/fd/%d", atoi(f + 4));
+             long m = hs(HOP_readlinkat, AT_FDCWD, (long) l, (long) fdl, (long) sizeof fdl - 1, 0, 0); fdl[m > 0 ? m : 0] = 0; }
+    struct stat st;
+    log_error("spawn-diag: %s(%.60s) = %ld, fd0=%lld, fd=[%.50s], pemu %s", what, p ? p : "", r,
+              (long long) a0, fdl, host_stat(g_self, &st) == 0 ? "present" : "MISSING");
+}
 static void do_syscall(CPU*c) {
     int noset = 0;
     u64 n = c->r[RAX];
@@ -809,6 +827,7 @@ static void do_syscall(CPU*c) {
     hn_post(r, &hn);
     if (r == -ENOSYS && g_hs_blocked &&                        /* the host filter refuses it and hs() says so (host_syscall.inc.h): the guest's libc has a fallback, nothing to report */
         g_hs_blocked & (n == 273 ? HSB_ROBUST : n == 439 ? HSB_ACC2 : n == 452 ? HSB_CHMOD2 : 0u)) log_noted = 1;
+    if (r < 0 && (n == 59 || n == 257 || n == 322 || n == 435)) spawn_diag(n, ta0, ta1, ta2, r);
     log_check_result(n, r); log_nr = ~0UL;                     /* .pemu/pemu.log: an ENOSYS answer nobody logged yet */
     if (g_trace) core_tr("pemu: syscall %llu -> %ld\n", (unsigned long long) n, r);
     if (g_trace && n == 7 && r > 0 && ta0 > 0x10000) { const short*pf = (const short*) (uintptr_t) ta0; core_tr("pemu:   poll fd0=%d events=%#x revents=%#x nfds=%llu\n", *(const int*) pf, pf[2], pf[3], (unsigned long long) ta1); }
