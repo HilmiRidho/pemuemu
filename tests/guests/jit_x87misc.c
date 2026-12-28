@@ -61,8 +61,6 @@ int main(void) {
         RUN("frstor_odd", 1, "frstor (%1)");
         memset(img, 0, sizeof img); img[0] = 0x7f; img[1] = 3; __asm__ volatile("frstor %0" : : "m"(img));      /* no odd values left in the registers */
         RUN("fxtract", 0, "fxtract");
-        /* exponents near the ends of the range are left out: x87m() is not exact there (the translation agrees with the FPU) */
-        { F80 *p[2] = { &v, &w }; for (int k = 0; k < 2; k++) { int e = p[k]->b[8] | (p[k]->b[9] & 0x7f) << 8; if (e && e != 0x7fff) { e = 16383 - 75 + e % 150; p[k]->b[8] = (unsigned char) e; p[k]->b[9] = (unsigned char) ((p[k]->b[9] & 0x80) | e >> 8); } } }
         RUN("fprem", 0, "fprem");
         RUN("fprem1", 0, "fprem1");
     }

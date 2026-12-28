@@ -130,10 +130,10 @@ static int sse(CPU*c, I*in, int op) {
         if (pf == 0) { for (int i = 0; i < 4; i++) v |= (u64)(r->d[i] >> 31) << i; } else { for (int i = 0; i < 2; i++) v |= (r->q[i] >> 63) << i; }
         setr(c, m.reg, 4, 0, v); break; }
     case 0x51: case 0x58: case 0x59: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
-        if (pf == 0) { SRC(16); FARITH(float, sqrtf, f, 4) }
-        else if (pf == 1) { SRC(16); FARITH(double, sqrt, df, 2) }
-        else if (pf == 3) { SRC(4); FARITH(float, sqrtf, f, 1) }
-        else { SRC(8); FARITH(double, sqrt, df, 1) }
+        if (pf == 0) { SRC(16); FARITH(float, x_sqrtss, f, 4) }
+        else if (pf == 1) { SRC(16); FARITH(double, x_sqrtsd, df, 2) }
+        else if (pf == 3) { SRC(4); FARITH(float, x_sqrtss, f, 1) }
+        else { SRC(8); FARITH(double, x_sqrtsd, df, 1) }
         break;
     case 0x54: case 0x55: case 0x56: case 0x57:
         SRC(16);
@@ -199,8 +199,8 @@ static int sse(CPU*c, I*in, int op) {
         else return -1;
         break;
     case 0x52: case 0x53:                                         /* rsqrtps/ss, rcpps/ss: computed exactly (hardware gives a 12-bit estimate) */
-        if (pf == 0) { SRC(16); for (int i = 0; i < 4; i++) d->f[i] = op == 0x52 ? 1.0f / sqrtf(s->f[i]) : 1.0f / s->f[i]; }
-        else if (pf == 3) { SRC(4); d->f[0] = op == 0x52 ? 1.0f / sqrtf(s->f[0]) : 1.0f / s->f[0]; }
+        if (pf == 0) { SRC(16); for (int i = 0; i < 4; i++) d->f[i] = op == 0x52 ? 1.0f / x_sqrtss(s->f[i]) : 1.0f / s->f[i]; }
+        else if (pf == 3) { SRC(4); d->f[0] = op == 0x52 ? 1.0f / x_sqrtss(s->f[0]) : 1.0f / s->f[0]; }
         else return -1;
         break;
     case 0x7C: case 0x7D: {                                       /* SSE3 haddpd/hsubpd (66), haddps/hsubps (F2) */

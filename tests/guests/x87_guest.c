@@ -39,6 +39,50 @@ static void t_fprem(void) {
     }
 }
 
+/* 2b. fprem / fprem1 at the ends of the range: canonical random operands, preset condition codes, every mask; last, an empty st1 */
+static void t_fprem_ext(void) {
+    unsigned long long s = 0x2545f4914f6cdd1dULL;
+#define RND() (s ^= s << 13, s ^= s >> 7, s ^= s << 17, s)
+    for (int i = 0; i < 6000; i++) {
+        unsigned char v[2][10], r[10]; unsigned short sw, cw = (unsigned short) (0x37f | (RND() & 3) << 10);
+        int base = (int) (RND() % 0x7fff);
+        for (int k = 0; k < 2; k++) {
+            static const int ends[] = { 0, 1, 2, 0x7ffd, 0x7ffe, 0x7fff };
+            unsigned long long m = RND(), how = RND() % 4;
+            int e = (RND() & 1) ? ends[RND() % 6] : base + (int) (RND() % 141) - 70;
+            e = e < 0 ? 0 : e > 0x7fff ? 0x7fff : e;
+            if (how == 0) m = 0; else if (how == 1) m >>= RND() % 64;
+            m = e ? m | 1ULL << 63 : m & ~(1ULL << 63);
+            unsigned short se = (unsigned short) (e | (RND() & 1) << 15); memcpy(v[k], &m, 8); memcpy(v[k] + 8, &se, 2);
+        }
+        if (RND() % 4 == 0) cw &= (unsigned short) ~(RND() & 0x3f);
+        int empty = i >= 5990;
+        if (empty) __asm__ volatile("fninit; fldt %2; fxam; fldcw %3; fprem; fnstsw %1; fnclex; fstpt %0; fninit" : "=m"(r), "=m"(sw) : "m"(v[0]), "m"(cw));
+        else if (i & 1) __asm__ volatile("fninit; fldt %3; fldt %2; fxam; fldcw %4; fprem; fnstsw %1; fnclex; fstpt %0; fninit" : "=m"(r), "=m"(sw) : "m"(v[0]), "m"(v[1]), "m"(cw));
+        else __asm__ volatile("fninit; fldt %3; fldt %2; fxam; fldcw %4; fprem1; fnstsw %1; fnclex; fstpt %0; fninit" : "=m"(r), "=m"(sw) : "m"(v[0]), "m"(v[1]), "m"(cw));
+        printf("fpx %d cw=%04x ", i, cw); hex80("", r); w(" sw", sw);
+    }
+#undef RND
+}
+
+/* 2c. fscale out of range: overflow, denormal results, every rounding control and mask */
+static void t_fscale_ext(void) {
+    unsigned long long s = 0x9e3779b97f4a7c15ULL;
+#define RND() (s ^= s << 13, s ^= s >> 7, s ^= s << 17, s)
+    for (int i = 0; i < 6000; i++) {
+        unsigned char v[10], r[10]; unsigned long long m = RND(); int k = (int) (RND() % 3);
+        unsigned short e = (unsigned short) (k == 0 ? 1 + RND() % 100 : k == 1 ? 0x7ffe - RND() % 100 : 0), sw, cw = (unsigned short) (0x37f | (RND() & 3) << 10);
+        m = e ? m | 1ULL << 63 : m & ~(1ULL << 63);
+        e |= (unsigned short) ((RND() & 1) << 15); memcpy(v, &m, 8); memcpy(v + 8, &e, 2);
+        double n = (double) ((int) (RND() % 161) - 80);
+        if (RND() % 8 == 0) n *= 1000;
+        if (RND() % 4 == 0) cw &= (unsigned short) ~(RND() & 0x3f);
+        __asm__ volatile("fninit; fldl %3; fldt %2; fldcw %4; fscale; fnstsw %1; fnclex; fstpt %0; fninit" : "=m"(r), "=m"(sw) : "m"(v), "m"(n), "m"(cw));
+        printf("fsc %d cw=%04x ", i, cw); hex80("", r); w(" sw", sw);
+    }
+#undef RND
+}
+
 /* 3. precision control: 24 / 53 / 64 bit significand for add, mul, div, sqrt */
 static void t_pc(void) {
     static const unsigned short pc[] = { 0x007f, 0x027f, 0x037f };          /* single, double, extended; all exceptions masked, round to nearest */
@@ -314,7 +358,7 @@ static void t_addden(void) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    t_denormal(); t_fprem(); t_pc(); t_tag(); t_missing();
+    t_denormal(); t_fprem(); t_fprem_ext(); t_fscale_ext(); t_pc(); t_tag(); t_missing();
     t_flags(); t_trig(); t_trap(); t_fuzz(); t_rc(); t_unmasked(); t_scaled(); t_ustore(); t_patan(); t_addden();
     return 0;
 }

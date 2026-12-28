@@ -6,7 +6,7 @@ enum { JO_FB, JO_FBT, JO_NOP, JO_MOV, JO_MOVX, JO_LEA, JO_PUSH, JO_POP, JO_ALU, 
 enum { SN_PMADDWD, SN_PMADDUBSW, SN_PSADBW, SN_PMULH, SN_PMULHRSW, SN_PMULDQ, SN_PACKSS, SN_PHADD, SN_PHADDSW, SN_PSIGN, SN_SHIFT, SN_DUP, SN_PSHUFW,
        SN_BLEND, SN_BLENDV, SN_PMINMAX, SN_CVTDQ2PD, SN_PINSR, SN_PEXTR, SN_CVT2DQ, SN_PD2DQ, SN_ROUND, SN_DPP, SN_CRC32, SN_MOVMSK, SN_CMPP, SN_HFP, SN_INSERTPS, SN_UNPCK, SN_PACKUS, SN_ABS, SN_CVTPS2PD, SN_CVTPD2PS, SN_MOVDQQ,
        SN_RCP, SN_PHMINPOS, SN_MPSADBW, SN_CVTPI2F, SN_CVTF2PI, SN_PMOVMSKBM, SN_PSHUFBM, SN_PALIGNRM, SN_MOVNTQ, SN_MASKMOV,
-       SN_VSHUFPS, SN_VSHUFPD, SN_VMOVLH, SN_VMOVHL, SN_VSHLV, SN_VPERMILV, SN_VPERMD, SN_VEXTEND, SN_VCVT, SN_VRCP, SN_VHALF, SN_VBCAST128, SN_VLOAD, SN_VFMAS, SN_VMOVMSK, SN_VPINSR };      /* from SN_VSHUFPS on: VEX only, jg_vx2 */      /* from SN_RCP on: jg_ssen_ext */
+       SN_VSHUFPS, SN_VSHUFPD, SN_VMOVLH, SN_VMOVHL, SN_VSHLV, SN_VPERMILV, SN_VPERMD, SN_VEXTEND, SN_VCVT, SN_VRCP, SN_VHALF, SN_VBCAST128, SN_VLOAD, SN_VFMAS, SN_VMOVMSK, SN_VPINSR, SN_VCVTPH, SN_VCVTPS2PH, SN_VMASKMOV, SN_VGATHER, SN_VPMULUDQ, SN_VMOVQRR };      /* from SN_VSHUFPS on: VEX only, jg_vx2 */      /* from SN_RCP on: jg_ssen_ext */
 /* JO_CRY (AES-NI, PCLMULQDQ, SHA; JI.t = NK_*) and JO_PCS (PCMP{E,I}STR{I,M}; JI.t = the opcode 0x60..0x63) are translated by native.inc.h. */
 enum { NK_AESENC, NK_AESENCLAST, NK_AESDEC, NK_AESDECLAST, NK_AESIMC, NK_AESKEYGEN, NK_CLMUL, NK_SHA1RNDS4, NK_SHA1NEXTE, NK_SHA1MSG1, NK_SHA1MSG2, NK_SHA256RNDS2, NK_SHA256MSG1, NK_SHA256MSG2 };
 /* JO_VEX kinds (JI.t): the BMI1 / BMI2 general-register instructions behind a C4 prefix. The ones that write flags come first (VX_BEXTR writes them too, but sits last so the numbers of the others stay). */
@@ -448,6 +448,16 @@ static int jdec_vx(JI *j, const u8 **pq, int two) {
             *pq = p; return 1;
         }
         const int m3 = (p[0] >> 6) != 3;                        /* a memory operand */
+        if (map == 2 && pp == 1 && o >= 0x90 && o <= 0x93) {    /* vgather*: VSIB. br = the index register, vvvv = the mask; equal registers are #UD (left to the helper) */
+            if (!m3 || (p[0] & 7) != 4) return 0;
+            const int idx = ((p[1] >> 3) & 7) | X << 3;
+            j->rex = (u8)(0x40 | R << 2 | X << 1 | B);
+            JM mg_; jmodrm(&p, j, &mg_, 0);
+            if (mg_.reg == idx || mg_.reg == vv || idx == vv) return 0;
+            j->op = JO_SSEN; j->t = SN_VGATHER; j->sz = (u8)((o & 3) | W << 2); j->sz2 = 1; j->hq = (u8) L; j->hoff = (u8) vv; j->mmx = 0; j->fr = j->fw = 0;
+            j->at = OT_REG; j->ar = (u8) mg_.reg; j->bt = OT_MEM; j->br = (u8) idx; j->index = -1;
+            *pq = p; return 1;
+        }
         if (map == 1 && pp <= 1) {
             if (o == 0xC6) { k = pp ? SN_VSHUFPD : SN_VSHUFPS; ni = 1; }
             else if (o == 0x5A) { k = SN_VCVT; s = pp ? 1 : 0; nov = 1; }
@@ -462,6 +472,10 @@ static int jdec_vx(JI *j, const u8 **pq, int two) {
         else if (map == 1 && pp == 2 && o == 0xE6) { k = SN_VCVT; s = 3; nov = 1; }
         else if (map == 1 && pp == 3 && o == 0xF0) { k = SN_VLOAD; nov = 1; mo = 1; }
         if (k < 0 && map == 2 && pp == 1) {
+            if (o == 0x13 && !W) { k = SN_VCVTPH; nov = 1; }
+            else if ((o >= 0x2C && o <= 0x2F && !W) || o == 0x8C || o == 0x8E) {      /* vmaskmovps / pd, vpmaskmovd / q: sz = lane size log2 | store << 4 */
+                k = SN_VMASKMOV; mo = 1; s = (o >= 0x8C ? 2 + W : 2 + (o & 1)) | (o == 0x2E || o == 0x2F || o == 0x8E) << 4; }
+            else
             if (o == 0x2A) { k = SN_VLOAD; nov = 1; mo = 1; }
             else if ((o == 0x1A || o == 0x5A) && L && !W) { k = SN_VBCAST128; nov = 1; mo = 1; }
             else if ((o >= 0x20 && o <= 0x25) || (o >= 0x30 && o <= 0x35)) { k = SN_VEXTEND; s = (o & 7) | (o < 0x30) << 3; nov = 1; }
@@ -471,6 +485,12 @@ static int jdec_vx(JI *j, const u8 **pq, int two) {
             else if (o == 0x41 && !L) { k = SN_PHMINPOS; nov = 1; }
             else if ((o & 0x0E) == 0x06 && (o >> 4) >= 9 && (o >> 4) <= 0xB) { k = SN_VFMAS; s = W | (o & 1) << 1 | ((o >> 4) - 9) << 2; }
         }
+        if (k < 0 && map == 1 && pp == 1) {
+            if (o == 0xF4) k = SN_VPMULUDQ;
+            else if (o == 0xF7 && !L && !m3 && !j->seg) { k = SN_MASKMOV; s = 1; nov = 1; v2 = 0; }      /* vmaskmovdqu: the legacy sequence */
+            else if (o == 0xD6 && !L && !m3) { k = SN_VMOVQRR; nov = 1; }                                  /* vmovq xmm, xmm (store form) */
+        }
+        if (k < 0 && map == 3 && pp == 1 && o == 0x1D && !W) { k = SN_VCVTPS2PH; ni = 1; nov = 1; }
         if (k < 0 && map == 3 && pp == 1) {
             if (o == 0x40) { k = SN_DPP; ni = 1; }
             else if (o == 0x41 && !L) { k = SN_DPP; s = 1; ni = 1; }
@@ -508,7 +528,7 @@ static int jdec_vx(JI *j, const u8 **pq, int two) {
             case 0x28: k = SN_PMULDQ; break;
             default: break;
         }
-        else if (map == 3 && pp == 1) { if (o == 0x0E) { k = SN_BLEND; s = 1; ni = 1; } else if (o == 0x42 && !L) { k = SN_MPSADBW; ni = 1; } }
+        else if (map == 3 && pp == 1) { if (o == 0x0E) { k = SN_BLEND; s = 1; ni = 1; } else if (o == 0x42) { k = SN_MPSADBW; ni = 1; } }
         found_:
         if (k < 0 || (nov && vv != 0)) return 0;
         j->rex = (u8)(0x40 | R << 2 | X << 1 | B);

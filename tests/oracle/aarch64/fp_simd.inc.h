@@ -109,7 +109,29 @@ static int fp_insn(CPU*c, u32 i) {
     }
     return -1;
 }
+/* FCVTL(2) .4S <- .4H / .8H and FCVTN(2) .4H / .8H <- .4S (FPCR.RMode), done by the F16C instructions of the x86_64 host (the same NaN, denormal and overflow results) */
+typedef float ov4f __attribute__((vector_size(16))); typedef short ov8h __attribute__((vector_size(16)));
+__attribute__((target("f16c"))) static int half_insn(CPU*c, u32 i) {
+    int rn = (i >> 5) & 31, rd = i & 31, hi = (i >> 30) & 1;
+    if ((i & 0xBFFFFC00) == 0x0E217800) { ov8h h = {0}; memcpy(&h, (u8*) c->v[rn] + 8 * hi, 8); ov4f f = __builtin_ia32_vcvtph2ps(h); memcpy(c->v[rd], &f, 16); return 1; }
+    if ((i & 0xBFFFFC00) == 0x0E216800) {
+        ov4f f; memcpy(&f, c->v[rn], 16); ov8h h; int rm = (int)(c->fpcr >> 22) & 3;
+        h = rm == 0 ? __builtin_ia32_vcvtps2ph(f, 0) : rm == 1 ? __builtin_ia32_vcvtps2ph(f, 2) : rm == 2 ? __builtin_ia32_vcvtps2ph(f, 1) : __builtin_ia32_vcvtps2ph(f, 3);
+        if (!hi) memset((u8*) c->v[rd] + 8, 0, 8);
+        memcpy((u8*) c->v[rd] + 8 * hi, &h, 8); return 1;
+    }
+    return 0;
+}
 static int simd_insn(CPU*c, u32 i) {
+    if (half_insn(c, i)) return 0;
+    if ((i & 0xEFBFFC00) == 0x4EA0E800) {                       /* FCMLT #0.0: vector .4S / .2D, and the scalar S / D form (bit 28) */
+        int rn = (i >> 5) & 31, rd = i & 31, dbl = (i >> 22) & 1, n = (i >> 28) & 1 ? 1 : dbl ? 2 : 4; u8 t[16] = {0};
+        for (int k = 0; k < n; k++) {
+            if (dbl) { double x; memcpy(&x, (u8*) c->v[rn] + 8 * k, 8); u64 r = x < 0 ? ~0ULL : 0; memcpy(t + 8 * k, &r, 8); }
+            else { float x; memcpy(&x, (u8*) c->v[rn] + 4 * k, 4); u32 r = x < 0 ? ~0U : 0; memcpy(t + 4 * k, &r, 4); }
+        }
+        memcpy(c->v[rd], t, 16); return 0;
+    }
     if (simd_extra_insn(c, i)) return 0;                        /* REV64, CMEQ #0, CMGE / CMHS, ADDV (simd_extra.inc.h) */
     if (crypto_insn(c, i)) return 0;                            /* AES, PMULL, SHA-1, SHA-256 (crypto.inc.h) */
     {   /* the forms used by the legacy-SSE translations (JO_SSEN) */

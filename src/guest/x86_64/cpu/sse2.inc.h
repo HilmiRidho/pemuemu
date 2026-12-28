@@ -71,6 +71,10 @@ static u64 cvt_i(double v, int sz, int tr) {
 }
 
 #define SRC(n) do { if (m.ismem) { memset(&sv, 0, 16); memcpy(&sv, (void*) m.ea, (size_t)(n)); } else sv = c->x[m.rm]; s = &sv; } while (0)
+/* sqrt with x86's default NaN (negative) for a negative operand, on every host */
+/* the sign is set on the bits of the result: a compiler may treat "x < 0 ? -NAN : sqrt(x)" as plain sqrt(x) */
+static float x_sqrtss(float x) { float r = sqrtf(x); if (x < 0) { u32 u; memcpy(&u, &r, 4); u |= 0x80000000u; memcpy(&r, &u, 4); } return r; }
+static double x_sqrtsd(double x) { double r = sqrt(x); if (x < 0) { u64 u; memcpy(&u, &r, 8); u |= 1ULL << 63; memcpy(&r, &u, 8); } return r; }
 #define FARITH(T, SQRT, FLD, N) for (int i = 0; i < (N); i++) { T a = d->FLD[i], b = s->FLD[i], r; \
     switch (op) { case 0x51: r = SQRT(b); break; case 0x58: r = a + b; break; case 0x59: r = a * b; break; \
     case 0x5C: r = a - b; break; case 0x5D: r = a < b ? a : b; break; case 0x5E: r = a / b; break; default: r = a > b ? a : b; } d->FLD[i] = r; }

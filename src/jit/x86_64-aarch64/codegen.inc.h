@@ -1204,7 +1204,7 @@ static void jg_ssen_ext(const JI *j) {
     switch (k) {
     case SN_RCP:                                             /* as the interpreter: exact 1 / x and 1 / sqrt(x) */
         if (mem) { j_ea(j, &rb, &off); if (sz & 2) f_ldm(4, 1, rb, off); else q_ldm(1, rb, off); } else q_ldc(1, OFF_X(j->br));
-        if (sz & 1) q_2(0x6EA1F800u, 1, 1);                  /* fsqrt .4s */
+        if (sz & 1) v_sqrt(0, 0, 1, 1);
         q_dupx(4, 2, 0x3F800000u); q_3(0x6E20FC00u, 2, 2, 1);                                  /* fdiv .4s: 1 / x */
         if (sz & 2) { q_ldc(0, OFF_X(j->ar)); vx_lane0(4, 0, 2); q_stc(0, OFF_X(j->ar)); } else q_stc(2, OFF_X(j->ar));
         break;
@@ -1388,9 +1388,82 @@ static void vx2_src(const JI *j, int bytes, int lo, int hi) {                /* 
     else if (bytes >= 4) f_ldm(bytes, lo, 5, 0);
     else { m_ld(2, 0, 0, 0, 5, 0); E(0x1E270000u | (u32) lo); }              /* fmov s, w0 */
 }
+/* a_tbz: skip when bit 31 of wt is clear (the sign of a mask element), patched with jpatch14 */
+static u32 *a_tbz31_fwd(int rt) { E(0x36000000u | 31u << 19 | (u32) rt); return jcur - 1; }
+/* byte offset o of ymm register n in the CPU struct */
+static u32 off_ymm(int n, int o) { return o < 16 ? OFF_X(n) + (u32) o : OFF_YH(n) + (u32) (o - 16); }
+/* vgather*: element by element as the hardware and vex_gather() do it: a gathered element is written and its mask cleared, so a fault leaves the instruction restartable */
+static void jg_vgather(const JI *j) {
+    const int d = j->ar, vv = j->hoff, idx = j->br, W = j->sz >> 2, ib = (j->sz & 1) ? 8 : 4, eb = W ? 8 : 4, vb = j->hq ? 32 : 16, n = vb / (eb > ib ? eb : ib);
+    for (int i = 0; i < n; i++) {
+        int rb, off;
+        a_ldst_u(2, 1, 0, RCPU, off_ymm(vv, i * eb + eb - 4));
+        u32 *skip = a_tbz31_fwd(0);
+        j_ea(j, &rb, &off); a_addi(off < 0, 5, rb, (u32)(off < 0 ? -off : off), 0);
+        a_ldst_u(2, ib == 4 ? 2 : 1, 16, RCPU, off_ymm(idx, i * ib));      /* ldrsw / ldr w, then the 64-bit form below */
+        if (ib == 8) a_ldst_u(3, 1, 16, RCPU, off_ymm(idx, i * ib));
+        a_addsh(5, 5, 16, j->scale);
+        m_ld(eb, 0, 0, 1, 5, 0);
+        a_ldst_u(eb == 8 ? 3 : 2, 0, 1, RCPU, off_ymm(d, i * eb));
+        a_ldst_u(eb == 8 ? 3 : 2, 0, 31, RCPU, off_ymm(vv, i * eb));
+        jpatch14(skip);
+    }
+    for (int o = n * eb; o < 32; o += 8) a_ldst_u(3, 0, 31, RCPU, off_ymm(d, o));
+    for (int o = 0; o < 32; o += 8) a_ldst_u(3, 0, 31, RCPU, off_ymm(vv, o));
+}
 static void jg_vx2(const JI *j) {
     int k = j->t, sz = j->sz, L = j->hq, d = j->ar, s1 = j->hoff, imm = (int)(j->imm & 0xff), rb, off;
     switch (k) {
+    case SN_VGATHER: jg_vgather(j); break;
+    case SN_VMASKMOV: {                                                      /* sz = lane size log2 | store << 4; only the elements whose mask (vvvv) has the top bit set touch memory */
+        const int lg = sz & 15, es = 1 << lg, st = sz >> 4, n = (16 << L) / es;
+        if (!st) { E(0x6F00E400u); E(0x6F00E401u); }                        /* movi v0.2d, #0 / v1 */
+        for (int i = 0; i < n; i++) {
+            a_ldst_u(2, 1, 0, RCPU, off_ymm(s1, i * es + es - 4));
+            u32 *skip = a_tbz31_fwd(0);
+            j_ea(j, &rb, &off); a_addi(off < 0, 5, rb, (u32)(off < 0 ? -off : off), 0);
+            a_addi(0, 5, 5, (u32)(i * es), 0);
+            if (st) { a_ldst_u(lg, 1, 1, RCPU, off_ymm(d, i * es)); m_st(es, 1, 5, 0); }
+            else {
+                const int lane = i % (16 / es);
+                m_ld(es, 0, 0, 1, 5, 0);
+                E(0x4E001C00u | (u32)(lane << (lg + 1) | 1 << lg) << 16 | 1u << 5 | (u32)(i * es / 16));      /* ins v<h>.s|d[lane], w1|x1 */
+            }
+            jpatch14(skip);
+        }
+        if (!st) { q_stc(0, OFF_X(d)); if (L) q_stc(1, OFF_YH(d)); else vx_hz(d); }
+        break; }
+    case SN_VCVTPH:                                                          /* vcvtph2ps: fcvtl quiets NaNs and keeps the payload, as h2f() */
+        vx2_src(j, 8 << L, 1, 5);
+        q_2(0x0E217800u, 0, 1); if (L) q_2(0x4E217800u, 2, 1);
+        q_stc(0, OFF_X(d)); if (L) q_stc(2, OFF_YH(d)); else vx_hz(d);
+        break;
+    case SN_VCVTPS2PH: {                                                     /* vcvtps2ph: d = the source (ModRM.reg), br = the destination */
+        const int mode = (imm & 4) ? 0 : (imm & 3);                          /* 0 nearest, 1 down, 2 up, 3 zero; FPCR.RMode is 0 nearest, 1 up, 2 down, 3 zero */
+        q_ldc(1, OFF_X(d)); if (L) q_ldc(2, OFF_YH(d));
+        if (mode) {
+            a_movi(16, (u64)(mode == 1 ? 2 : mode == 2 ? 1 : 3) << 22);
+            E(0xD53B4400u | 0u);                                             /* mrs x0, fpcr */
+            a_log(1, 1, 0, 16, 0, 16); E(0xD51B4400u | 16u);                 /* msr fpcr, x0 | rmode */
+        }
+        q_2(0x0E216800u, 0, 1); if (L) q_2(0x4E216800u, 0, 2);               /* fcvtn / fcvtn2 (the former zeroes the upper half) */
+        if (mode) E(0xD51B4400u | 0u);
+        if (j->bt == OT_MEM) { j_ea(j, &rb, &off); if (L) q_stm(0, rb, off); else f_stm(8, 0, rb, off); }
+        else { q_stc(0, OFF_X(j->br)); vx_hz(j->br); }
+        break; }
+    case SN_VPMULUDQ:
+        vx2_src(j, 16 << L, 1, 5);
+        for (int h = 0; h <= L; h++) {
+            q_ldc(0, h ? OFF_YH(s1) : OFF_X(s1));
+            q_2(0x0EA12800u, 2, 0); q_2(0x0EA12800u, 3, h ? 5 : 1);          /* xtn .2s */
+            q_3(0x2EA0C000u, 0, 2, 3);                                       /* umull .2d */
+            q_stc(0, h ? OFF_YH(d) : OFF_X(d));
+        }
+        if (!L) vx_hz(d);
+        break;
+    case SN_VMOVQRR:
+        f_ldc(8, 0, OFF_X(d)); q_stc(0, OFF_X(j->br)); vx_hz(j->br);
+        break;
     case SN_VSHUFPS: case SN_VSHUFPD: case SN_VMOVLH: case SN_VMOVHL: case SN_VSHLV: case SN_VPERMILV:
         vx2_src(j, L ? 32 : 16, 1, 5);
         for (int h = 0; h <= L; h++) {
@@ -1465,7 +1538,7 @@ static void jg_vx2(const JI *j) {
         vx2_src(j, (sz & 2) ? 4 : L ? 32 : 16, 1, 5);
         for (int h = 0; h <= L; h++) {
             const int v = h ? 5 : 1;
-            if (sz & 1) q_2(0x6EA1F800u, v, v);
+            if (sz & 1) v_sqrt(0, 0, v, v);
             q_dupx(4, 2, 0x3F800000u); q_3(0x6E20FC00u, 2, 2, v);
             if (sz & 2) { q_ldc(0, OFF_X(s1)); vx_lane0(4, 0, 2); q_stc(0, OFF_X(d)); } else q_stc(2, h ? OFF_YH(d) : OFF_X(d));
         }
@@ -1529,10 +1602,13 @@ static void jg_vssen(const JI *j) {
         if (L && !shift) { q_ldm(5, 5, 16); q_ldm(1, 5, 0); }
         else if (k == SN_DUP && sz == 0) f_ldm(8, 1, 5, 0); else if (k == SN_INSERTPS) f_ldm(4, 1, 5, 0); else q_ldm(1, 5, 0);
     } else { q_ldc(1, OFF_X(j->br)); if (L && !shift) q_ldc(5, OFF_YH(j->br)); }
+    const int hi = k == SN_MPSADBW ? 6 : 5;                  /* the mpsadbw sequence uses v5 as scratch */
+    if (L && k == SN_MPSADBW) q_log(1, 6, 5, 5);
     for (int h = 0; h <= L; h++) {
-        if (h && !shift) q_log(1, 1, 5, 5);
+        if (h && !shift) q_log(1, 1, hi, hi);
         if (!unary) q_ldc(0, h ? OFF_YH(j->hoff) : OFF_X(j->hoff));
-        int res = jg_ssen_op(j, k, sz);
+        JI hj = *j; if (h && k == SN_MPSADBW) hj.imm >>= 3;          /* vmpsadbw ymm: imm bits 3..5 select for the upper lane */
+        int res = jg_ssen_op(&hj, k, sz);
         q_stc(res, h ? OFF_YH(d) : OFF_X(d));
     }
     if (!L) vx_hz(d);
@@ -1643,7 +1719,7 @@ static void vx_op3(const JI *j, int vd, int vn, int vm, int vt) {               
     case VXK_FP: {
         static const u32 base[5] = { 0x4E20D400u, 0x6E20DC00u, 0x4EA0D400u, 0x6E20FC00u, 0x6EA1F800u };      /* fadd fmul fsub fdiv fsqrt (.4s; bit 22 = .2d) */
         u32 b = j->sz2 == 8 ? 1u << 22 : 0u;
-        if (j->sz == 4) E(base[4] | b | (u32) vm << 5 | (u32) vd); else E(base[j->sz] | b | (u32) vm << 16 | (u32) vn << 5 | (u32) vd);
+        if (j->sz == 4) v_sqrt(j->sz2 == 8, 0, vd, vm); else E(base[j->sz] | b | (u32) vm << 16 | (u32) vn << 5 | (u32) vd);
         break; }
     case VXK_PMM: {                                                              /* minps: a < b ? a : b, maxps: a > b ? a : b (the second operand for NaN and equal operands, as on x86) */
         u32 b = j->sz2 == 8 ? 1u << 22 : 0u;
@@ -2576,7 +2652,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_PFARITH: {                                                 /* addps/subps/mulps/divps/sqrtps and the pd forms: one NEON op on the whole register */
         static const u32 base[5] = { 0x4E20D400u, 0x6E20DC00u, 0x4EA0D400u, 0x6E20FC00u, 0x6EA1F800u };      /* fadd fmul fsub fdiv fsqrt (.4s; bit 22 = .2d) */
         if (j->bt == OT_MEM) { fl_flush(j->lvb); j_ea(j, &rb, &off); q_ldm(1, rb, off); } else q_ldc(1, OFF_X(j->br));
-        if (j->t == 4) E(base[4] | (j->sz2 == 8 ? 1u << 22 : 0u) | 1u << 5 | 0u);                           /* fsqrt v0, v1 */
+        if (j->t == 4) v_sqrt(j->sz2 == 8, 0, 0, 1);
         else { q_ldc(0, OFF_X(j->ar)); E(base[j->t] | (j->sz2 == 8 ? 1u << 22 : 0u) | 1u << 16 | 0u << 5 | 0u); }
         q_stc(0, OFF_X(j->ar)); break; }
     case JO_FCVTF: {                                                   /* cvtss2sd (sz2 4): low double of the destination; cvtsd2ss (sz2 8): low float */

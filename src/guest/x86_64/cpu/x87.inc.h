@@ -646,28 +646,39 @@ static int x_trig(CPU*c, long double x, int which, long double*o1, long double*o
 }
 /* fprem (trunc = 1) / fprem1 (trunc = 0): complete reduction, C2 = 0, the low three quotient bits in C0 (Q2), C3 (Q1), C1 (Q0) */
 static long double x_prem(CPU*c, long double a, long double b, int trunc) {
-    c->fsw &= ~0x4700;
+    c->fsw &= ~0x600;                                                 /* C1, C2; a NaN or invalid operand leaves C0 and C3 as they were */
     if (isnan(a) || isnan(b)) { if (x_issnan(a) || x_issnan(b)) x_exc(c, X_IE); return x_nanpick(a, b); }
     if (isinf(a) || b == 0) { x_exc(c, X_IE); return x_indef(); }
     if (x_den(a) || x_den(b)) x_exc(c, X_DE);
+    c->fsw &= ~0x4100;
     if (a == 0) return a;
     int ea, eb; frexpl(a, &ea); frexpl(b, &eb);
     if (isfinite(b) && ea - eb >= 64) {                              /* exponents 64 or more apart: a partial reduction (C2 = 1, run it again), by a multiple of b * 2^(d - n), n = 32..63 */
         int d = ea - eb, n = 32 + (d % 32);
-        long double bs = ldexpl(b, d - n), q = truncl(a / bs), rr = fmal(-q, bs, a), sg = a < 0 ? -1.0L : 1.0L;
-        if (rr != 0 && (rr < 0) != (a < 0)) { q -= sg; rr = fmal(-q, bs, a); } else if (fabsl(rr) >= fabsl(bs)) { q += sg; rr = fmal(-q, bs, a); }
+        long double rr = fmodl(a, ldexpl(b, d - n));                  /* exact, truncating, for either sign of b */
         c->fsw |= 0x400;
         return rr == 0 ? copysignl(0.0L, a) : rr;
     }
     long double r = trunc ? fmodl(a, b) : remainderl(a, b);
     if (r == 0) r = copysignl(0.0L, a);
     if (isfinite(b)) {
-        long double qf = rintl((a - r) / b); unsigned q = (unsigned) (u64) fabsl(fmodl(qf, 8.0L));
+        /* |a| = q * |b| + rs: q mod 8 from the exact remainder by 8 * |b| (the full quotient may not fit, and a - r may overflow) */
+        int sc = eb > 16000 ? -100 : 0;
+        long double aa = ldexpl(fabsl(a), sc), ab = ldexpl(fabsl(b), sc), rs = ldexpl(a < 0 ? -r : r, sc);
+        unsigned q = (unsigned)((fmodl(aa, ldexpl(ab, 3)) - rs) / ab + 0.5L) & 7;
         if (q & 4) c->fsw |= 0x100;
         if (q & 2) c->fsw |= 0x4000;
         if (q & 1) c->fsw |= 0x200;
     }
     return r;
+}
+/* the whole instruction: an unmasked IE / DE leaves st0, C0 and C3 alone (C1 = C2 = 0); an unmasked UE stores a denormal result with its exponent raised by 24576 */
+static void x_prem_op(CPU*c, int trunc) {
+    u16 o = x_begin(c), cc = c->fsw & 0x4100;
+    long double a = SR(0), b = SR(1), r = x_prem(c, a, b, trunc);
+    if (x_end(c, o)) { c->fsw = (u16)((c->fsw & ~0x4700) | cc); return; }
+    if (x_den(r) && isfinite(b) && !(c->fcw & X_UE)) { x_exc(c, X_UE); r = ldexpl(r, 24576); }
+    ST(0) = r;
 }
 #define XQ_PI2 XQC(1.5707963267948966192313216916397514420985846996875529104874722961)
 static void q_sincos_any(xq t, xq*sn, xq*cs) {                  /* |t| <= 4 */
@@ -719,17 +730,47 @@ static long double x_yl2x(CPU*c, long double x, long double y, int p1) {
     if (x_den(x) && y != 0) x_exc(c, X_PE);                             /* the CPU reports the denormal case as inexact even when log2 is exact */
     return x_fin(c, (xq) y * (p1 ? q_log2p1(x) : q_log2(x)));
 }
+/* v * 2^trunc(n), rounded once under the rounding control, on the 80-bit image (the same on every host). An unmasked OE / UE brings the exponent back by 24576; a result
+ * that is still out of range then is infinity / zero. */
 static long double x_scale(CPU*c, long double v, long double n) {
+    c->fsw &= ~X_C1;
     if (isnan(v) || isnan(n)) { if (x_issnan(v) || x_issnan(n)) x_exc(c, X_IE); return x_nanpick(v, n); }
     if (x_den(v) || x_den(n)) x_exc(c, X_DE);
     if (isinf(n)) { if ((n < 0 && isinf(v)) || (n > 0 && v == 0)) { x_exc(c, X_IE); return x_indef(); } return n > 0 ? (v == 0 ? v : copysignl(INFINITY, v)) : copysignl(0.0L, v); }
+    if (!isfinite(v) || v == 0 || n == 0) return v;                    /* n exactly +-0: no UE bias even for a denormal v (0.5, truncated to 0, does have it) */
     long double k = truncl(n); int ki = k > 100000 ? 100000 : k < -100000 ? -100000 : (int) k;
-    long double r = ldexpl(v, ki);
-    if (isfinite(v) && v != 0) {
-        if (isinf(r)) { x_exc(c, X_OE | X_PE); c->fsw |= X_C1; }
-        else if ((r == 0 || x_den(r)) && ldexpl(r, -ki) != v) { x_exc(c, X_UE | X_PE); if (fabsl(ldexpl(r, -ki)) > fabsl(v)) c->fsw |= X_C1; }
+    u8 b[10]; ld_to80(v, b);
+    u64 m = *(u64u*) b; int neg = b[9] >> 7, e = (*(u16u*)(b + 8)) & 0x7fff, rc = x_rc(c);
+    if (!e) e = 1;
+    int lz = __builtin_clzll(m); m <<= lz; e += ki - lz;
+    int up_dir = rc == 2 ? !neg : rc == 1 ? neg : 0;
+    if (e >= 0x7fff) {
+        x_exc(c, X_OE);
+        if (!(c->fcw & X_OE)) { e -= 24576; if (e < 0x7fff) goto store; }
+        x_exc(c, X_PE);
+        if (rc == 0 || up_dir || !(c->fcw & X_OE)) { e = 0x7fff; m = 1ULL << 63; c->fsw |= X_C1; } else { e = 0x7ffe; m = ~0ULL; }
+    } else if (e <= 0) {
+        if (!(c->fcw & X_UE)) {
+            x_exc(c, X_UE); e += 24576; if (e > 0) goto store;
+            x_exc(c, X_PE); e = 0; m = 0;
+        } else {
+            int sh = 1 - e; u64 q, rem, half;
+            if (sh < 64) { q = m >> sh; rem = m & ((1ULL << sh) - 1); half = 1ULL << (sh - 1); }
+            else { q = 0; rem = sh == 64 ? m : 1; half = sh == 64 ? 1ULL << 63 : 2; }             /* under one unit of the denormal grid */
+            int up = xl_up(rc, neg, q, rem, half);
+            if (rem) { x_exc(c, X_UE | X_PE); if (up) c->fsw |= X_C1; }
+            m = q + (u64) up; e = (int)(m >> 63);
+        }
     }
-    return r;
+store:
+    *(u64u*) b = m; *(u16u*)(b + 8) = (u16)(e | neg << 15);
+    return ld_from80(b);
+}
+/* an unmasked IE / DE leaves st0 as it was */
+static void x_scale_op(CPU*c) {
+    u16 o = x_begin(c);
+    long double a = SR(0), b = SR(1), r = x_scale(c, a, b);
+    if (!x_end(c, o)) ST(0) = r;
 }
 static long double x_rint(CPU*c, long double v) {
     if (isnan(v)) { if (x_issnan(v)) x_exc(c, X_IE); return x_quiet(v); }
@@ -873,19 +914,19 @@ static int x87m(CPU*c, u8 op, const M*pm) {
                 if (isinf(v)) { ST(0) = INFINITY; xpush(c, v); return 0; }
                 if (x_den(v)) x_exc(c, X_DE);
                 long double f = frexpl(v, &e); ST(0) = (long double)(e - 1); xpush(c, f * 2); return 0; }
-            case 5: { long double a = SR(0), b = SR(1); ST(0) = x_prem(c, a, b, 0); return 0; }
+            case 5: x_prem_op(c, 0); return 0;
             case 6: c->top = (c->top - 1) & 7; return 0;
             case 7: c->top = (c->top + 1) & 7; return 0;
             }
             return -1;
         case 7:
             switch (i) {
-            case 0: { long double a = SR(0), b = SR(1); ST(0) = x_prem(c, a, b, 1); return 0; }
+            case 0: x_prem_op(c, 1); return 0;
             case 1: { long double x = SR(0), y = SR(1); xpop(c); ST(0) = x_yl2x(c, x, y, 1); return 0; }
             case 2: { u16 o = x_begin(c); long double q = x_sqrt(c, SR(0)); if (x_end(c, o)) return 0; ST(0) = q; return 0; }
             case 3: { long double o1, o2; if (!x_trig(c, SR(0), 3, &o1, &o2)) return 0; ST(0) = o1; xpush(c, o2); return 0; }
             case 4: ST(0) = x_rint(c, SR(0)); return 0;
-            case 5: { long double a = SR(0), b = SR(1); ST(0) = x_scale(c, a, b); return 0; }
+            case 5: x_scale_op(c); return 0;
             case 6: { long double o1, o2; if (x_trig(c, SR(0), 0, &o1, &o2)) ST(0) = o1; return 0; }
             case 7: { long double o1, o2; if (x_trig(c, SR(0), 1, &o1, &o2)) ST(0) = o1; return 0; }
             }

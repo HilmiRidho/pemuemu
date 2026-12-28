@@ -184,10 +184,18 @@ static void vm_ldc(int mmx, int vt, int n) { if (mmx) f_ldc(8, vt, OFF_MM(n)); e
 static void vm_stc(int mmx, int vt, int n) { if (mmx) f_stc(8, vt, OFF_MM(n)); else q_stc(vt, OFF_X(n)); }
 static void vm_ldm(int mmx, int vt, int rb, int off) { if (mmx) f_ldm(8, vt, rb, off); else q_ldm(vt, rb, off); }
 static void vm_stm(int mmx, int vt, int rb, int off) { if (mmx) f_stm(8, vt, rb, off); else q_stm(vt, rb, off); }
+/* x86 fsqrt: the NaN made from a negative operand is negative (AArch64's default NaN is positive).  -0 and NaN operands are not "< 0".  Clobbers v31. */
+static void v_sqrt(int dbl, int scalar, int vd, int vs) {
+    u32 ty = dbl ? 1u << 22 : 0;
+    E((scalar ? 0x5EA0E800u : 0x4EA0E800u) | ty | (u32) vs << 5 | 31u);                      /* fcmlt v31, vs, #0.0 */
+    E((scalar ? 0x1E21C000u : 0x6EA1F800u) | ty | (u32) vs << 5 | (u32) vd);                 /* fsqrt */
+    q_shi(6, dbl ? 64 : 32, 31, 31, dbl ? 63 : 31);                                          /* keep the sign bit of the mask */
+    E(0x4EA01C00u | 31u << 16 | (u32) vd << 5 | (u32) vd);                                   /* orr */
+}
 static void f_arith(int t, int sz, int vd, int vn, int vm) {             /* t: 0 fadd 1 fmul 2 fsub 3 fdiv 4 fsqrt (vd = sqrt(vm)) */
     static const u32 opc[4] = { 0x2, 0x0, 0x3, 0x1 };
     u32 ty = sz == 8 ? 1u << 22 : 0;
-    if (t == 4) E(0x1E21C000u | ty | (u32) vm << 5 | (u32) vd);
+    if (t == 4) v_sqrt(sz == 8, 1, vd, vm);
     else E(0x1E200800u | ty | opc[t] << 12 | (u32) vm << 16 | (u32) vn << 5 | (u32) vd);
 }
 static void f_scvtf(int sz, int src64, int vd, int rn) { E(0x1E220000u | (src64 ? 0x80000000u : 0u) | (sz == 8 ? 1u << 22 : 0u) | (u32) rn << 5 | (u32) vd); }   /* scvtf dd/sd, xn/wn */
