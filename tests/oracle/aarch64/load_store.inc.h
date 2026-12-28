@@ -102,8 +102,25 @@ static int ldst(CPU*c, u32 i) {
     }
     if ((i & 0x3F000000) == 0x08000000) {                      /* exclusive / acquire-release */
         int size = i >> 30, o2 = (i >> 23) & 1, L = (i >> 22) & 1, o1 = (i >> 21) & 1, rs = (i >> 16) & 31, nb = 1 << size;
-        if (o1) return -1;
         u64 a = XS(rn);
+        if (o1) {                                              /* LDAXP / STLXP of two x registers (cmpxchg16b) */
+            int rt2 = (i >> 10) & 31;
+            if (size != 3 || o2) return -1;
+            if (a & 15) { fprintf(stderr, "pemu: misaligned LDAXP/STLXP at %#llx\n", (unsigned long long) a); abort(); }
+            if (L) { c->xaddr = a; c->xsz = 16; c->xval = mrd(a, 8); c->xval2 = mrd(a + 8, 8); SET(rt, c->xval); SET(rt2, c->xval2); return 0; }
+            int ok = 0;
+            if (c->xaddr == a && c->xsz == 16) {
+                u64 lo = c->xval, hi = c->xval2, n0 = X(rt), n1 = X(rt2);
+#if defined(__x86_64__)
+                unsigned char z;
+                __asm__ __volatile__("lock cmpxchg16b %1; sete %0" : "=q"(z), "+m"(*(volatile unsigned __int128*) a), "+a"(lo), "+d"(hi) : "b"(n0), "c"(n1) : "cc", "memory");
+                ok = z;
+#else
+                ok = mrd(a, 8) == lo && mrd(a + 8, 8) == hi; if (ok) { mwr(a, n0, 8); mwr(a + 8, n1, 8); }
+#endif
+            }
+            c->xaddr = 0; SET(rs, ok ? 0 : 1); return 0;
+        }
         if (o2) {                                              /* LDAR / STLR (and LORegion variants) */
 #ifdef PEMU_EMBED
             /* strict on purpose, like LDAPUR: the hardware raises an alignment fault, and pemu's JIT (JOPT_ACQ) must never emit one for a misaligned address */

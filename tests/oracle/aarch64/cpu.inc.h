@@ -40,7 +40,7 @@ typedef struct {
     u64 sp, pc, tpidr, fpcr, fpsr;
     u32 nzcv;           /* N=8 Z=4 C=2 V=1 */
     u64 v[32][2];
-    u64 xaddr, xval; int xsz;   /* exclusive monitor */
+    u64 xaddr, xval, xval2; int xsz;   /* exclusive monitor */
     u64 xfl, jflag, patch;      /* JIT: saved x86 flags, async-signal flag, chain patch site */
 } CPU;
 
