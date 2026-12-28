@@ -118,7 +118,8 @@ static void jh_popf(CPU *c, u64 n) {
 static void jh_cx(CPU *c, u64 w, u64 ea) { cmpxchg_8b16b(c, ea, (int) w); }            /* cmpxchg8b (w = 0) / cmpxchg16b (w = 1) at ea, same code as the interpreter */
 static void jh_xsave(CPU *c, u64 t, u64 ea) {           /* xsave family with the x87 component requested: the interpreter's code (80-bit conversion) */
     u64 m = (c->r[RDX] << 32) | (u32) c->r[RAX];
-    if (t == 5) xrstor_do(c, (const u8*) ea, m); else xsave_do(c, (u8*) ea, m, t == 7);
+    if (t == 0) fx_save(c, (u8*) ea); else if (t == 1) fx_restore(c, (const u8*) ea);
+    else if (t == 5) xrstor_do(c, (const u8*) ea, m); else xsave_do(c, (u8*) ea, m, t == 7);
 }
 static void jh_pushsr(CPU *c, u64 k) { push_n(c, c->sel[k & 7], (int)(k >> 4)); }       /* push es / cs / ss / ds: k = sreg | size << 4 */
 static u64 jh_popsr(CPU *c, u64 k) { return (u64) popsr32_try(c, (int)(k & 7), (int)(k >> 4)); }
@@ -138,8 +139,21 @@ static void jh_rdrand(CPU *c, u64 a) {
  * LZ_CFX: host C = x86 CF (after bt), LZ_ZFX: host Z = x86 ZF (after tzcnt/lzcnt/popcnt). Both are set by "subs xzr, x0, #1" on the helper's 0/1 result. */
 enum { LZ_CFX = 64, LZ_ZFX };
 /* cpuid / rdtsc / xgetbv / rdtscp (k = JI.t) and the string instructions (a = kind | size << 4 | rep << 8 | repne << 9): the helper works on the CPU struct */
+static u32 g_jcpt[33][4];                                  /* j_cpuid()'s table; the values are fixed for the life of the process */
+static void jh_cpt_build(CPU *c) {
+    u64 a = c->r[RAX], b = c->r[RBX], cx = c->r[RCX], d = c->r[RDX];
+    for (int i = 0; i < 32; i++) {
+        c->r[RAX] = i < 16 ? (u32) i : i < 20 ? 4u : i < 23 ? 0xDu : 0x80000000u + (u32)(i - 23);
+        c->r[RCX] = i >= 16 && i < 20 ? (u32)(i - 16) : i >= 20 && i < 23 ? (u32)(i - 20) : 0;
+        cpuid(c);
+        g_jcpt[i][0] = (u32) c->r[RAX]; g_jcpt[i][1] = (u32) c->r[RBX]; g_jcpt[i][2] = (u32) c->r[RCX]; g_jcpt[i][3] = (u32) c->r[RDX];
+    }
+    c->r[RAX] = a; c->r[RBX] = b; c->r[RCX] = cx; c->r[RDX] = d;
+    c->jcpt = &g_jcpt[0][0];
+}
 static void jh_sysi(CPU *c, u64 k) {
     if (k == 0) {
+        if (!c->jcpt) jh_cpt_build(c);
         u32 leaf = (u32) c->r[RAX]; cpuid(c);
         if (c->m32 && leaf == 0x80000001u) { c->r[RDX] &= ~(u64)((1u << 11) | (1u << 29)); c->r[RCX] &= ~1ULL; }      /* an i386 process sees no syscall / long mode (as the interpreter) */
     }
@@ -510,13 +524,17 @@ static void j_hc(const JI *j, void *fn, u64 arg) {
 
 /* xsave / xsaveopt / xsavec / xrstor. Without the x87 bit in eax (ld.so's lazy binding) the SSE and AVX components are copied inline, as xsave_do / xrstor_do do
  * with them; with it, jh_xsave. x0 = address, x1 = eax, x2..x4 scratch. */
+static int j_xsave_x87(int rs, u32 **sl);
 static void j_xadd0(u32 n) { a_addi(0, 0, 0, n, 0); }
 static void j_xsave(const JI *j) {
     int rb = 0, off = 0, rs = j->t == 5;
     j_ea(j, &rb, &off);
     if (off >= 0) a_addi(0, 0, rb, (u32) off, 0); else a_addi(1, 0, rb, (u32) -off, 0);
     g_ld(1, RAX, 4, 0);
-    a_bfm(1, 0, 2, 1, 0, 0); u32 *slow = a_cbz_fwd(1, 2);
+    u32 *bad[4]; int nbad = 0;
+    a_bfm(1, 0, 2, 1, 0, 0); u32 *nox87 = a_cbz_fwd(0, 2);
+    if (g_jopt & JOPT_NAT) nbad = j_xsave_x87(rs, bad); else bad[nbad++] = a_cbz_fwd(0, 31);
+    jpatch19(nox87);
     if (!rs) {
         a_bfm(1, 0, 2, 1, 1, 1); u32 *nosse = a_cbz_fwd(0, 2);
         a_ldst_u(2, 1, 3, RCPU, (u32) offsetof(CPU, mxcsr)); m_st(4, 3, 0, 24);
@@ -555,7 +573,7 @@ static void j_xsave(const JI *j) {
         }
     }
     u32 *end = a_b_fwd();
-    jpatch19(slow);
+    for (int i = 0; i < nbad; i++) jpatch19(bad[i]);
     a_mov(2, 0); a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t);
     j_callraw((void*) jh_xsave); j_pin_fill();
     jpatch26(end);
@@ -781,6 +799,52 @@ static void a_stlxr(int sz, int rs, int rt, int rn) { E((u32) jszl(sz) << 30 | 0
 static void a_cbnz_back(int rt, u32 *target) { E(0x35000000u | ((u32)(target - jcur) & 0x7ffff) << 5 | (u32) rt); }   /* cbnz wt, target (backward) */
 static void a_dmb_ish(void) { if (g_jmt) E(0xD5033BBFu); }
 static void a_cmpx(int rn, int rm) { a_addsub(1, 1, 1, 31, rn, rm); }                                              /* cmp xn, xm */
+/* 128 / 64 division inline (Hacker's Delight divlu: two 32-bit quotient digits, each from one udiv). In: x2:x0 = rdx:rax, x1 = divisor (not 0, preserved).
+ * Out: x3 = quotient, x4 = remainder. A quotient that does not fit (#DE) branches through sl[]. Scratch: x0 x2..x5 x9..x12 x16 x17. */
+static void j_div_digit(int q, int pr) {                  /* x5 = partial remainder, x0 = next 32-bit digit, x4 = vn, x10:x11 = its halves; q = digit of the quotient; x5 = new remainder */
+    u32 *out[4]; int n = 0;
+    a_div(1, 0, q, 5, 10); a_msub(1, 16, q, 10, 5);       /* q = x5 / vn1, rhat = x5 - q * vn1 */
+    for (int k = 0; k < 2; k++) {                         /* the estimate is at most 2 too large */
+        a_lsr(1, 17, 16, 32); out[n++] = a_cbz_fwd(1, 17);
+        a_lsr(1, 17, q, 32); u32 *big = a_cbz_fwd(1, 17);
+        a_mul(1, pr, q, 11); a_logsh(1, 17, 0, 16, 0, 32); a_cmpx(pr, 17);
+        out[n++] = a_bcond_fwd(9);                        /* b.ls: exact */
+        jpatch19(big);
+        a_addi(1, q, q, 1, 0); a_addsub(1, 0, 0, 16, 16, 10);
+    }
+    for (int k = 0; k < n; k++) jpatch19(out[k]);
+    a_logsh(1, 17, 0, 5, 0, 32); a_msub(1, 5, q, 4, 17);
+}
+static int j_div128(int sg, u32 **sl, int ns) {
+    if (sg) {                                             /* magnitudes: |x| = (x ^ m) - m */
+        a_asr(1, 5, 2, 63);
+        a_log(1, 2, 0, 0, 0, 5); a_log(1, 2, 0, 2, 2, 5); a_andmask(3, 5, 1);
+        a_addsub(1, 0, 0, 0, 0, 3);
+        a_cmpx(0, 31); a_cset(4, 0); a_log(1, 0, 0, 4, 4, 3); a_addsub(1, 0, 0, 2, 2, 4);     /* carry into the high half */
+        a_asr(1, 5, 1, 63); a_log(1, 2, 0, 4, 1, 5); a_addsub(1, 1, 0, 4, 4, 5);
+    } else a_mov(4, 1);
+    a_cmpx(2, 4); sl[ns++] = a_bcond_fwd(2);              /* b.hs: the quotient needs more than 64 bits */
+    a_clz(1, 3, 4);                                       /* normalise: s = clz(v) */
+    a_shv(1, 0, 4, 4, 3);
+    a_log(1, 1, 1, 9, 31, 3);                             /* mvn x9, s: 63 - s in the low six bits */
+    a_lsr(1, 10, 0, 1); a_shv(1, 1, 10, 10, 9);           /* rax >> (64 - s), right for s = 0 too */
+    a_shv(1, 0, 5, 2, 3); a_log(1, 1, 0, 5, 5, 10);
+    a_shv(1, 0, 9, 0, 3);
+    a_lsr(1, 10, 4, 32); a_andmask(11, 4, 32);
+    a_lsr(1, 0, 9, 32); j_div_digit(12, 2);
+    a_andmask(0, 9, 32); j_div_digit(2, 9);
+    a_shv(1, 1, 4, 5, 3);                                 /* remainder >> s */
+    a_logsh(1, 3, 2, 12, 0, 32);
+    if (sg) {
+        g_ld(5, RDX, 8, 0);
+        a_log(1, 2, 0, 9, 5, 1); a_lsr(1, 9, 9, 63);      /* x9 = 1: negative quotient */
+        a_movi(10, 0x7fffffffffffffffULL); a_addsub(1, 0, 0, 10, 10, 9);
+        a_cmpx(3, 10); sl[ns++] = a_bcond_fwd(8);         /* b.hi: does not fit */
+        a_addsub(1, 1, 0, 9, 31, 9); a_log(1, 2, 0, 3, 3, 9); a_addsub(1, 1, 0, 3, 3, 9);
+        a_asr(1, 9, 5, 63); a_log(1, 2, 0, 4, 4, 9); a_addsub(1, 1, 0, 4, 4, 9);              /* the remainder takes the dividend's sign */
+    }
+    return ns;
+}
 
 /* ---- flags without a C helper. All of this may clobber x9-x12, x16, x17 and the host flags (v0, v1 too); x0-x8 and x13-x15 stay (pinned guest registers live there).
  * j_mat is mat() of flags_mem.inc.h as AArch64 code: the pending lazy state of the CPU struct becomes CF PF AF ZF SF OF in rf. */
@@ -1223,8 +1287,34 @@ static void j_cmpxchg_wide(const JI *j) {
     a_dmb_ish();
     u32 *done = a_b_fwd();
     jpatch19(slow);
+    u32 *helper = NULL, *mis = NULL;
+    if (!w16) {   /* misaligned but inside one aligned 16-byte block (offsets 1..7): ldaxp / stlxp on the block, which is atomic. x0 = address, x17 = address & 7 */
+        a_andmask(17, 0, 4); a_addsubi_s(0, 1, 31, 17, 8, 0); helper = a_bcond_fwd(2);
+        g_ld(2, RAX, 8, 0); g_ld(3, RDX, 8, 0); g_ld(4, RBX, 8, 0); g_ld(5, RCX, 8, 0);
+        a_bfi(2, 3, 32, 32); a_bfi(4, 5, 32, 32);
+        a_addsub(1, 1, 0, 12, 0, 17);                         /* x12 = the block */
+        a_lsl(1, 3, 17, 3); a_addsub(1, 1, 0, 5, 31, 3);      /* x3 = s, x5 = -s (64 - s in a shift) */
+        u32 *lp = jcur;
+        a_ldaxp(9, 10, 12);
+        a_shv(1, 1, 17, 9, 3); a_shv(1, 0, 11, 10, 5); a_log(1, 1, 0, 17, 17, 11);    /* x17 = the value found */
+        a_log(1, 2, 0, 11, 17, 2); u32 *no = a_cbz_fwd(1, 11);
+        a_log(1, 2, 0, 17, 17, 4);                            /* the bits that change */
+        a_shv(1, 0, 16, 17, 3); a_log(1, 2, 0, 9, 9, 16); a_shv(1, 1, 16, 17, 5); a_log(1, 2, 0, 10, 10, 16);
+        a_stlxp(16, 9, 10, 12); a_cbnz_back(16, lp);
+        u32 *yes = a_b_fwd();
+        jpatch19(no);
+        a_stlxp(16, 9, 10, 12); a_cbnz_back(16, lp);
+        a_movw(2, 17); a_lsr(1, 3, 17, 32); g_st(2, RAX, 8, 0); g_st(3, RDX, 8, 0);
+        jpatch26(yes);
+        a_addsubi_s(1, 1, 31, 11, 0, 0); a_cset(16, 0);
+        c_ld(12, OFF_RFL); a_bfi(12, 16, 6, 1); c_st(12, OFF_RFL);
+        a_dmb_ish();
+        mis = a_b_fwd();
+        jpatch19(helper);
+    }
     a_mov(2, 0); a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) w16);
     j_callraw((void*) jh_cx); j_pin_fill();
+    if (mis) jpatch26(mis);
     jpatch26(done);
     fl.nz = 0;
 }
@@ -2278,7 +2368,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         a_movi(0, j->ip); c_st(0, OFF_RIP); a_movi(0, 1); c_st(0, OFF_PATCH); a_b(jepi);
         jpatch19(skip);
         break; }
-    case JO_XSAVE: fl_flush(j->lvb); j_xsave(j); fl.nz = 0; break;
+    case JO_XSAVE: fl_flush(1); if (j->t < 2) j_fxsave(j); else j_xsave(j); fl.nz = 0; break;
     case JO_FSGS: {                                      /* t = 0 rdfsbase, 1 rdgsbase, 2 wrfsbase, 3 wrgsbase */
         u32 so = (j->t & 1) ? OFF_GS : OFF_FS;
         if (j->t < 2) { c_ld(0, so); if (sz == 4) a_movw(0, 0); g_st(0, j->ar, 8, 1); break; }
@@ -2323,6 +2413,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         a_movi(1, j->imm); a_addsub(w == 8, 1, 0, 0, 0, 1); g_st(0, RSP, w, 1);
         break; }
     case JO_SYSI: fl_flush(j->lvb);
+        if ((g_jopt & JOPT_NAT) && j->t == 0) { fl_flush(1); j_cpuid(j); fl.nz = 0; break; }
         if ((g_jopt & JOPT_NAT) && (j->t == 1 || j->t == 3)) {       /* rdtsc / rdtscp: tsc_now() inline */
             E(0xD53BE040u);                                          /* mrs x0, cntvct_el0 */
             a_movi(1, tsc_mult()); a_mulh(0, 2, 0, 1); a_mul(1, 0, 0, 1); a_extr(1, 0, 2, 0, 32);
@@ -3006,28 +3097,46 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         f_cmp(j->sz2, 0, 1); f_tox(j->sz2, 9, 0); f_tox(j->sz2, 10, 1);   /* host flags for jcc/setcc/cmov; the operands for the lazy spill */
         fl.kind = LZ_FCMP; fl.sz = j->sz2; fl.nz = 1; fl.pend = 1;
         break;
-    case JO_DIV: {                                                       /* rdx:rax / r/m, only when it cannot trap: the interpreter does the rest */
-        fl_flush(j->lvb); fl.nz = 0;
+    case JO_DIV: {                                                       /* rdx:rax / r/m, all sizes inline; only #DE goes to jh_md */
+        fl_flush(1); fl.nz = 0;
         int sg = j->t == 7;
         if (j->at == OT_MEM) { j_ea(j, &rb, &off); m_ld(sz, 0, 0, 1, rb, off); } else g_ld(1, j->ar, sz, j->rex);
-        u32 *sl[4]; int ns = 0;
+        u32 *sl[6]; int ns = 0;
         sl[ns++] = a_cbz_fwd(0, 1);                                      /* divisor 0 */
         g_ld(0, RAX, sz, 0); g_ld(2, RDX, sz, 0);
-        if (!sg) sl[ns++] = a_cbz_fwd(1, 2);                             /* rdx != 0: wide dividend */
-        else {
-            a_asr(sf, 5, 0, sf ? 63 : 31); a_log(1, 2, 0, 2, 2, 5);        /* rdx must be the sign of rax */
-            sl[ns++] = a_cbz_fwd(1, 2);
-            a_addi(0, 5, 1, 1, 0); if (!sf) a_lsr(1, 5, 5, 32);          /* divisor -1: only INT_MIN / -1 traps, every other dividend stays inline */
-            u32 *not_m1 = a_cbz_fwd(sf ? 1 : 0, 5);
-            E(sf ? 0xEB0003FFu : 0x6B0003FFu);                           /* negs zr, rax: V = (rax == INT_MIN) */
-            sl[ns++] = a_bcond_fwd(6);                                   /* b.vs */
-            jpatch19(not_m1);
+        if (!sf) {                                                       /* edx:eax fits one register: a 64-bit divide, then does the quotient fit 32 bits? */
+            a_logsh(1, 0, 0, 2, 0, 32);
+            if (sg) a_sxtw(5, 1); else a_movw(5, 1);
+            a_div(1, sg, 3, 0, 5); a_msub(1, 4, 3, 5, 0);
+            if (sg) a_sxtw(9, 3); else a_movw(9, 3);
+            a_cmpx(3, 9); sl[ns++] = a_bcond_fwd(1);                     /* b.ne: #DE (INT64_MIN / -1 lands here too) */
+            a_movw(3, 3); a_movw(4, 4);
+            g_st(3, RAX, sz, 0); g_st(4, RDX, sz, 0);
+        } else {
+            u32 *wide, *narrow_done;
+            if (!sg) {
+                wide = a_cbz_fwd(1, 2);
+                a_div(1, 0, 3, 0, 1); a_msub(1, 4, 3, 1, 0);
+            } else {
+                a_asr(1, 5, 0, 63); a_log(1, 2, 0, 3, 2, 5);             /* rdx != sign of rax: wide */
+                wide = a_cbz_fwd(1, 3);
+                a_addi(0, 5, 1, 1, 0);                                   /* divisor -1: only INT64_MIN / -1 traps */
+                u32 *not_m1 = a_cbz_fwd(1, 5);
+                E(0xEB0003FFu);                                          /* negs xzr, x0 */
+                sl[ns++] = a_bcond_fwd(6);                               /* b.vs */
+                jpatch19(not_m1);
+                a_div(1, 1, 3, 0, 1); a_msub(1, 4, 3, 1, 0);
+            }
+            g_st(3, RAX, 8, 0); g_st(4, RDX, 8, 0);
+            narrow_done = a_b_fwd();
+            jpatch19(wide);
+            ns = j_div128(sg, sl, ns);                                   /* x3 = quotient, x4 = remainder */
+            g_st(3, RAX, 8, 0); g_st(4, RDX, 8, 0);
+            jpatch26(narrow_done);
         }
-        a_div(sf, sg, 3, 0, 1); a_msub(sf, 4, 3, 1, 0);
-        g_st(3, RAX, sz, 0); g_st(4, RDX, sz, 0);
         u32 *done = a_b_fwd();
         for (int k = 0; k < ns; k++) jpatch19(sl[k]);
-        a_mov(2, 1);                                                     /* divisor (zero-extended) -> x2: jh_md does the wide / zero / -1 cases (and raises #DE) without decoding again */
+        a_mov(2, 1);                                                     /* divisor (zero-extended) -> x2: jh_md raises #DE without decoding again */
         a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t | (u64) sz << 4 | (u64) j->len << 8);
         j_callraw((void*) jh_md); j_pin_fill();
         jpatch26(done);
@@ -3157,15 +3266,33 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         fl_flush(1);
         if (j->bt == OT_MEM) j_ea_x(j, 2, &rb, &off);
         j_opld(2, j, 1, 2, rb, off);
-        a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t);
-        j_callraw((void*) jh_ldsr); j_pin_fill(); fl.nz = 0;
-        j_bail_nz(j); break;
+        {
+            u32 *sl[4], *done = NULL; int ns = 0;
+            if (g_jopt & JOPT_NAT) { a_andmask(1, 2, 16); ns = j_sreg(j->t, sl); done = a_b_fwd(); for (int k = 0; k < ns; k++) jpatch19(sl[k]); }
+            if (g_jopt & JOPT_NAT) a_mov(2, 1);
+            a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t);
+            j_callraw((void*) jh_ldsr); j_pin_fill(); fl.nz = 0;
+            j_bail_nz(j);
+            if (done) jpatch26(done);
+        }
+        fl.nz = 0; break;
     case JO_PUSHSR: fl_flush(j->lvb); j_hc(j, (void*) jh_pushsr, (u64) j->t | (u64) sz << 4); break;
     case JO_POPSR:
         fl_flush(1);
-        a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t | (u64) sz << 4);
-        j_callraw((void*) jh_popsr); j_pin_fill(); fl.nz = 0;
-        j_bail_nz(j); break;
+        {
+            u32 *sl[4], *done = NULL; int ns = 0;
+            if (g_jopt & JOPT_NAT) {
+                g_ld(2, RSP, 4, 0); m_ld(sz, 0, 0, 1, 2, 0); a_andmask(1, 1, 16);
+                ns = j_sreg(j->t, sl);
+                g_ld(2, RSP, 4, 0); a_addi32(0, 2, 2, (u32) sz); g_st(2, RSP, 8, 0);
+                done = a_b_fwd(); for (int k = 0; k < ns; k++) jpatch19(sl[k]);
+            }
+            a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t | (u64) sz << 4);
+            j_callraw((void*) jh_popsr); j_pin_fill(); fl.nz = 0;
+            j_bail_nz(j);
+            if (done) jpatch26(done);
+        }
+        fl.nz = 0; break;
     case JO_CX:                                          /* cmpxchg8b / cmpxchg16b: the address here, the compare and swap and ZF in jh_cx (the other flags are kept) */
         fl_flush(1); fl.nz = 0;
         if (g_jopt & JOPT_NAT) { j_cmpxchg_wide(j); break; }
@@ -3176,10 +3303,16 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         break;
     case JO_IRET:                                        /* iret / iretd / iretw / iretq: jh_iret pops the frame and sets rip, then an indirect jump; a bad cs goes to the interpreter */
         fl_flush(1);
-        a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) sz);
-        j_callraw((void*) jh_iret); j_pin_fill(); fl.nz = 0; fl.pend = 0;
-        j_bail_nz(j);
-        c_ld(0, OFF_RIP); jx_indirect(); return 1;
+        {
+            u32 *sl[4], *go = NULL; int ns = 0;
+            if (g_jopt & JOPT_NAT) { ns = j_iret_fast(sz, sl); go = a_b_fwd(); for (int k = 0; k < ns; k++) jpatch19(sl[k]); }
+            a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) sz);
+            j_callraw((void*) jh_iret); j_pin_fill(); fl.nz = 0; fl.pend = 0;
+            j_bail_nz(j);
+            c_ld(0, OFF_RIP);
+            if (go) jpatch26(go);
+        }
+        jx_indirect(); return 1;
     case JO_DF:                                          /* cld / std */
         c_ld(0, OFF_RFL); a_movi(1, DF_);
         if (j->t) a_log(1, 1, 0, 0, 0, 1); else a_log(1, 0, 1, 0, 0, 1);

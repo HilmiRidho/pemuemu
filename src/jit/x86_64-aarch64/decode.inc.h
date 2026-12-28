@@ -1082,6 +1082,8 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
                 jmodrm(&p, j, &m, 0); j->op = JO_FSGS; j->t = (u8) ext; j->sz = opsz == 8 ? 8 : 4; j->ar = (u8) m.rm; break; }
             if ((ext == 7 || (ext == 6 && p66)) && (*p >> 6) != 3 && !pf3 && !pf2 && (g_jopt & JOPT_MISC)) {      /* clflush / clflushopt, 66: clwb */
                 jmodrm(&p, j, &m, 0); if (BADM(m)) FB(); j->op = JO_CLFL; SETRM(m, 0); break; }
+            if (ext < 2 && (*p >> 6) != 3 && !pf3 && !pf2 && !p66 && !lock && (g_jopt & JOPT_NAT)) {                /* fxsave / fxrstor: t = 0, 1 */
+                jmodrm(&p, j, &m, 0); if (BADM(m)) FB(); j->op = JO_XSAVE; j->t = (u8) ext; SETRM(m, 0); break; }
             if (ext >= 4 && ext <= 6 && (*p >> 6) != 3 && !pf3 && !pf2 && !p66 && (g_jopt & JOPT_MISC)) {          /* xsave / xrstor / xsaveopt: t = 4, 5, 6 */
                 jmodrm(&p, j, &m, 0); if (BADM(m)) FB(); j->op = JO_XSAVE; j->t = (u8) ext; SETRM(m, 0); break; }
             if (!(g_jopt & JOPT_X87) || (ext != 2 && ext != 3) || p66 || pf3 || pf2) FB();

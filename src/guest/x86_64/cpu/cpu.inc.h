@@ -94,6 +94,7 @@ typedef struct {
     u64 la, lb, lr;                                   /* lazy arithmetic flags: operands/result of the last add/sub/logic op */
     union { struct { u8 lop, lsz, lcin; }; u64 lmeta; };   /* lmeta = lop | lsz << 8 | lcin << 16 (the JIT stores it in one go) */
     u64 patch;                                        /* JIT: chain patch site left by an exit stub (bit 0: it is a bl); 1 = interpret one instruction */
+    const u32 *jcpt;                                  /* JIT: the cpuid table (j_cpuid), NULL until the first cpuid */
     u64 jpp, jic;                                     /* JIT: the running thread's pending-event word and inline cache, stored at every entry into the cache (they used to live in host registers) */
     volatile u64 pw;                                  /* events for the thread that runs this CPU (signals, bit 0 = leave the JIT cache). The JIT polls it with one load off x28 */
     u32 mxcsr; u16 fcw, fsw; int top;                 /* (small fields first: the JIT reaches fcw with a halfword immediate, 8190 bytes at most, so nothing big may sit before them) */

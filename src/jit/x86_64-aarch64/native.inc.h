@@ -1017,3 +1017,166 @@ static void j_x87_nzcv(void) {
     E(0xD51B4200u);                                                       /* msr nzcv, x0 */
 }
 #undef X_BAD
+
+/* ---- fxsave / fxrstor and the x87 component of xsave / xrstor, inline. Only canonical 80-bit values (zero, normal, inf, NaN) are converted here; a register or an
+ * image holding a denormal or an unnormal leaves for jh_xsave before anything changed.  x5 = image address. x0 / x1 are preserved. */
+#define X_BAD(x) (sl[n_sl++] = (x))
+static void j_x87_check_regs(u32 **sl) {                       /* the eight registers, physical order */
+    a_movi(4, 8);
+    u32 *loop = jcur;
+    a_addi(1, 4, 4, 1, 0); x_movr(17, OFF_ST); a_addsh(17, 17, 4, 4);
+    j_x87_to80(sl);
+    a_cbnz_back(4, loop);
+}
+static void j_x87_save(void) {                                 /* bytes 0..23 and 32..159 */
+    a_ldst_u(1, 1, 2, RCPU, OFF_FSW); a_ldst_u(1, 1, 3, RCPU, OFF_FCW); a_ldst_u(2, 1, 4, RCPU, OFF_TOP);
+    a_log(0, 0, 1, 9, 2, 3); a_andmask(9, 9, 6);               /* pending unmasked: ES and B */
+    a_movi(16, 0x477f); a_log(0, 0, 0, 2, 2, 16); a_logsh(1, 2, 2, 4, 0, 11);
+    u32 *none = a_cbz_fwd(0, 9); a_movi(16, 0x8080); a_log(0, 1, 0, 2, 2, 16); jpatch19(none);
+    a_logsh(1, 3, 3, 2, 0, 16); a_ldst_u(0, 1, 4, RCPU, OFF_FTW); a_logsh(1, 3, 3, 4, 0, 32);
+    m_st(8, 3, 5, 0); a_movi(2, 0); m_st(8, 2, 5, 8); m_st(8, 2, 5, 16);
+    a_addi(0, 9, 5, 32, 0); a_movi(4, 8);
+    u32 *loop = jcur;
+    a_movi(12, 8); a_addsub(1, 1, 0, 12, 12, 4); a_ldst_u(2, 1, 11, RCPU, OFF_TOP);
+    j_x87_slotv(11, 12); j_x87_to80(NULL);
+    m_st(8, 2, 9, 0); m_st(8, 3, 9, 8); a_addi(0, 9, 9, 16, 0);
+    a_addi(1, 4, 4, 1, 0); a_cbnz_back(4, loop);
+}
+static void j_x87_check_image(u32 **sl) {                      /* all the loads that can fault or refuse come before the first change */
+    a_addi(0, 9, 5, 32, 0); a_movi(4, 8);
+    u32 *loop = jcur;
+    m_ld(8, 0, 0, 2, 9, 0); m_ld(2, 0, 0, 3, 9, 8);
+    a_andmask(16, 3, 15); u32 *z = a_cbz_fwd(0, 16);
+    a_lsr(1, 16, 2, 63); X_BAD(a_cbz_fwd(0, 16));              /* exponent != 0 needs the integer bit */
+    u32 *ok = a_b_fwd();
+    jpatch19(z); X_BAD(a_cbz_fwd(1, 2));                       /* exponent 0: only zero */
+    jpatch26(ok);
+    a_addi(0, 9, 9, 16, 0); a_addi(1, 4, 4, 1, 0); a_cbnz_back(4, loop);
+}
+static void j_x87_restore(void) {
+    m_ld(2, 0, 0, 2, 5, 0); m_ld(2, 0, 0, 3, 5, 2); m_ld(1, 0, 0, 4, 5, 4);
+    a_ldst_u(1, 0, 2, RCPU, OFF_FCW);
+    a_movi(16, 0x477f); a_log(0, 0, 0, 2, 3, 16); a_ldst_u(1, 0, 2, RCPU, OFF_FSW);
+    a_bfm(1, 0, 3, 3, 11, 13); a_ldst_u(2, 0, 3, RCPU, OFF_TOP);
+    a_ldst_u(0, 0, 4, RCPU, OFF_FTW);
+    a_addi(0, 2, 5, 32, 0); a_movi(4, 8);
+    u32 *loop = jcur;
+    m_ld(8, 0, 0, 11, 2, 0); m_ld(2, 0, 0, 9, 2, 8);
+    a_movi(12, 8); a_addsub(1, 1, 0, 12, 12, 4); a_ldst_u(2, 1, 3, RCPU, OFF_TOP);
+    j_x87_slotv(3, 12); j_x87_put();
+    a_addi(0, 2, 2, 16, 0); a_addi(1, 4, 4, 1, 0); a_cbnz_back(4, loop);
+}
+static void j_fxsave(const JI *j) {                            /* t = 0 fxsave, 1 fxrstor */
+    int rb = 0, off = 0; u32 *sl[4]; n_sl = 0;
+    j_ea(j, &rb, &off);
+    if (off >= 0) a_addi(0, 0, rb, (u32) off, 0); else a_addi(1, 0, rb, (u32) -off, 0);
+    a_mov(5, 0);
+    if (j->t == 0) {
+        j_x87_check_regs(sl);
+        j_x87_save();
+        a_ldst_u(2, 1, 2, RCPU, (u32) offsetof(CPU, mxcsr)); a_movi(3, 0xffffULL << 32); a_log(1, 1, 0, 2, 2, 3); m_st(8, 2, 5, 24);
+        a_addi(0, 4, 5, 160, 0);
+        for (int i = 0; i < 16; i++) { q_ldc(0, OFF_X(i)); q_stm(0, 4, 0); a_addi(0, 4, 4, 16, 0); }
+        a_movi(2, 0); for (int i = 0; i < 96; i += 8) m_st(8, 2, 4, i);
+    } else {
+        j_x87_check_image(sl);
+        a_addi(0, 2, 5, 408, 0); m_ld(8, 0, 0, 3, 2, 0);       /* the last bytes read: a fault there comes before any change */
+        j_x87_restore();
+        m_ld(4, 0, 0, 2, 5, 24); a_ldst_u(2, 0, 2, RCPU, (u32) offsetof(CPU, mxcsr));
+        a_addi(0, 4, 5, 160, 0);
+        for (int i = 0; i < 16; i++) { q_ldm(0, 4, 0); q_stc(0, OFF_X(i)); a_addi(0, 4, 4, 16, 0); }
+    }
+    u32 *end = a_b_fwd();
+    for (int i = 0; i < n_sl; i++) jpatch19(sl[i]);
+    a_mov(2, 0); a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t);
+    j_callraw((void*) jh_xsave); j_pin_fill();
+    jpatch26(end);
+}
+/* xsave (rs = 0) / xrstor with eax bit 0: the x87 part, x0 = address. Returns the branches to the helper. */
+static int j_xsave_x87(int rs, u32 **sl) {
+    n_sl = 0;
+    a_mov(5, 0);
+    if (!rs) { j_x87_check_regs(sl); j_x87_save(); }
+    else {
+        a_addi(0, 9, 5, 512, 0); m_ld(8, 0, 0, 2, 9, 0); m_ld(8, 0, 0, 3, 9, 8);
+        a_bfm(1, 0, 4, 3, 63, 63); u32 *std_ = a_cbz_fwd(0, 4); a_log(1, 0, 0, 2, 2, 3); jpatch19(std_);
+        a_bfm(1, 0, 4, 2, 0, 0); X_BAD(a_cbz_fwd(0, 4));      /* the x87 init state: the helper */
+        j_x87_check_image(sl);
+        j_x87_restore();
+    }
+    return n_sl;
+}
+
+/* ---- i386 segment loads: the null selector, the flat data selector 0x2b and (fs / gs) the set_thread_area entries inline; LDT, 0x23 and every #GP go to the helper.
+ * w1 = selector (preserved). Returns the branches to the helper, taken before anything changed. */
+static int j_sreg(int sr, u32 **sl) {
+    n_sl = 0;
+    u32 *nul = NULL;
+    a_movi(4, 0);
+    a_addsubi_s(0, 1, 31, 1, 0x2b, 0); u32 *flat = a_bcond_fwd(0);
+    a_addsubi_s(0, 1, 31, 1, 4, 0);
+    if (sr == 2) X_BAD(a_bcond_fwd(3)); else nul = a_bcond_fwd(3);
+    if (sr >= 4) {
+        a_bfm(1, 0, 3, 1, 2, 2); X_BAD(a_cbz_fwd(1, 3));
+        a_lsr(0, 3, 1, 3); a_addi32(1, 3, 3, 12); a_addsubi_s(0, 1, 31, 3, 3, 0); X_BAD(a_bcond_fwd(2));
+        a_addsh(5, RCPU, 3, 2); a_ldst_u(2, 1, 4, 5, (u32) offsetof(CPU, tls32));
+    } else X_BAD(a_cbz_fwd(0, 31));                            /* always taken */
+    jpatch19(flat); if (nul) jpatch19(nul);
+    a_ldst_u(1, 0, 1, RCPU, OFF_SEL + 2u * (u32) sr);
+    if (sr >= 4) c_st(4, sr == 4 ? OFF_FS : OFF_GS);
+    return n_sl;
+}
+/* iret (n = 2 / 4, i386) and iretq (n = 8): load the whole frame, then commit. x0 = new rip. */
+static int j_iret_fast(int n, u32 **sl) {
+    n_sl = 0;
+    j_mat();
+    if (n == 8) {
+        g_ld(2, RSP, 8, 0);
+        m_ld(8, 0, 0, 3, 2, 0); m_ld(8, 0, 0, 4, 2, 8); m_ld(8, 0, 0, 1, 2, 16); m_ld(8, 0, 0, 9, 2, 24); m_ld(8, 0, 0, 4, 2, 32);
+    } else {
+        g_ld(2, RSP, 4, 0);
+        m_ld(n, 0, 0, 3, 2, 0); a_addi32(0, 5, 2, (u32) n); m_ld(n, 0, 0, 4, 5, 0); a_addi32(0, 5, 2, 2u * (u32) n); m_ld(n, 0, 0, 1, 5, 0);
+        a_andmask(4, 4, 16); a_addsubi_s(0, 1, 31, 4, 0x23, 0); X_BAD(a_bcond_fwd(1));
+        a_ldst_u(1, 0, 4, RCPU, OFF_SEL + 2u);
+        a_addi32(0, 9, 2, 3u * (u32) n);
+    }
+    a_movi(16, CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_); a_log(1, 0, 0, 1, 1, 16); a_movi(16, 0x202); a_log(1, 1, 0, 1, 1, 16); c_st(1, OFF_RFL);
+    g_st(9, RSP, 8, 0);
+    if (n == 2) a_andmask(0, 3, 16); else if (n == 4) a_movw(0, 3); else a_mov(0, 3);
+    c_st(0, OFF_RIP);
+    return n_sl;
+}
+/* cpuid from the table jh_sysi built with the interpreter's cpuid(): rows 0..15 basic (subleaf 0), 16..19 leaf 4, 20..22 leaf 0xD, 23..31 extended, 32 zero */
+static void j_cpuid(const JI *j) {
+    c_ld(5, (u32) offsetof(CPU, jcpt)); u32 *slow = a_cbz_fwd(0, 5);
+    g_ld(0, RAX, 4, 0); g_ld(1, RCX, 4, 0);
+    u32 *out[8], *skip; int no = 0;
+    a_movi(2, 32);
+    a_addsubi_s(0, 1, 31, 0, 16, 0); u32 *ext = a_bcond_fwd(2);
+    for (int k = 0; k < 2; k++) {                              /* leaves 4 and 0xD depend on the subleaf */
+        a_addsubi_s(0, 1, 31, 0, k ? 0xD : 4, 0); skip = a_bcond_fwd(1);
+        a_addsubi_s(0, 1, 31, 1, k ? 3 : 4, 0); out[no++] = a_bcond_fwd(2);
+        a_addi32(0, 2, 1, k ? 20 : 16); out[no++] = a_cbz_fwd(0, 31);
+        jpatch19(skip);
+    }
+    a_addsubi_s(0, 1, 31, 0, 7, 0); skip = a_bcond_fwd(1); out[no++] = a_cbz_fwd(1, 1); jpatch19(skip);
+    a_movw(2, 0); out[no++] = a_cbz_fwd(0, 31);
+    jpatch19(ext);
+    a_movi(3, 0x80000000ULL); a_addsub(0, 1, 0, 3, 0, 3);
+    a_addsubi_s(0, 1, 31, 3, 9, 0); out[no++] = a_bcond_fwd(2);
+    a_addi32(0, 2, 3, 23);
+    for (int k = 0; k < no; k++) jpatch19(out[k]);
+    a_addsh(5, 5, 2, 4);
+    a_ldst_u(2, 1, 1, 5, 0); a_ldst_u(2, 1, 3, 5, 4); a_ldst_u(2, 1, 4, 5, 8); a_ldst_u(2, 1, 9, 5, 12);
+    if (g_j32) {                                               /* an i386 process sees no syscall / long mode */
+        a_movi(10, 0x80000001ULL); a_addsub(0, 1, 1, 31, 0, 10); skip = a_bcond_fwd(1);
+        a_movi(10, ~(u64)((1u << 11) | (1u << 29))); a_log(1, 0, 0, 9, 9, 10); a_movi(10, ~1ULL); a_log(1, 0, 0, 4, 4, 10);
+        jpatch19(skip);
+    }
+    g_st(1, RAX, 8, 0); g_st(3, RBX, 8, 0); g_st(4, RCX, 8, 0); g_st(9, RDX, 8, 0);
+    u32 *end = a_b_fwd();
+    jpatch19(slow);
+    j_hc(j, (void*) jh_sysi, 0);
+    jpatch26(end);
+}
+#undef X_BAD
