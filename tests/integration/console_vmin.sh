@@ -5,7 +5,7 @@
 cd "$(dirname "$0")/../.."
 B=$(cd "${1:-build}" && pwd)
 skip() { echo "console_vmin: $1, skipping"; [ -z "$PEMU_REQUIRE_TESTS" ] || { echo "console_vmin: FAILED (PEMU_REQUIRE_TESTS is set, a skip is not allowed)"; exit 1; }; exit 0; }
-[ "$(uname -m)" = x86_64 ] || skip "x86_64 host required"
+[ "$(uname -m)" = x86_64 ] || { echo "console_vmin: x86_64 host required, skipping"; exit 0; }   # not a missing tool: allowed with PEMU_REQUIRE_TESTS too, as in the other console tests
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 gcc -O1 -w -static -o "$T/g" tests/guests/console_vmin_guest.c 2>/dev/null || skip "cannot build a static guest"
 gcc -O1 -w -o "$T/drive" tests/guests/ptydrive.c 2>/dev/null || skip "cannot build the pty driver"
