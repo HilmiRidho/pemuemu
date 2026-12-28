@@ -251,7 +251,10 @@ static Bool handleTouchEvent(__unused ClientPtr pClient, void *closure) {
 
     valuator_mask_set_double(&mask, 0, x * 0xFFFF / (float) pScreenPtr->width);
     valuator_mask_set_double(&mask, 1, y * 0xFFFF / (float) pScreenPtr->height);
+    input_lock();
     QueueTouchEvents(lorieTouch, e->touch.type, e->touch.id, 0, &mask);
+    input_unlock();
+    mieqProcessInputEvents();
     lorieSetCursorVisible(FALSE);
 
     end:
