@@ -26,7 +26,22 @@ static void do_div(CPU*c, int sz, u64 src, int sgd, const u8*ip) {
     (void) ip;
 }
 
-static u64 tsc_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (u64) ts.tv_sec * 1000000000ULL + (u64) ts.tv_nsec; }
+/* The guest TSC counts nanoseconds. On aarch64 it is the generic timer scaled by a 32.32 fixed-point factor, so that the JIT can emit the very same
+ * computation inline (j_rdtsc); elsewhere CLOCK_MONOTONIC, and the factor is 1.0 (the JIT test interpreter's counter already counts nanoseconds). */
+static u64 tsc_mult(void) {
+#if defined(__aarch64__)
+    u64 f; __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(f)); return (1000000000ULL << 32) / f;
+#else
+    return 1ULL << 32;
+#endif
+}
+static u64 tsc_now(void) {
+#if defined(__aarch64__)
+    u64 v; __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v)); return (u64)(((unsigned __int128) v * tsc_mult()) >> 32);
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (u64) ts.tv_sec * 1000000000ULL + (u64) ts.tv_nsec;
+#endif
+}
 
 /* 128-bit compare-and-swap on a 16-byte aligned location (cmpxchg16b). exp[0..1] = expected (rax, rdx); on failure it receives
  * the value found. Inline assembly because gcc would call libatomic for a 16-byte __atomic builtin on aarch64. */
@@ -126,13 +141,32 @@ static void cpuid(CPU*c) {
 static void gp_fault(CPU*c) {
     g_os->exception(c, EXCP_GP);
 }
+/* daa das aaa aas aam aad (i386), shared by the interpreter and the JIT. b = the immediate of aam / aad; aam 0 (#DE) is the caller's business */
+static void do_bcd(CPU*c, int op, u8 b) {
+    if (op == 0x27 || op == 0x2F) {
+        u8 al = (u8) c->r[RAX], old = al; int cf = !!(RF(c) & CF_), af = !!(RF(c) & AF_), ncf = 0, naf = 0, sub = op == 0x2F;
+        if ((al & 15) > 9 || af) { naf = 1; ncf = cf || (sub ? al < 6 : al > 0xf9); al = sub ? al - 6 : al + 6; }
+        if (old > 0x99 || cf) { al = sub ? al - 0x60 : al + 0x60; ncf = 1; }
+        setr(c, RAX, 1, 0, al); szp(c, al, 1); RF(c) &= ~(u64)(CF_ | AF_ | OF_); RF(c) |= (ncf ? CF_ : 0) | (naf ? AF_ : 0);
+    } else if (op == 0x37 || op == 0x3F) {
+        u16 ax = (u16) c->r[RAX]; int adj = (ax & 15) > 9 || (RF(c) & AF_);
+        if (adj) ax = op == 0x37 ? ax + 0x106 : ax - 0x106;
+        setr(c, RAX, 2, 0, ax & 0xff0f); RF(c) &= ~(u64)(CF_ | AF_); if (adj) RF(c) |= CF_ | AF_;
+    } else if (op == 0xD4) {
+        u8 al = (u8) c->r[RAX]; setr(c, RAX, 2, 0, (u16)((al / b) << 8 | (al % b))); szp(c, al % b, 1);
+    } else {
+        u16 ax = (u16) c->r[RAX]; u8 r = (u8)((ax & 0xff) + (ax >> 8) * b);
+        setr(c, RAX, 2, 0, r); szp(c, r, 1);
+    }
+}
 /* string instructions (movs 0, cmps 1, stos 2, lods 3, scas 4), shared by the interpreter and the JIT (JO_STR) */
-static void str_op(CPU*c, int kind, int sz, int rep, int repne) {
+static void str_op(CPU*c, int kind, int sz, int rep, int repne, u64 seg) {          /* seg: the fs / gs base of the SOURCE (movs cmps lods); the destination is es, flat */
+    const u64 am = c->m32 ? 0xffffffffULL : ~0ULL;
     s64 dl = (RF(c) & DF_) ? -sz : sz;
     int isrep = rep || repne;
     u64 cnt = isrep ? c->r[RCX] : 1;
     if (kind == 0 && isrep && !(RF(c) & DF_) && cnt) {
-        u64 n = cnt * (u64) sz, dst = c->r[RDI], src = c->r[RSI];
+        u64 n = cnt * (u64) sz, dst = c->r[RDI], src = (c->r[RSI] + seg) & am;
         if (dst > src && dst < src + n) { for (u64 i = 0; i < n; i++) *(u8*)(dst + i) = *(u8*)(src + i); } else memmove((void*) dst, (void*) src, n);
         c->r[RDI] += n; c->r[RSI] += n; c->r[RCX] = 0; return;
     }
@@ -154,10 +188,10 @@ static void str_op(CPU*c, int kind, int sz, int rep, int repne) {
     }
     while (cnt) {
         switch (kind) {
-        case 0: mwr(c->r[RDI], mrd(c->r[RSI], sz), sz); c->r[RSI] += (u64) dl; c->r[RDI] += (u64) dl; break;
-        case 1: f_sub(c, mrd(c->r[RSI], sz), mrd(c->r[RDI], sz), 0, sz); c->r[RSI] += (u64) dl; c->r[RDI] += (u64) dl; break;
+        case 0: mwr(c->r[RDI], mrd((c->r[RSI] + seg) & am, sz), sz); c->r[RSI] += (u64) dl; c->r[RDI] += (u64) dl; break;
+        case 1: f_sub(c, mrd((c->r[RSI] + seg) & am, sz), mrd(c->r[RDI], sz), 0, sz); c->r[RSI] += (u64) dl; c->r[RDI] += (u64) dl; break;
         case 2: mwr(c->r[RDI], c->r[RAX], sz); c->r[RDI] += (u64) dl; break;
-        case 3: setr(c, RAX, sz, 0, mrd(c->r[RSI], sz)); c->r[RSI] += (u64) dl; break;
+        case 3: setr(c, RAX, sz, 0, mrd((c->r[RSI] + seg) & am, sz)); c->r[RSI] += (u64) dl; break;
         default: f_sub(c, getr(c, RAX, sz, 0), mrd(c->r[RDI], sz), 0, sz); c->r[RDI] += (u64) dl;
         }
         cnt--; if (isrep) c->r[RCX]--;
@@ -288,7 +322,7 @@ static inline __attribute__((always_inline)) void step_mode(CPU*c, const int m32
         break; }
     case 0xA4: case 0xA5: case 0xA6: case 0xA7: case 0xAA: case 0xAB: case 0xAC: case 0xAD: case 0xAE: case 0xAF:
         if (m32 && in.addr32) { str_op16(c, op >= 0xAE ? 4 : op >= 0xAC ? 3 : op >= 0xAA ? 2 : op >= 0xA6 ? 1 : 0, (op & 1) ? opsz : 1, in.rep, in.repne, in.seg); break; }
-        str_op(c, op >= 0xAE ? 4 : op >= 0xAC ? 3 : op >= 0xAA ? 2 : op >= 0xA6 ? 1 : 0, (op & 1) ? opsz : 1, in.rep, in.repne);
+        str_op(c, op >= 0xAE ? 4 : op >= 0xAC ? 3 : op >= 0xAA ? 2 : op >= 0xA6 ? 1 : 0, (op & 1) ? opsz : 1, in.rep, in.repne, in.seg);
         if (m32) { c->r[RSI] = (u32) c->r[RSI]; c->r[RDI] = (u32) c->r[RDI]; }
         break;
     case 0xA8: { u64 imm = (u64)(u8) *in.ip++; f_logic(c, c->r[RAX] & imm, 1); break; }

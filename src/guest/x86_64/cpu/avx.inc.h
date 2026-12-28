@@ -467,6 +467,9 @@ static int vex_native(CPU*c, I*in, int map, int pp, int op, int L, int W, int vv
     }
 }
 
+/* the opcodes whose VEX.W selects the size of a general register: ignored in 32-bit code */
+static int vex_w_gpr(int map, int op) { return (map == 1 && (op == 0x2A || op == 0x2C || op == 0x2D || op == 0x6E || op == 0x7E)) || (map == 3 && (op == 0x16 || op == 0x22 || op == 0x60 || op == 0x61)); }
+
 /* Entry from the interpreter and from the JIT's fallback.  in->ip points at the byte after C4 / C5. Returns 0 (in->ip is behind the instruction) or -1 (#UD). */
 static int vex_avx(CPU*c, I*in, int two) {
     u8 b1 = in->ip[0], b2 = two ? 0 : in->ip[1];
@@ -475,7 +478,7 @@ static int vex_avx(CPU*c, I*in, int two) {
     else { R = !(b1 >> 7); X = !((b1 >> 6) & 1); B = !((b1 >> 5) & 1); map = b1 & 31; W = b2 >> 7; vv = (~b2 >> 3) & 15; L = (b2 >> 2) & 1; pp = b2 & 3; in->ip += 2; }
     if (map < 1 || map > 3) return -1;
     int op = *in->ip++;
-    if (in->m32) { R = X = B = 0; vv &= 7; }
+    if (in->m32) { R = X = B = 0; vv &= 7; if (vex_w_gpr(map, op)) W = 0; }
     in->rex = in->m32 ? 0 : (0x40 | (W << 3) | (R << 2) | (X << 1) | B); in->w = W;
     in->p66 = pp == 1; in->rep = pp == 2; in->repne = pp == 3;
     int ish, cl = vx_class(map, pp, op, &ish);

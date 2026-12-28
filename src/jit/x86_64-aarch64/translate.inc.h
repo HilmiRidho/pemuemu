@@ -469,10 +469,12 @@ static int jit_init(void) {
     }
 #ifdef PEMU_JIT_EMBED
     g_jcrc = !!(g_jopt & JOPT_FPN);
+    g_jrng = 0;                                                   /* the interpreter of tests/oracle/aarch64/ has no RNDR */
     g_jacq = !(g_jopt & JOPT_ACQ) ? 0 : getenv("PEMU_JIT_LDAPR") ? 2 : 1;      /* the interpreter of tests/oracle/aarch64/ executes ldar/stlr, and ldapr (PEMU_EMBED only) */
     g_jrcpc = !!(g_jopt & JOPT_RCPC);                             /* the interpreter of tests/oracle/aarch64/ executes ldapur/stlur (and aborts on a misaligned one) */
 #else
     g_jcrc = (g_jopt & JOPT_FPN) && (getauxval(AT_HWCAP) & (1ul << 7));          /* HWCAP_CRC32 */
+    g_jrng = (g_jopt & JOPT_NAT) && (getauxval(26 /* AT_HWCAP2 */) & (1ul << 16));     /* HWCAP2_RNG */
     g_jacq = !(g_jopt & JOPT_ACQ) ? 0 : (getauxval(AT_HWCAP) & (1ul << 15)) ? 2 : 1;   /* HWCAP_LRCPC: FEAT_LRCPC (ldapr) */
     g_jrcpc = (g_jopt & JOPT_RCPC) && (getauxval(AT_HWCAP) & (1ul << 26));      /* HWCAP_ILRCPC: FEAT_LRCPC2 (ldapur/stlur) */
 #endif

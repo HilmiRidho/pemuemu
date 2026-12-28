@@ -160,19 +160,9 @@ static int step32_only(CPU*c, I*in, u8 op, int opsz) {
     case 0x06: case 0x0E: case 0x16: case 0x1E: push_n(c, c->sel[op >> 3], n); return 1;     /* push es / cs / ss / ds */
     case 0x07: case 0x17: case 0x1F: {                        /* pop es / ss / ds */
         if (popsr32_try(c, op >> 3, n)) { gp_fault(c); return 3; } return 1; }
-    case 0x27: case 0x2F: {                                   /* daa / das */
-        u8 al = (u8) c->r[RAX], old = al; int cf = !!(RF(c) & CF_), af = !!(RF(c) & AF_), ncf = 0, naf = 0, sub = op == 0x2F;
-        if ((al & 15) > 9 || af) { naf = 1; ncf = cf || (sub ? al < 6 : al > 0xf9); al = sub ? al - 6 : al + 6; }
-        if (old > 0x99 || cf) { al = sub ? al - 0x60 : al + 0x60; ncf = 1; }
-        setr(c, RAX, 1, 0, al); szp(c, al, 1); RF(c) &= ~(u64)(CF_ | AF_ | OF_); RF(c) |= (ncf ? CF_ : 0) | (naf ? AF_ : 0); return 1; }
-    case 0x37: case 0x3F: {                                   /* aaa / aas */
-        u16 ax = (u16) c->r[RAX]; int adj = (ax & 15) > 9 || (RF(c) & AF_);
-        if (adj) ax = op == 0x37 ? ax + 0x106 : ax - 0x106;
-        setr(c, RAX, 2, 0, ax & 0xff0f); RF(c) &= ~(u64)(CF_ | AF_); if (adj) RF(c) |= CF_ | AF_; return 1; }
-    case 0xD4: { u8 b = *in->ip++; if (!b) { g_os->exception(c, EXCP_DE); return 3; }     /* aam */
-        u8 al = (u8) c->r[RAX]; setr(c, RAX, 2, 0, (u16)((al / b) << 8 | (al % b))); szp(c, al % b, 1); return 1; }
-    case 0xD5: { u8 b = *in->ip++; u16 ax = (u16) c->r[RAX]; u8 r = (u8)((ax & 0xff) + (ax >> 8) * b);   /* aad */
-        setr(c, RAX, 2, 0, r); szp(c, r, 1); return 1; }
+    case 0x27: case 0x2F: case 0x37: case 0x3F: do_bcd(c, op, 0); return 1;                /* daa das aaa aas */
+    case 0xD4: case 0xD5: { u8 b = *in->ip++; if (op == 0xD4 && !b) { g_os->exception(c, EXCP_DE); return 3; }     /* aam / aad */
+        do_bcd(c, op, b); return 1; }
     case 0x60: do_pusha(c, n); return 1;                      /* pusha */
     case 0x61: do_popa(c, n); return 1;                       /* popa */
     case 0x62: {                                              /* bound r16|32, m16&16 | m32&32: #BR (SIGSEGV) when the register is outside [lower, upper] */
