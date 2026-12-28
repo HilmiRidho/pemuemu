@@ -281,6 +281,7 @@ add_library(Xlorie SHARED
         "xserver/hw/xquartz/keysym2ucs.c"
         "libxcvt/lib/libxcvt.c"
         "lorie/shm/shmem.c"
+        "lorie/shm/pemu_shm.c"
         "lorie/clipboard.c"
         "lorie/xserver/InitOutput.c"
         "lorie/xserver/InitInput.c"

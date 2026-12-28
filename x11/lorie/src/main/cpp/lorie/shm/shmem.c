@@ -26,6 +26,7 @@
 #endif
 
 #include <sys/shm.h>
+#include "pemu_shm.h"
 
 #define DBG(...)
 #define ANDROID_SHMEM_SOCKNAME "/dev/shm/%08x"
@@ -508,6 +509,15 @@ void* shmat(int shmid, void const* shmaddr, int shmflg)
 	pthread_mutex_lock(&mutex);
 
 	int idx = ashv_find_local_index(shmid);
+	if (idx == -1) {
+		/* a segment of a pemu guest? */
+		void *guest = pemu_shm_attach(shmid, shmflg & SHM_RDONLY);
+		if (guest != (void *) -1) {
+			pthread_mutex_unlock(&mutex);
+			return guest;
+		}
+	}
+
 	if (idx == -1 && socket_id != ashv_local_socket_id) {
 		idx = ashv_read_remote_segment(shmid);
 	}
@@ -548,6 +558,10 @@ int shmdt(void const* shmaddr)
 	ashv_check_pid();
 
 	pthread_mutex_lock(&mutex);
+	if (pemu_shm_detach(shmaddr)) {
+		pthread_mutex_unlock(&mutex);
+		return 0;
+	}
 	for (size_t i = 0; i < shmem_amount; i++) {
 		if (shmem[i].addr == shmaddr) {
 			if (munmap(shmem[i].addr, shmem[i].size) != 0) {
@@ -615,6 +629,19 @@ int shmctl(int shmid, int cmd, struct shmid_ds *buf)
 		pthread_mutex_lock(&mutex);
 		int idx = ashv_find_local_index(shmid);
 		if (idx == -1) {
+			size_t size;
+			unsigned mode;
+			if (pemu_shm_stat(shmid, &size, &mode) == 0) {
+				memset(buf, 0, sizeof(struct shmid_ds));
+				buf->shm_segsz = size;
+				buf->shm_nattch = 1;
+				/* the guest's fake uid means nothing here: report ours, which is what the client's socket shows */
+				buf->shm_perm.uid = buf->shm_perm.cuid = geteuid();
+				buf->shm_perm.gid = buf->shm_perm.cgid = getegid();
+				buf->shm_perm.mode = mode;
+				pthread_mutex_unlock(&mutex);
+				return 0;
+			}
 			DBG ("%s: ERROR: shmid %x does not exist", __PRETTY_FUNCTION__, shmid);
 			pthread_mutex_unlock (&mutex);
 			errno = EINVAL;

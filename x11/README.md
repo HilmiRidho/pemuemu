@@ -2,7 +2,7 @@
 
 The X server and screen of [Termux:X11](https://github.com/termux/termux-x11) (commit `cde380c2abae`, GPL-3.0), run in its own process (`X11Service` → `PemuX11Starter`).
 
-- **Kept:** the native code (unchanged except one freeform-window JNI block in `activity.cpp`), `LorieView`, input handling with upstream defaults (native resolution, direct touch, linear filtering, clipboard sync, Back toggles keyboard; no MIT-SHM), and rewritten, smaller `MainActivity`, `LorieApp`, `CmdEntryPoint`.
+- **Kept:** the native code (unchanged except one freeform-window JNI block in `activity.cpp`), `LorieView`, input handling with upstream defaults (native resolution, direct touch, linear filtering, clipboard sync, Back toggles keyboard; MIT-SHM with pemu guests through `lorie/shm/pemu_shm.c`), and rewritten, smaller `MainActivity`, `LorieApp`, `CmdEntryPoint`.
 - **Dropped:** preferences, extra keys, accessibility, DeX, PiP, multi-display and screen options, notifications, `shell-loader`, `lorie-app`, AppCompat, Kotlin, non-arm64 ABIs.
 - **Third-party sources:** not copied; `./fetch-deps.sh` checks out upstream's pinned commits into `lorie/src/main/cpp/` (CI does this).
 - **Testing:** when written, the Java side was only syntax-checked. Build with `x11/fetch-deps.sh && gradle assembleRelease` and try `xterm &`, touch and Back on a device.

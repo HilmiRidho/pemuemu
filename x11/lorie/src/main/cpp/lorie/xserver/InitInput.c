@@ -38,6 +38,11 @@ from The Open Group.
 #include "xserver-properties.h"
 #include "exevents.h"
 #include "lorie.h"
+#include "os.h"
+#include "dixstruct.h"
+#include "extnsionst.h"
+#include <X11/extensions/shmproto.h>
+#include "../shm/pemu_shm.h"
 
 #define XI_PEN	"TERMUX-X11 PEN"
 #define XI_ERASER	"TERMUX-X11 ERASER"
@@ -267,6 +272,35 @@ lorieSetStylusEnabled(Bool enabled) {
     }
 }
 
+/* MIT-SHM requests are wrapped so that the shm layer knows which client's segment it has to open. */
+static int (*shmProc)(ClientPtr), (*shmSwappedProc)(ClientPtr);
+
+static int lorieShmCall(ClientPtr client, int (*proc)(ClientPtr)) {
+    LocalClientCredRec *cred = NULL;
+    if (GetLocalClientCreds(client, &cred) != -1) {
+        if (cred->fieldsSet & LCC_PID_SET)
+            pemu_shm_set_client(cred->pid);
+        FreeLocalClientCreds(cred);
+    }
+    int result = proc(client);
+    pemu_shm_set_client(0);
+    return result;
+}
+
+static int lorieShmDispatch(ClientPtr client) { return lorieShmCall(client, shmProc); }
+static int lorieShmSwappedDispatch(ClientPtr client) { return lorieShmCall(client, shmSwappedProc); }
+
+/* InitInput runs after the extensions of every server generation are set up */
+static void lorieWrapShm(void) {
+    ExtensionEntry *shm = CheckExtension(SHMNAME);
+    if (!shm || ProcVector[shm->base] == lorieShmDispatch)
+        return;
+    shmProc = ProcVector[shm->base];
+    shmSwappedProc = SwappedProcVector[shm->base];
+    ProcVector[shm->base] = lorieShmDispatch;
+    SwappedProcVector[shm->base] = lorieShmSwappedDispatch;
+}
+
 void
 InitInput(__unused int argc, __unused char *argv[]) {
     lorieMouse = AddInputDevice(serverClient, lorieMouseProc, TRUE);
@@ -292,6 +326,7 @@ InitInput(__unused int argc, __unused char *argv[]) {
     }
 
     (void) mieqInit();
+    lorieWrapShm();
 }
 
 void

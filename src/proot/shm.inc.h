@@ -104,10 +104,7 @@ static int shm_make(char *out, size_t osz) {
 }
 
 /* ---- System V shared memory */
-#define SV_NSEG     4096u                               /* SHMMNI */
-#define SV_NATT     8192u                               /* attachments of the whole session (all processes) */
-#define SV_IPCMNI   32768u                              /* the kernel's SEQ_MULTIPLIER: id = index + seq * IPCMNI */
-#define SV_MAGIC    0x50455349u
+#include "shm_abi.h"
 #define SV_SHMMAX   (~0UL - (1UL << 24))                /* the kernel's defaults for SHMMAX and SHMALL (bytes / pages are both "unlimited") */
 #define SV_IPC_PRIVATE 0
 #define SV_IPC_CREAT   01000
@@ -138,13 +135,6 @@ static int shm_make(char *out, size_t osz) {
 #define SV_BLK      512u                                /* ... of this many bytes */
 #define SV_MEMBER   0xffffffffu                         /* att.id of a "this process uses the session" record (never a valid id: those are < 2^31) */
 
-struct sysv_seg {
-    uint32_t used, seq;                                 /* seq: generation of the slot (in the id); bumped when the slot is freed */
-    int32_t key; uint32_t mode, uid, gid, cuid, cgid;   /* uid / gid: the owner (IPC_SET), cuid / cgid: the creator */
-    uint32_t dest, pad;                                 /* dest: IPC_RMID done, key released */
-    uint64_t size; int64_t atime, dtime, ctime; int32_t cpid, lpid;
-};
-struct sysv_att { uint32_t pid, id; uint64_t addr, len, base; };  /* pid 0 = free slot; base: where shmat put it (a piece left by munmap keeps it, shmdt names it) */
 struct sysv_set { uint32_t used, seq; int32_t key; uint32_t mode, uid, gid, cuid, cgid, nsems, first, pad; int64_t otime, ctime; };    /* first: index of its first semaphore in sem[] */
 struct sysv_sem { uint16_t val, used; int32_t pid; };             /* used: the slot belongs to a set */
 struct sysv_undo { uint32_t pid, id, num; int32_t adj; };         /* SEM_UNDO: what process pid has to give back at exit; pid 0 = free */
@@ -157,6 +147,7 @@ struct sysv_tab {
     struct sysv_set set[SV_NSET]; struct sysv_sem sem[SV_NSEMP]; struct sysv_undo undo[SV_NUNDO]; struct sysv_wait wait[SV_NWAIT];
     struct sysv_q q[SV_NQ]; struct sysv_msg msg[SV_NMSG]; uint8_t bused[SV_NBLK]; uint8_t data[SV_NBLK][SV_BLK];
 };
+typedef char sv_chk_head[offsetof(struct sysv_tab, att) == offsetof(struct sysv_tab_head, att) ? 1 : -1];
 /* x86_64 guest ABI (asm-generic/ipcbuf.h, asm-generic/shmbuf.h): the layouts shmctl reads and writes */
 struct sv_perm { int32_t key; uint32_t uid, gid, cuid, cgid, mode; uint16_t seq, pad2; uint64_t u1, u2; };
 /* the table holds host PIDs (liveness checks); what IPC_STAT / GETPID report goes through this, set by os/linux/pidns.inc.h */
