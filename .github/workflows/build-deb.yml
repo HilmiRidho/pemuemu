@@ -35,7 +35,7 @@ jobs:
       - name: Version
         id: v
         run: |
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then v=${GITHUB_REF_NAME#v}; else v=$(tr -d ' \n' < VERSION)+git$(echo "$GITHUB_SHA" | cut -c1-7); fi
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then v=${GITHUB_REF_NAME#v}+git$(echo "$GITHUB_SHA" | cut -c1-7); else v=$(sh tools/version.sh); fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
       # PEMU_REQUIRE_TESTS: a test that cannot run because clang / lld, python3 or libquadmath is missing fails the job instead of printing "skipping".
       # (Tests that are x86_64-only skip on the arm64 runner by design, that is not affected.)
@@ -66,7 +66,7 @@ jobs:
       - name: Version
         id: v
         run: |
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then v=${GITHUB_REF_NAME#v}; else v=$(tr -d ' \n' < VERSION)+git$(echo "$GITHUB_SHA" | cut -c1-7); fi
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then v=${GITHUB_REF_NAME#v}+git$(echo "$GITHUB_SHA" | cut -c1-7); else v=$(sh tools/version.sh); fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
       - name: Cross-build with Android NDK (bionic, API 24)
         run: |
@@ -90,7 +90,7 @@ jobs:
       - name: Version
         id: v
         run: |
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then v=${GITHUB_REF_NAME#v}; else v=$(tr -d ' \n' < VERSION)+git$(echo "$GITHUB_SHA" | cut -c1-7); fi
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then v=${GITHUB_REF_NAME#v}+git$(echo "$GITHUB_SHA" | cut -c1-7); else v=$(sh tools/version.sh); fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
       # Plain Android binary (aarch64, bionic, API 24): runs from adb shell (/data/local/tmp) or any Termux/app directory, no dpkg needed.
       - name: Cross-build with Android NDK (arm64-v8a, API 24)
@@ -126,7 +126,7 @@ jobs:
       - name: Version
         id: v
         run: |
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then v=${GITHUB_REF_NAME#v}; else v=$(tr -d ' \n' < VERSION)+git$(echo "$GITHUB_SHA" | cut -c1-7); fi
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then v=${GITHUB_REF_NAME#v}+git$(echo "$GITHUB_SHA" | cut -c1-7); else v=$(sh tools/version.sh); fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
       # The app runs the pemu binary of the android job, renamed libpemu.so (Android only extracts and execs files from the native lib dir).
       - uses: actions/download-artifact@v8

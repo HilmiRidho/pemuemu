@@ -2,7 +2,15 @@ plugins {
     id 'com.android.application'
 }
 
-def pemuVersion = file("../VERSION").text.trim()
+// ./VERSION + "+git<commit>", same rule as tools/version.sh
+def pemuCommit = System.getenv('PEMU_COMMIT') ?: System.getenv('GITHUB_SHA')
+if (!pemuCommit && file('../.git').exists()) {
+    pemuCommit = providers.exec {
+        commandLine 'git', 'rev-parse', 'HEAD'
+        ignoreExitValue = true
+    }.standardOutput.asText.get().trim()
+}
+def pemuVersion = file("../VERSION").text.trim() + (pemuCommit ? "+git" + pemuCommit.take(7) : "")
 
 android {
     namespace = 'com.pemuemu.app'

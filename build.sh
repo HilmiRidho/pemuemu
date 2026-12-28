@@ -10,7 +10,7 @@
 # Output (in $OUT):
 #   pemu      x86_64 Linux guest emulator (interpreter on x86_64 hosts, interpreter + JIT on aarch64 hosts: Termux / Android / arm64 Linux)
 #
-# Version: read from ./VERSION and compiled in as PEMU_RELEASE.
+# Version: ./VERSION + "+git<commit>" (tools/version.sh), compiled in as PEMU_RELEASE. PEMU_COMMIT=<hash> sets the commit (source zip).
 # Environment: CC (compiler), GUEST (guest architecture = a directory of src/guest/, default x86_64), ARCH (target arch, default uname -m), OUT (output dir, default ./build),
 #              SKIP_TESTS=1 (cross builds: the test binaries cannot run on the build machine)
 #              PEMU_HOP_SCRAMBLE=1 (test build): the HOP_ host-operation numbers are not Linux numbers (host/hop.h); proves src/ does not rely on them. Same tests must pass.
@@ -62,7 +62,7 @@ LDS="-static-pie -fPIE -nostdlib -nostdinc -I$(pwd)/host/abi/include -U_FORTIFY_
 MATH="-lgcc"
 LIBRT=$($CC -print-libgcc-file-name 2>/dev/null) || LIBRT=""
 [ -n "$LIBRT" ] && [ -f "$LIBRT" ] && MATH="$LIBRT"
-VERDEF="-DPEMU_RELEASE=\"$(tr -d ' \n' < VERSION)\""   # single source of truth: ./VERSION
+VERDEF="-DPEMU_RELEASE=\"$(sh tools/version.sh)\""   # ./VERSION + commit (tools/version.sh)
 mkdir -p "$OUT"
 # the built-in firmware record must match firmware/OVMF.fd
 if command -v python3 >/dev/null 2>&1; then python3 tools/gen_bios.py --check || exit 1; fi
