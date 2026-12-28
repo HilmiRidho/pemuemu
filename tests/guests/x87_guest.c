@@ -77,6 +77,7 @@ static void t_fscale_ext(void) {
         double n = (double) ((int) (RND() % 161) - 80);
         if (RND() % 8 == 0) n *= 1000;
         if (RND() % 4 == 0) cw &= (unsigned short) ~(RND() & 0x3f);
+        if (!e && n == 0) cw |= 0x10;   /* denormal scaled by 0 with UE unmasked: CPUs differ on the 24576 bias, so mask UE here */
         __asm__ volatile("fninit; fldl %3; fldt %2; fldcw %4; fscale; fnstsw %1; fnclex; fstpt %0; fninit" : "=m"(r), "=m"(sw) : "m"(v), "m"(n), "m"(cw));
         printf("fsc %d cw=%04x ", i, cw); hex80("", r); w(" sw", sw);
     }

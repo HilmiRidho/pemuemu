@@ -43,7 +43,7 @@ int main(void) {
       __asm__ volatile("pushw %%r8w; popw %%r9w" : "+r"(r9) : "r"(r8)); P("push16_rex", r9); }
     __asm__ volatile("sub $16,%%rsp; movw $0xbeef,(%%rsp); pushw (%%rsp); popw 2(%%rsp); movl (%%rsp),%k0; add $16,%%rsp" : "=&r"(a)); P("push16_sprel", a);
 
-    __asm__ volatile("stc; pushfw; xor %k0,%k0; popw %w0" : "=&r"(a) :: "cc"); P("pushfw", a & 0x8d5);
+    __asm__ volatile("xor %k0,%k0; stc; pushfw; popw %w0" : "=&r"(a) :: "cc"); P("pushfw", a & 0x8d5);
     __asm__ volatile("mov %%rsp,%1; pushw $0x0041; popfw; pushfq; pop %0; mov %%rsp,%2" : "=&r"(a), "=&r"(b), "=&r"(d) :: "cc"); P("popfw", a & 0x8d5); P("popfw_sp", b - d);
 
     a = 0xaaaaaaaaaaaaaaaaULL; __asm__("leaw 5(%q1,%q2,4), %w0" : "+r"(a) : "r"(0x7fffULL), "r"(0x3001ULL)); P("lea16", a);
