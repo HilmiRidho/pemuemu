@@ -82,11 +82,43 @@ static inline __attribute__((always_inline)) u64 pop(CPU*c) { u64 v = mrd(c->r[R
 /* stack slot of sz bytes, for the code shared by both modes; sz is 8 (64-bit) or 4 / 2 (32-bit, ESP wraps at 4 GiB) */
 static inline __attribute__((always_inline)) void push_n(CPU*c, u64 v, int sz) {
     if (sz == 8) { push(c, v); return; }
+    if (__builtin_expect(!c->m32, 0)) { u64 s64_ = c->r[RSP] - (u64) sz; mwr(s64_, v, sz); c->r[RSP] = s64_; return; }   /* 0x66 in 64-bit mode: a 2-byte slot, all of RSP */
     u32 sp = (u32) c->r[RSP] - (u32) sz; mwr(sp, v, sz); c->r[RSP] = sp;
 }
 static inline __attribute__((always_inline)) u64 pop_n(CPU*c, int sz) {
     if (sz == 8) return pop(c);
+    if (__builtin_expect(!c->m32, 0)) { u64 v64 = mrd(c->r[RSP], sz); c->r[RSP] += (u64) sz; return v64; }
     u32 sp = (u32) c->r[RSP]; u64 v = mrd(sp, sz); c->r[RSP] = (u32)(sp + (u32) sz); return v;
+}
+
+/* pusha / popa (i386), n = 4 or 2: ESP is committed only after the last access, so a fault in the middle restarts cleanly. popa loads the registers as it goes (as the
+ * processor does: the ones read before the fault keep their new values) */
+static void do_pusha(CPU*c, int n) {
+    u32 sp = (u32) c->r[RSP];
+    for (int r = 0; r < 8; r++) mwr((u32)(sp - (u32)(n * (r + 1))), c->r[r], n);
+    c->r[RSP] = (u32)(sp - (u32)(8 * n));
+}
+static void do_popa(CPU*c, int n) {
+    u32 sp = (u32) c->r[RSP];
+    for (int r = 7; r >= 0; r--) if (r != RSP) setr(c, r, n, 0, mrd((u32)(sp + (u32)(n * (7 - r))), n));      /* the saved esp is skipped */
+    c->r[RSP] = (u32)(sp + (u32)(8 * n));
+}
+
+/* enter size, lv with a slot of n bytes (8, 4, or 2 with 0x66): RSP and RBP are committed only after the last access, so a fault restarts cleanly */
+static void do_enter(CPU*c, u64 size, unsigned lv, int n) {
+    const int m32 = c->m32;
+    u64 sp = c->r[RSP], bp = c->r[RBP];
+#define ENTER_PUSH(v) do { u64 v_ = (v); sp -= (u64) n; if (m32) sp = (u32) sp; mwr(sp, v_, n); } while (0)
+    ENTER_PUSH(bp);
+    u64 fp = sp;
+    if (lv) {
+        for (unsigned i = 1; i < lv; i++) { bp -= (u64) n; if (m32) bp = (u32) bp; ENTER_PUSH(mrd(bp, n)); }
+        ENTER_PUSH(fp);
+    }
+#undef ENTER_PUSH
+    sp -= size; if (m32) sp = (u32) sp;
+    if (n == 2) setr(c, RBP, 2, 0, fp); else c->r[RBP] = fp;
+    c->r[RSP] = sp;
 }
 
 static void undef(CPU*c, const u8*ip, const char*why) {

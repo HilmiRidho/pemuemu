@@ -2,7 +2,7 @@
 /* ------------------------------------------------------------ decoder (static, no guest state) */
 enum { OT_NONE, OT_REG, OT_MEM, OT_IMM };
 enum { JO_FB, JO_FBT, JO_NOP, JO_MOV, JO_MOVX, JO_LEA, JO_PUSH, JO_POP, JO_ALU, JO_NOT, JO_NEG, JO_SHIFT, JO_IMUL,
-       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_MOVFS, JO_MOVTS, JO_PUSHSR, JO_POPSR, JO_CX, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_VX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_FLAGOP, JO_PUSHA, JO_SMALL32, JO_JRCXZ, JO_IRET, JO_SSEN, JO_CRY, JO_PCS, JO_ADX, JO_FSGS, JO_CLFL, JO_XLAT, JO_ENTER, JO_XSAVE };
+       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_MOVFS, JO_MOVTS, JO_PUSHSR, JO_POPSR, JO_CX, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_VX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_FLAGOP, JO_PUSHA, JO_SMALL32, JO_JRCXZ, JO_IRET, JO_SSEN, JO_CRY, JO_PCS, JO_ADX, JO_FSGS, JO_CLFL, JO_XLAT, JO_ENTER, JO_XSAVE, JO_P16, JO_ARPL };
 enum { SN_PMADDWD, SN_PMADDUBSW, SN_PSADBW, SN_PMULH, SN_PMULHRSW, SN_PMULDQ, SN_PACKSS, SN_PHADD, SN_PHADDSW, SN_PSIGN, SN_SHIFT, SN_DUP, SN_PSHUFW,
        SN_BLEND, SN_BLENDV, SN_PMINMAX, SN_CVTDQ2PD, SN_PINSR, SN_PEXTR, SN_CVT2DQ, SN_PD2DQ, SN_ROUND, SN_DPP, SN_CRC32, SN_MOVMSK, SN_CMPP, SN_HFP, SN_INSERTPS, SN_UNPCK, SN_PACKUS, SN_ABS, SN_CVTPS2PD, SN_CVTPD2PS, SN_MOVDQQ,
        SN_RCP, SN_PHMINPOS, SN_MPSADBW, SN_CVTPI2F, SN_CVTF2PI, SN_PMOVMSKBM, SN_PSHUFBM, SN_PALIGNRM, SN_MOVNTQ, SN_MASKMOV,
@@ -760,6 +760,7 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
     int rex = 0; if (!m32 && (*p & 0xF0) == 0x40) rex = *p++;               /* i386: 0x40..0x4F are inc / dec */
     int w = (rex >> 3) & 1, opsz = w ? 8 : p66 ? 2 : 4, rexB = (rex & 1) << 3;
     const u8 slot = m32 ? 4 : 8;                                            /* stack slot / near branch operand */
+    const int o16 = p66 && !w;                                            /* 16-bit stack operand */
     const u8 *op0 = p; u8 op = *p++;
     j->ip = ip; j->rex = (u8) rex; j->seg = (u8) seg;
 #define FB() do { int nt_, tm_; const u8 *e_ = jfb_end(op0, p66, w, &nt_, &tm_); if (!e_ || e_ - s > 15) return 0; \
@@ -802,25 +803,29 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
     case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F:      /* i386 only: inc / dec r16|32, CF is kept (as FE / FF /0, /1) */
         if (!m32 || lock) FB();
         j->op = JO_ALU; j->t = (u8)((op & 8) ? 5 : 0); j->sz = (u8) opsz; j->at = OT_REG; j->ar = (u8)(op & 7); j->bt = OT_IMM; j->imm = 1; j->incdec = 1; j->len = (u8)(p - s); return 1;
-    case 0xA0: case 0xA1: case 0xA2: case 0xA3: {                                                         /* i386 only: mov al / ax / eax, [moffs32] and back: an absolute address */
-        if (!m32 || lock) FB();
-        u32 off; memcpy(&off, p, 4); p += 4;
+    case 0xA0: case 0xA1: case 0xA2: case 0xA3: {                                                         /* mov al / ax / eax / rax, [moffs] and back: an absolute address (+ fs / gs) */
+        if (lock) FB();
+        u64 off = 0; int n = m32 || a32 ? 4 : 8; memcpy(&off, p, (size_t) n); p += n;
         j->op = JO_MOV; j->sz = (op & 1) ? (u8) opsz : 1; j->base = j->index = -1; j->scale = 0; j->disp = (s64) off;
         if (op < 0xA2) { j->at = OT_REG; j->ar = RAX; j->bt = OT_MEM; } else { j->at = OT_MEM; j->bt = OT_REG; j->br = RAX; }
         break; }
     case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57:
-        if (m32 && p66) { if (lock || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_SMALL32; j->imm = 0 | (u64) (op & 7) << 8; break; }
+        if (o16) { if (lock || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_SMALL32; j->imm = 0 | (u64) ((op & 7) | rexB) << 8; break; }
         j->op = JO_PUSH; j->sz = slot; j->at = OT_REG; j->ar = (u8)((op & 7) | rexB); break;
     case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
-        if (m32 && p66) { if (lock || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_SMALL32; j->imm = 1 | (u64) (op & 7) << 8; break; }
+        if (o16) { if (lock || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_SMALL32; j->imm = 1 | (u64) ((op & 7) | rexB) << 8; break; }
         j->op = JO_POP; j->sz = slot; j->at = OT_REG; j->ar = (u8)((op & 7) | rexB); break;
     case 0x63:
-        if (m32) FB();                                                                                 /* arpl */
+        if (m32) {                                                                                     /* arpl r/m16, r16 */
+            if (lock || !(g_jopt & JOPT_MISC)) FB();
+            jmodrm(&p, j, &m, 0); if (BADM(m)) FB();
+            j->op = JO_ARPL; j->fr = 1; SETRM(m, 0); j->br = (u8) m.reg; break;
+        }
         jmodrm(&p, j, &m, 0); if (BADM(m) || opsz == 2) FB();
         j->op = JO_MOVX; j->sz = (u8) opsz; j->sz2 = 4; j->sx = opsz == 8; j->at = OT_REG; j->ar = (u8) m.reg; SETRM(m, 1); break;
-    case 0x68: if (m32 && p66) { if (lock || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_SMALL32; j->imm = 2 | (u64) (p[0] | p[1] << 8) << 16; p += 2; break; }
+    case 0x68: if (o16) { if (lock || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_SMALL32; j->imm = 2 | (u64) (p[0] | p[1] << 8) << 16; p += 2; break; }
         j->op = JO_PUSH; j->sz = slot; j->at = OT_IMM; j->imm = (u64)(s64) rd32s(p); p += 4; break;
-    case 0x6A: if (m32 && p66) { if (lock || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_SMALL32; j->imm = 2 | (u64) (u16) (s16) (s8) *p++ << 16; break; }
+    case 0x6A: if (o16) { if (lock || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_SMALL32; j->imm = 2 | (u64) (u16) (s16) (s8) *p++ << 16; break; }
         j->op = JO_PUSH; j->sz = slot; j->at = OT_IMM; j->imm = (u64)(s64)(s8) *p++; break;
     case 0x69: case 0x6B:
         jmodrm(&p, j, &m, op == 0x69 ? (opsz == 2 ? 2 : 4) : 1); if (BADM(m)) FB();
@@ -856,7 +861,7 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
         if (lock || !(g_jopt & JOPT_X87)) FB();
         j->op = JO_FWAIT; break;
     case 0x8D:
-        j->seg = 0; jmodrm(&p, j, &m, 0); if (lock || !m.ismem || opsz == 2) FB();
+        j->seg = 0; jmodrm(&p, j, &m, 0); if (lock || !m.ismem) FB();
         j->op = JO_LEA; j->a32 = (u8) a32; j->sz = (u8) opsz; j->at = OT_REG; j->ar = (u8) m.reg; break;
     case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97:
         if (op == 0x90 && !rexB) { j->op = JO_NOP; break; }
@@ -913,7 +918,7 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
         j->op = JO_MOV; SETRM(m, 0); j->bt = OT_IMM;
         if (j->sz == 1) j->imm = (u8) *p++; else IMMZ(j->imm);
         break; }
-    case 0xC9: if (m32 && p66) FB(); j->op = JO_LEAVE; break;
+    case 0xC9: j->op = JO_LEAVE; j->sz = o16 ? 2 : slot; break;
     case 0xC5: {
         if (m32 || rex || p66 || pf3 || pf2 || lock || a32 || !(g_jopt & JOPT_MISC)) FB();
         const u8 *q = p; JI sv = *j; if (!jdec_vx(j, &q, 1) || (j->op == JO_VX && jvx_fp(j->t) && !(g_jopt & JOPT_FP))) { *j = sv; FB(); }
@@ -966,8 +971,9 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
         if (!m.ismem) { j->op = JO_NOP; break; }
         j->op = JO_LDD; j->sz = 2; SETRM(m, 1); break; }                                                  /* the memory source is still read: a bad address faults */
     case 0x8F:                                                                                             /* pop r/m64 (Wine's syscall dispatcher saves the return address and RFLAGS into its frame this way) */
-        if (lock || p66) FB();
+        if (lock) FB();
         jmodrm(&p, j, &m, 0); if (BADM(m) || (m.reg & 7)) FB();
+        if (o16) { if (!(g_jopt & JOPT_MISC)) FB(); if (m.ismem && j->base == RSP) j->disp += 2; j->op = JO_P16; j->t = 1; SETRM(m, 0); break; }
         if (m.ismem && j->base == RSP) j->disp += slot;                                                    /* the address is formed with rsp already moved up; the translated code computes it before the move */
         j->op = JO_POP; j->sz = slot; SETRM(m, 0); break;
     case 0x9E: case 0xF5:                                                                                  /* sahf / cmc: change some flags, keep the others */
@@ -976,9 +982,9 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
     case 0x9F: case 0xF8: case 0xF9:                                                                       /* lahf / clc / stc */
         if (lock || !(g_jopt & JOPT_MISC)) FB();
         j->op = JO_FLAGOP; j->t = op == 0x9F ? 4 : (u8) (2 + (op & 1)); j->fr = 1; break;
-    case 0xC8:                                                                                             /* enter imm16, 0 (nesting levels stay in the interpreter) */
-        if (lock || p66 || p[2] || !(g_jopt & JOPT_MISC)) FB();
-        j->op = JO_ENTER; j->imm = (u64) (p[0] | p[1] << 8); p += 3; break;
+    case 0xC8:                                                                                             /* enter imm16, imm8: level 0 inline, nesting levels through jh_enter */
+        if (lock || !(g_jopt & JOPT_MISC)) FB();
+        j->op = JO_ENTER; j->sz = o16 ? 2 : slot; j->t = p[2] & 31; j->imm = (u64) (p[0] | p[1] << 8); p += 3; break;
     case 0xD7:                                                                                             /* xlat with the flat ds */
         if (lock || seg || !(g_jopt & JOPT_MISC)) FB();
         j->op = JO_XLAT; break;
@@ -988,8 +994,8 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
     case 0xE0: case 0xE1: case 0xE2: {                                                                     /* loopne / loope / loop: ends the block like jecxz (t = 1 loop, 2 loopne, 3 loope; the last two read ZF) */
         if (lock || !(g_jopt & JOPT_MISC) || (p66 && m32) || (op != 0xE2 && m32 && a32)) FB();        /* i386 loope / loopne with 0x67 count in cx: left to the interpreter */
         s8 rel = (s8) *p++; j->len = (u8)(p - s); j->op = JO_JRCXZ; j->t = op == 0xE2 ? 1 : op == 0xE1 ? 3 : 2; j->fr = op != 0xE2; j->a32 = (u8)(a32 | m32); j->target = ip + j->len + (u64)(s64) rel; return 1; }
-    case 0x9C: if (lock || (p66 && !m32) || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_PUSHF; j->sz = m32 && p66 ? 2 : slot; j->fr = 1; break;      /* pushf: reads every flag (the lazy state is flushed first); i386: 4-byte slot, 2 with 0x66 */
-    case 0x9D: if (lock || (p66 && !m32) || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_POPF; j->sz = m32 && p66 ? 2 : slot; j->fw = 1; break;      /* popf: writes every flag the interpreter models */
+    case 0x9C: if (lock || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_PUSHF; j->sz = o16 ? 2 : slot; j->fr = 1; break;      /* pushf: reads every flag (the lazy state is flushed first); i386: 4-byte slot, 2 with 0x66 */
+    case 0x9D: if (lock || !(g_jopt & JOPT_MISC)) FB(); j->op = JO_POPF; j->sz = o16 ? 2 : slot; j->fw = 1; break;      /* popf: writes every flag the interpreter models */
     case 0x06: case 0x0E: case 0x16: case 0x1E:                                                            /* i386: push es / cs / ss / ds (the selector is c->sel) */
         if (!m32 || lock || !(g_jopt & JOPT_HC)) FB();
         j->op = JO_PUSHSR; j->t = (u8)(op >> 3); j->sz = (u8) opsz; break;
@@ -1030,7 +1036,11 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
             j->op = JO_ALU; j->t = ext ? 5 : 0; j->sz = op == 0xFE ? 1 : (u8) opsz; SETRM(m, 0);
             j->bt = OT_IMM; j->imm = 1; j->incdec = 1; j->len = (u8)(p - s); return 1;   /* no fr/fw: CF passes through, so the flags are live before it exactly when they are live after it */
         }
-        if (op == 0xFF && ext == 6 && (g_jopt & JOPT_ATOM) && !p66) {                   /* push r/m64 */
+        if (op == 0xFF && ext == 6 && o16 && (g_jopt & JOPT_MISC)) {                    /* push r/m16 */
+            jmodrm(&p, j, &m, 0); if (BADM(m)) FB();
+            j->op = JO_P16; j->t = 0; SETRM(m, 0); j->len = (u8)(p - s); return 1;
+        }
+        if (op == 0xFF && ext == 6 && (g_jopt & JOPT_ATOM) && !o16) {                   /* push r/m64 */
             jmodrm(&p, j, &m, 0); if (BADM(m)) FB();
             j->op = JO_PUSH; j->sz = slot; SETRM(m, 0); j->len = (u8)(p - s); return 1;
         }
@@ -1042,8 +1052,15 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
         switch (o2) {
         case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
             p = jmodrm_skip(p); j->op = JO_NOP; break;
+        case 0xA0: case 0xA8:                                /* push fs / gs: c->sel in i386 code, 0 in 64-bit mode */
+            if (lock) FB();
+            if (m32) { if (!(g_jopt & JOPT_HC)) FB(); j->op = JO_PUSHSR; j->t = o2 == 0xA0 ? 4 : 5; j->sz = (u8) opsz; break; }
+            if (o16) { if (!(g_jopt & JOPT_MISC)) FB(); j->op = JO_SMALL32; j->imm = 2; break; }
+            j->op = JO_PUSH; j->sz = 8; j->at = OT_IMM; j->imm = 0; break;
         case 0xA1: case 0xA9:                                /* i386: pop fs / gs, as pop es / ss / ds: a #GP must leave the block, which a fallback in the middle of it would not do */
-            if (!m32 || lock || !(g_jopt & JOPT_HC)) FB();
+            if (lock) FB();
+            if (!m32) { if (!(g_jopt & JOPT_MISC)) FB(); j->op = JO_SMALL32; j->imm = 5 | (u64) (o16 ? 2 : 8) << 8; break; }
+            if (!(g_jopt & JOPT_HC)) FB();
             j->op = JO_POPSR; j->t = o2 == 0xA1 ? 4 : 5; j->sz = (u8) opsz; break;
         case 0xA4: case 0xA5: case 0xAC: case 0xAD:          /* shld / shrd r/m, r, imm8|cl (32/64 bit): the result and the flags come from helpers, the flags after the store */
             if (!(g_jopt & JOPT_HC) || lock || pf3 || pf2 || opsz == 2) FB();
@@ -1055,7 +1072,7 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
             int ext = (*p >> 3) & 7;
             if (pf3 && !pf2 && !p66 && !lock && !m32 && (*p >> 6) == 3 && ext < 4 && (g_jopt & JOPT_MISC)) {      /* rdfsbase / rdgsbase / wrfsbase / wrgsbase */
                 jmodrm(&p, j, &m, 0); j->op = JO_FSGS; j->t = (u8) ext; j->sz = opsz == 8 ? 8 : 4; j->ar = (u8) m.rm; break; }
-            if (ext == 7 && (*p >> 6) != 3 && !pf3 && !pf2 && (g_jopt & JOPT_MISC)) {                              /* clflush / clflushopt */
+            if ((ext == 7 || (ext == 6 && p66)) && (*p >> 6) != 3 && !pf3 && !pf2 && (g_jopt & JOPT_MISC)) {      /* clflush / clflushopt, 66: clwb */
                 jmodrm(&p, j, &m, 0); if (BADM(m)) FB(); j->op = JO_CLFL; SETRM(m, 0); break; }
             if (ext >= 4 && ext <= 6 && (*p >> 6) != 3 && !pf3 && !pf2 && !p66 && (g_jopt & JOPT_MISC)) {          /* xsave / xrstor / xsaveopt: t = 4, 5, 6 */
                 jmodrm(&p, j, &m, 0); if (BADM(m)) FB(); j->op = JO_XSAVE; j->t = (u8) ext; SETRM(m, 0); break; }
@@ -1217,7 +1234,8 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
             jmodrm(&p, j, &m, 0); if (BADM(m)) FB();
             j->op = JO_PCVT; j->at = OT_REG; j->ar = (u8) m.reg; SETRM(m, 1); break;
         case 0xC8: case 0xC9: case 0xCA: case 0xCB: case 0xCC: case 0xCD: case 0xCE: case 0xCF:
-            if (!(g_jopt & JOPT_INT) || opsz == 2 || pf3 || pf2 || lock) FB();
+            if (!(g_jopt & JOPT_INT) || pf3 || pf2 || lock) FB();
+            if (opsz == 2) { j->op = JO_MOV; j->sz = 2; j->at = OT_REG; j->ar = (u8)((o2 & 7) | rexB); j->bt = OT_IMM; j->imm = 0; break; }      /* bswap r16: see the interpreter */
             j->op = JO_BSWAP; j->sz = (u8) opsz; j->at = OT_REG; j->ar = (u8)((o2 & 7) | rexB); break;
         case 0xBC: case 0xBD:                                /* bsf/bsr, with F3: tzcnt/lzcnt (translated only when the flags are dead) */
             jmodrm(&p, j, &m, 0); if (BADM(m) || pf2) FB();
@@ -1283,7 +1301,8 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
             j->op = JO_XST; SETRM(m, 0); j->bt = OT_REG; j->br = (u8) m.reg; break;
         case 0xD6:                                           /* movq xmm/m64, xmm: the store form */
             if (!(p66 && !pf3 && !pf2)) FB();
-            jmodrm(&p, j, &m, 0); if (BADM(m) || !m.ismem) FB();
+            jmodrm(&p, j, &m, 0); if (BADM(m)) FB();
+            if (!m.ismem) { j->op = JO_XMOVQ; j->at = OT_REG; j->ar = (u8) m.rm; j->bt = OT_REG; j->br = (u8) m.reg; break; }      /* register store form: the destination is r/m */
             j->op = JO_XMOVDST; j->sz = 8; SETRM(m, 0); j->bt = OT_REG; j->br = (u8) m.reg; break;
         case 0x67:                                           /* packuswb */
             if (!(p66 && !pf3 && !pf2)) FB();

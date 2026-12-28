@@ -24,7 +24,7 @@ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_EMBED -c tests/oracle/aarch64/oracle.c -
 $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
 $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
 rc=0
-for g in i386:-O0:-static:a i386:-O2:-static:a i386:-O2:-static-pie\ -fPIE:a i386_jit:-O0:-static: i386_legacy:-O2:-static:a i386_ldt:-O2:-static:a i386_shiftx:-O2:-static:; do
+for g in i386:-O0:-static:a i386:-O2:-static:a i386:-O2:-static-pie\ -fPIE:a i386_jit:-O0:-static: i386_legacy:-O2:-static:a i386_ldt:-O2:-static:a i386_shiftx:-O2:-static: i386_easy:-O1:-static:; do
     if [ "${g%%:*}" = i386_shiftx ] && ! grep -qw bmi2 /proc/cpuinfo; then echo "jit_embed32 i386_shiftx: host lacks bmi2, skipping this guest"; continue; fi
     IFS=: read -r n o l arg <<EOF
 $g

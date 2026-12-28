@@ -8,7 +8,7 @@ Tests: `tests/integration/i386.sh` (matches native output), `i386_kernel73.sh` (
 
 The 64-bit translator with 32-bit rules (`g_j32`, set in `start32()`; `-nojit` or `PEMU_JIT=0` disable it). Differences are in `decode.inc.h` and `codegen.inc.h`:
 
-- **Decoding:** `0x40..0x4F` are `inc`/`dec`; absolute disp32; `moffs32` and `jecxz` translated. Interpreter only: `0x67` (16-bit addressing), `arpl`, `bound`, `into`, `salc`, `les`/`lds`/`lss`/`lfs`/`lgs`, far call / jmp / `retf`, the `0x82` alias, BMI, `rep` with address override, `int n`, `sysenter`. `int 0x80` and `sysenter` end a block; so do the far forms (`FF /3`, `FF /5`), whose target the interpreter sets.
+- **Decoding:** `0x40..0x4F` are `inc`/`dec`; absolute disp32; `moffs32` and `jecxz` translated. Interpreter only: `0x67` (16-bit addressing), `bound`, `into`, `salc`, `les`/`lds`/`lss`/`lfs`/`lgs`, far call / jmp / `retf`, the `0x82` alias, BMI, `rep` with address override, `int n`, `sysenter`. `int 0x80` and `sysenter` end a block; so do the far forms (`FF /3`, `FF /5`), whose target the interpreter sets.
 - **Addresses:** `j_ea32()` wraps at 2^32, including segment bases; no register-offset form.
 - **Stack:** 4-byte slots; return predictor indexes `rsp >> 2`; pinned push/pop pairs merge while single-threaded.
 - **Helpers** use 32-bit variants; the mode is part of the translation cache key.

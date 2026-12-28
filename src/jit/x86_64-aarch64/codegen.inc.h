@@ -95,8 +95,18 @@ static void jh_small32(CPU *c, u64 a) {
     default: c->r[RAX] = (c->r[RAX] & ~0xffULL) | (mrd((u32) (c->r[RBX] + (c->r[RAX] & 0xff)), 1) & 0xff); break;
     }
 }
-static void jh_pusha(CPU *c, u64 n) { u64 sp0 = c->r[RSP]; for (int r = 0; r < 8; r++) push_n(c, r == RSP ? sp0 : c->r[r], (int) n); }
-static void jh_popa(CPU *c, u64 n) { for (int r = 7; r >= 0; r--) { u64 v = pop_n(c, (int) n); if (r != RSP) setr(c, r, (int) n, 0, v); } }
+static void jh_pusha(CPU *c, u64 n) { do_pusha(c, (int) n); }
+static void jh_popa(CPU *c, u64 n) { do_popa(c, (int) n); }
+/* enter with a nesting level: a = frame size | level << 16 | slot size << 24 */
+static void jh_enter(CPU *c, u64 a) { do_enter(c, a & 0xffff, (unsigned)((a >> 16) & 31), (int)(a >> 24)); }
+/* arpl r/m16, r16 (i386): a = rm | reg << 4 | is-memory << 8; the other flags are kept */
+static void jh_arpl(CPU *c, u64 a, u64 ea) {
+    int rm = (int)(a & 15), mem = (int)((a >> 8) & 1); u64 d = mem ? mrd(ea, 2) : (u16) c->r[rm], s = c->r[(a >> 4) & 15] & 3;
+    if ((d & 3) >= s) { RF(c) &= ~(u64) ZF_; return; }
+    d = (d & ~3ULL) | s;
+    if (mem) mwr(ea, d, 2); else setr(c, rm, 2, 0, d);
+    RF(c) |= ZF_;
+}
 /* loop / loopne / loope: arg bit 0 = 32-bit count, bits 1.. = 0 loop, 1 loopne, 2 loope. Returns non-zero when the branch is taken (rcx - 1 != 0 and, for the last two, ZF clear / set); the flags were flushed first */
 static u64 jh_loop(CPU *c, u64 a) { u64 v = (a & 1) ? (u64)(u32)(c->r[RCX] - 1) : c->r[RCX] - 1; c->r[RCX] = v; if (!v) return 0; u64 k = a >> 1; return k == 0 ? 1 : k == 1 ? !cond(c, 4) : (u64) cond(c, 4); }
 static void jh_popf(CPU *c, u64 n) {
@@ -2194,8 +2204,14 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_ENTER: {                                     /* enter imm16, 0: push rbp; rbp = rsp; rsp -= imm */
         int w = g_j32 ? 4 : 8;
         fl_flush(j->lvb);
-        g_ld(0, RBP, w, 1); j_push(0);
-        g_ld(0, RSP, w, 1); g_st(0, RBP, w, 1);
+        if (j->t) { j_hc(j, (void*) jh_enter, j->imm | (u64) j->t << 16 | (u64) j->sz << 24); break; }
+        if (j->sz == 2) {                                /* 0x66: a 2-byte push of bp, then bp = the low word of rsp */
+            g_ld(1, RBP, w, 1); g_ld(0, RSP, w, 1); a_addi(1, 0, 0, 2, 0); if (w == 4) a_movw(0, 0);
+            m_st(2, 1, 0, 0); g_st(0, RSP, w, 1); g_st(0, RBP, 2, 1);
+        } else {
+            g_ld(0, RBP, w, 1); j_push(0);
+            g_ld(0, RSP, w, 1); g_st(0, RBP, w, 1);
+        }
         a_movi(1, j->imm); a_addsub(w == 8, 1, 0, 0, 0, 1); g_st(0, RSP, w, 1);
         break; }
     case JO_SYSI: fl_flush(j->lvb); j_hc(j, (void*) jh_sysi, j->t); break;
@@ -2230,7 +2246,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         if (dp < 0) g_st(0, j->ar, j->sz, j->rex);
         break; }
     case JO_LEA: {
-        int dp = j_preg(j, 0, j->sz), t = dp >= 0 ? dp : 0;
+        int dp = j->sz >= 4 ? j_preg(j, 0, j->sz) : -1, t = dp >= 0 ? dp : 0;      /* a 16-bit result is merged by g_st */
         if (j_lea_fast(j, t)) { if (dp < 0) g_st(0, j->ar, j->sz, j->rex); break; }
         j_ea(j, &rb, &off);
         if (!(off == 0 && rb == t && j->sz == 8 && !j->a32)) { if (off >= 0) a_addi(0, t, rb, (u32) off, 0); else a_addi(1, t, rb, (u32) -off, 0); }
@@ -2282,6 +2298,11 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         j_pop(0); g_st(0, j->ar, j->sz, 0); break;
     case JO_LEAVE:
         fl_flush(j->lvb);
+        if (j->sz == 2) {                                /* 0x66: rsp = rbp, pop bp */
+            int w = g_j32 ? 4 : 8;
+            g_ld(0, RBP, w, 1); m_ld(2, 0, 0, 2, 0, 0); a_addi(0, 0, 0, 2, 0); if (w == 4) a_movw(0, 0);
+            g_st(0, RSP, w, 1); g_st(2, RBP, 2, 1); break;
+        }
         if (pin(RBP) >= 0) { m_ld(g_j32 ? 4 : 8, 0, 0, 2, pin(RBP), 0); a_addi(0, pin(RSP), pin(RBP), g_j32 ? 4 : 8, 0); a_mov(pin(RBP), 2); break; }
         c_ld(0, OFF_R(RBP)); m_ld(g_j32 ? 4 : 8, 0, 0, 2, 0, 0); a_addi(0, 0, 0, g_j32 ? 4 : 8, 0); c_st(0, OFF_R(RSP)); c_st(2, OFF_R(RBP)); break;
     case JO_CWDE:
@@ -2870,8 +2891,11 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         else {
             a_asr(sf, 5, 0, sf ? 63 : 31); a_log(1, 2, 0, 2, 2, 5);        /* rdx must be the sign of rax */
             sl[ns++] = a_cbz_fwd(1, 2);
-            a_addi(0, 5, 1, 1, 0); if (!sf) a_lsr(1, 5, 5, 32);          /* divisor -1 (INT_MIN / -1 traps) */
-            sl[ns++] = a_cbz_fwd(sf ? 0 : 1, 5);
+            a_addi(0, 5, 1, 1, 0); if (!sf) a_lsr(1, 5, 5, 32);          /* divisor -1: only INT_MIN / -1 traps, every other dividend stays inline */
+            u32 *not_m1 = a_cbz_fwd(sf ? 1 : 0, 5);
+            E(sf ? 0xEB0003FFu : 0x6B0003FFu);                           /* negs zr, rax: V = (rax == INT_MIN) */
+            sl[ns++] = a_bcond_fwd(6);                                   /* b.vs */
+            jpatch19(not_m1);
         }
         a_div(sf, sg, 3, 0, 1); a_msub(sf, 4, 3, 1, 0);
         g_st(3, RAX, sz, 0); g_st(4, RDX, sz, 0);
@@ -2952,15 +2976,38 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_FLAGOP: fl_flush(1); if (g_jopt & JOPT_NAT) { j_flagop(j->t); fl.nz = 0; } else j_hc(j, (void*) jh_flagop, j->t); break;
     case JO_SMALL32: {                                   /* kind 0 push r16, 1 pop r16, 2 push imm16; the rest: jh_small32 */
         int k = (int) (j->imm & 255), r = (int) ((j->imm >> 8) & 15);
+        int w = g_j32 ? 4 : 8;                           /* stack pointer width */
         fl_flush(j->lvb);
+        if (k == 5) {                                    /* 64-bit pop fs / gs: r bytes are read (a bad stack faults) and dropped */
+            g_ld(0, RSP, 8, 1); m_ld(r == 2 ? 2 : 8, 0, 0, 1, 0, 0); a_addi(0, 0, 0, (u32)(r == 2 ? 2 : 8), 0); g_st(0, RSP, 8, 1); break;
+        }
         if (k > 2) { j_hc(j, (void*) jh_small32, j->imm); break; }
         if (k == 1) {
-            g_ld(0, RSP, 4, 0); m_ld(2, 0, 0, 1, 0, 0); a_addi(0, 0, 0, 2, 0); a_movw(0, 0); g_st(0, RSP, 4, 0); g_st(1, r, 2, 0);
+            g_ld(0, RSP, w, 1); m_ld(2, 0, 0, 1, 0, 0); a_addi(0, 0, 0, 2, 0); if (w == 4) a_movw(0, 0); g_st(0, RSP, w, 1); g_st(1, r, 2, 0);
         } else {
             if (k == 0) g_ld(1, r, 4, 0); else a_movi(1, j->imm >> 16);
-            g_ld(0, RSP, 4, 0); a_addi(1, 0, 0, 2, 0); a_movw(0, 0); m_st(2, 1, 0, 0); g_st(0, RSP, 4, 0);
+            g_ld(0, RSP, w, 1); a_addi(1, 0, 0, 2, 0); if (w == 4) a_movw(0, 0); m_st(2, 1, 0, 0); g_st(0, RSP, w, 1);
         }
         break; }
+    case JO_P16: {                                       /* push (t = 0) / pop (t = 1) r/m16 with 0x66: a 2-byte slot */
+        int w = g_j32 ? 4 : 8;
+        fl_flush(j->lvb);
+        if (!j->t) {
+            if (j->at == OT_REG) g_ld(1, j->ar, 4, 0); else { j_ea(j, &rb, &off); m_ld(2, 0, 0, 1, rb, off); }
+            g_ld(0, RSP, w, 1); a_addi(1, 0, 0, 2, 0); if (w == 4) a_movw(0, 0); m_st(2, 1, 0, 0); g_st(0, RSP, w, 1);
+        } else {                                         /* rsp moves only after both accesses */
+            g_ld(0, RSP, w, 1); m_ld(2, 0, 0, 2, 0, 0);
+            if (j->at == OT_MEM) { j_ea(j, &rb, &off); m_st(2, 2, rb, off); }
+            g_ld(0, RSP, w, 1); a_addi(0, 0, 0, 2, 0); if (w == 4) a_movw(0, 0); g_st(0, RSP, w, 1);
+            if (j->at == OT_REG) g_st(2, j->ar, 2, 0);   /* pop sp: the loaded value wins */
+        }
+        break; }
+    case JO_ARPL:
+        fl_flush(1); fl.nz = 0;
+        if (j->at == OT_MEM) { j_ea(j, &rb, &off); if (off >= 0) a_addi(0, 2, rb, (u32) off, 0); else a_addi(1, 2, rb, (u32) -off, 0); } else a_movi(2, 0);
+        a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU);
+        a_movi(1, (u64) j->ar | (u64) j->br << 4 | (u64)(j->at == OT_MEM) << 8);
+        j_callraw((void*) jh_arpl); j_pin_fill(); break;
     case JO_PUSHA: fl_flush(j->lvb); j_hc(j, j->t ? (void*) jh_popa : (void*) jh_pusha, j->sz); break;
     case JO_PUSHF:
         fl_flush(1);

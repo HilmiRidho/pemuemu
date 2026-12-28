@@ -173,13 +173,8 @@ static int step32_only(CPU*c, I*in, u8 op, int opsz) {
         u8 al = (u8) c->r[RAX]; setr(c, RAX, 2, 0, (u16)((al / b) << 8 | (al % b))); szp(c, al % b, 1); return 1; }
     case 0xD5: { u8 b = *in->ip++; u16 ax = (u16) c->r[RAX]; u8 r = (u8)((ax & 0xff) + (ax >> 8) * b);   /* aad */
         setr(c, RAX, 2, 0, r); szp(c, r, 1); return 1; }
-    case 0x60: {                                              /* pusha */
-        u64 sp0 = c->r[RSP];
-        for (int r = 0; r < 8; r++) push_n(c, r == RSP ? sp0 : c->r[r], n);
-        return 1; }
-    case 0x61:                                                /* popa: the saved esp is skipped */
-        for (int r = 7; r >= 0; r--) { u64 v = pop_n(c, n); if (r != RSP) setr(c, r, n, 0, v); }
-        return 1;
+    case 0x60: do_pusha(c, n); return 1;                      /* pusha */
+    case 0x61: do_popa(c, n); return 1;                       /* popa */
     case 0x62: {                                              /* bound r16|32, m16&16 | m32&32: #BR (SIGSEGV) when the register is outside [lower, upper] */
         M m; modrm(c, in, &m, 0); if (!m.ismem) return 2;
         s64 idx = sx(getr(c, m.reg, n, 0), n), lo = sx(mrd(m.ea, n), n), hi = sx(mrd((u32)(m.ea + (u32) n), n), n);
