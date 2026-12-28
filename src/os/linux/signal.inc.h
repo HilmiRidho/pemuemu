@@ -134,6 +134,9 @@ static void fault_detail(siginfo_t *si, u64 pc) {
 static void hsegv(int s, siginfo_t*si, void*u) {
     /* sent by a process (si_code <= 0), not raised by the CPU: a PID namespace init that left it at SIG_DFL never gets it (sig_task_ignored) */
     if (si && si->si_code <= 0 && gsa[s].handler == 0 && pns_am_init()) return;
+    /* Sent with a handler: an ordinary signal, delivered between two instructions like the others (hsig).  Taken as a fault it would leave a system call by
+     * siglongjmp, and one that arrives while deliver_sig writes the frame of the one before would pass for a frame that cannot be written: process killed. */
+    if (si && si->si_code <= 0 && gsa[s].handler > 1) { hsig(s, si, u); return; }
 #ifdef HAVE_JIT
     if (g_jit_on) jit_fault(u, g_cur);                                     /* fault inside translated code: recover the guest rip */
 #else

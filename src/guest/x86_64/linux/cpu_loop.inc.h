@@ -3,7 +3,13 @@
 #include "sysnames.inc.h"
 static void linux_exception(CPU *c, int excp) {
     switch (excp) {
-    case EXCP_DE: host_raise(SIGFPE); break;
+    case EXCP_DE:                                      /* #DE is a fault of this instruction: it must not go through a sent signal, which hsegv delivers later */
+        if (gsa[SIGFPE].handler > 1) {
+            memset(&pinfo[SIGFPE], 0, sizeof pinfo[SIGFPE]);
+            pinfo[SIGFPE].si_signo = SIGFPE; pinfo[SIGFPE].si_code = 1 /* FPE_INTDIV */; pinfo[SIGFPE].si_addr = (void*) c->rip;
+            g_fault = SIGFPE; g_faddr = c->rip; g_fwrite = 0; siglongjmp(g_jb, 1);      /* out of the instruction (and of translated code), as from hsegv */
+        }
+        host_raise(SIGFPE); break;
     case EXCP_BP: {                                    /* int3 / int1: CHECK() and __builtin_trap() of Chromium, V8 and others end here */
         unsigned long long blocked = 0;
         host_syscall_e(HOP_rt_sigprocmask, SIG_BLOCK, NULL, &blocked, 8);
