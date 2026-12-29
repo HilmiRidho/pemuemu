@@ -432,6 +432,12 @@ static long double x_arith(CPU*c, int k, long double a, long double b) {
         return s;
     }
     r = s; int pcb = x_pcbits(c);
+    if (k == 0 && !(c->fcw & X_UE) && s != 0 && fabsl(s) < 0x1p-16382L && isfinite(a) && isfinite(b)) {
+        /* unmasked UE of an addition (a denormal or zero operand keeps it off the fast path): the sum, rounded to the precision control, exponent + 24576 */
+        int ix, rr; long double sa = x_rdir(rc, s, e, 24576, pcb, &ix, &rr, 0);
+        c->fsw = (u16)((c->fsw & ~X_C1) | (rr ? X_C1 : 0)); x_exc(c, fl | X_UE | (ix ? X_PE : 0));
+        return sa;
+    }
     if ((rc || fabsl(s) < 0x1p-16300L) && isfinite(s) && s != 0) {                 /* directed rounding, or a result near the denormal range (its grid depends on the precision control) */
         long double ee = (k == 6 && e != 0) ? (((e > 0) == (b > 0)) ? 1.0L : -1.0L) : e; int ix, rr;
         r = x_rdir(rc, s, ee, 0, pcb, &ix, &rr, 1); inex = ix; ru = rr;

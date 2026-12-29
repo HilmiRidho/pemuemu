@@ -75,6 +75,7 @@ static void jtranslate_one(u64 pc, int redo) {             /* the caller is not 
     int chk = (g_jopt & JOPT_RWX) && jit_rwx_at(pc);
 again:;
     n = 0; ip = pc;
+    int nheavy = 0;                                       /* inline x87 instructions (hundreds of words each), see JX87_MAX */
     int sb = !chk && (g_jopt & JOPT_SB), rsb = !chk && (g_jopt & JOPT_RSB);
     while (n < JMAXI) {                                   /* decoding reads guest code but touches no JIT state: a fault here is the guest's fault, and no lock is held */
         JI *j = &ji[n];
@@ -101,6 +102,7 @@ again:;
         }
         ip += j->len;
         if (jterm(j)) break;
+        if (j->op == JO_HCI && j->fx >= 7 && ++nheavy >= JX87_MAX) break;      /* the block stays within JBLOCK_MAX words */
     }
     u64 endip = ip;
     if (!chk && n && !jterm(&ji[n - 1])) ji[n - 1].dn = (u8) jflags_dead(endip, ji, n);       /* the block ends by falling through */

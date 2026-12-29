@@ -1129,7 +1129,8 @@ static void j_rdrand(u64 a) {
 }
 #ifndef PEMU_JIT_EMBED
 /* without FEAT_RNG: getrandom(&jscr[0], 8, 0) by svc from the translated code. The kernel changes x0 only; x8 (the syscall number) holds a pinned guest register, kept in x9.
- * A failed call (a seccomp filter, an old kernel) goes to jh_rdrand, which has the clock-seeded fallback of the interpreter. */
+ * A failed call (a seccomp filter, an old kernel) takes a clock-seeded mix, inline too: never a constant. cntvct_el0 can stand still between two instructions, so the
+ * previous value (jscr[0], which a failed call does not write) goes into the next one. */
 static void j_rdsys(const JI *j) {
     a_movi(0, OFF_JSCR); a_addsub(1, 0, 0, 0, RCPU, 0); a_movi(1, 8); a_movi(2, 0);
     a_mov(9, 8); a_movi(8, 278 /* __NR_getrandom, aarch64 */); E(0xD4000001u) /* svc #0 */; a_mov(8, 9);
@@ -1137,7 +1138,13 @@ static void j_rdsys(const JI *j) {
     u32 *fail = a_bcond_fwd(1);
     c_ld(0, OFF_JSCR); a_movi(11, 1); j_rdput(j->imm);
     u32 *done = a_b_fwd();
-    jpatch19(fail); j_hc(j, (void*) jh_rdrand, j->imm);
+    jpatch19(fail);
+    E(0xD53BE040u);                                                             /* mrs x0, cntvct_el0 */
+    c_ld(1, OFF_JSCR); a_addsh(1, 1, 1, 7); a_log(1, 2, 0, 0, 0, 1);            /* ^ previous * 129 */
+    a_movi(1, 0x9e3779b97f4a7c15ULL); a_addsub(1, 0, 0, 0, 0, 1); a_addsh(0, 0, RCPU, 0);       /* + a constant and the address of this thread's CPU */
+    a_logsh(2, 0, 0, 0, 1, 33); a_movi(1, 0xff51afd7ed558ccdULL); a_mul(1, 0, 0, 1);            /* the finalizer of pemu_random64() */
+    a_logsh(2, 0, 0, 0, 1, 33); a_movi(1, 0xc4ceb9fe1a85ec53ULL); a_mul(1, 0, 0, 1);
+    a_logsh(2, 0, 0, 0, 1, 33); c_st(0, OFF_JSCR); a_movi(11, 1); j_rdput(j->imm);
     jpatch26(done);
 }
 #endif
@@ -1312,8 +1319,32 @@ static void j_cmpxchg_wide(const JI *j) {
         mis = a_b_fwd();
         jpatch19(helper);
     }
-    a_mov(2, 0); a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) w16);
-    j_callraw((void*) jh_cx); j_pin_fill();
+    /* the rest (8b across a 16-byte boundary, a misaligned 16b): plain accesses, as cmpxchg_8b16b() does. x5 = address, x2:x3 = expected, x4 = new value of 8b. ZF first, then the registers */
+    a_mov(5, 0);
+    if (w16) {
+        g_ld(2, RAX, 8, 0); g_ld(3, RDX, 8, 0);
+        m_ld(8, 0, 0, 9, 5, 0); m_ld(8, 0, 0, 10, 5, 8);
+        a_log(1, 2, 0, 11, 9, 2); a_log(1, 2, 0, 12, 10, 3); a_log(1, 1, 0, 11, 11, 12);
+        u32 *ne = a_cbz_fwd(1, 11);
+        g_ld(4, RBX, 8, 0); m_st(8, 4, 5, 0); g_ld(4, RCX, 8, 0); m_st(8, 4, 5, 8);
+        u32 *eq = a_b_fwd();
+        jpatch19(ne);
+        g_st(9, RAX, 8, 0); g_st(10, RDX, 8, 0);
+        jpatch26(eq);
+    } else {
+        g_ld(2, RAX, 8, 0); g_ld(3, RDX, 8, 0); a_bfi(2, 3, 32, 32);
+        g_ld(4, RBX, 8, 0); g_ld(3, RCX, 8, 0); a_bfi(4, 3, 32, 32);
+        m_ld(8, 0, 0, 9, 5, 0);
+        a_log(1, 2, 0, 11, 9, 2);
+        u32 *ne = a_cbz_fwd(1, 11);
+        m_st(8, 4, 5, 0);
+        u32 *eq = a_b_fwd();
+        jpatch19(ne);
+        a_movw(2, 9); a_lsr(1, 3, 9, 32); g_st(2, RAX, 8, 0); g_st(3, RDX, 8, 0);
+        jpatch26(eq);
+    }
+    a_addsubi_s(1, 1, 31, 11, 0, 0); a_cset(16, 0);
+    c_ld(12, OFF_RFL); a_bfi(12, 16, 6, 1); c_st(12, OFF_RFL);
     if (mis) jpatch26(mis);
     jpatch26(done);
     fl.nz = 0;
@@ -2401,7 +2432,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         }
         fl_flush(j->lvb);
         u64 pk = (u64) j->t | (u64) j->sz2 << 8 | (u64) j->rex << 16 | (u64) j->seg << 24 | (u64) j->hoff << 32 | (u64) j->imm << 40;
-        u32 *fxs[32]; int nfx = 0, fxd = 0; u32 *fxj = NULL;
+        u32 *fxs[64]; int nfx = 0, fxd = 0; u32 *fxj = NULL;
         if (j->fx) { nfx = j->fx >= 15 ? j_x87_ext(j, fxs) : j->fx >= 11 ? j_x87_mem(j, fxs) : j->fx >= 7 ? j_x87_arith(j, fxs) : j_fx87(j, fxs); fxj = a_b_fwd(); fxd = 1; for (int q = 0; q < nfx; q++) jpatch19(fxs[q]); }     /* inline; the helper below takes the cases that are not plain */
         a_mov(0, RCPU); a_movi(1, j->ip); a_movi(2, pk);
         if (j->hq) { a_movi(3, j->ip); c_st(3, OFF_RIP); j_pin_spill(); j_callraw((void*) jh_hci); j_pin_fill(); }
@@ -3366,7 +3397,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
             if (done) jpatch26(done);
         }
         fl.nz = 0; break;
-    case JO_CX:                                          /* cmpxchg8b / cmpxchg16b: the address here, the compare and swap and ZF in jh_cx (the other flags are kept) */
+    case JO_CX:                                          /* cmpxchg8b / cmpxchg16b: inline (j_cmpxchg_wide, misaligned too); without JOPT_NAT, jh_cx. Only ZF changes */
         fl_flush(1); fl.nz = 0;
         if (g_jopt & JOPT_NAT) { j_cmpxchg_wide(j); break; }
         j_ea(j, &rb, &off);

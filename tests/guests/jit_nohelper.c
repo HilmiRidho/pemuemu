@@ -39,6 +39,15 @@ int main(void) {
         { uint8_t buf[32]; for (int q = 0; q < 32; q++) buf[q] = (uint8_t)(a + q * b); u64 o[2];
           asm volatile("lddqu %1, %%xmm0; lfence; mfence; sfence; movdqu %%xmm0, %0" : "=m"(o) : "m"(*(char(*)[16])(buf + 3)) : "xmm0", "memory"); mix(o[0]); mix(o[1]); }
     }
+    /* misaligned cmpxchg8b (inside one 16-byte block and across two), taken and not taken. (A misaligned cmpxchg16b is #GP on real hardware: not tested.) */
+    { static uint8_t buf[48] __attribute__((aligned(16)));
+      for (int off = 1; off < 24; off++) for (int eq = 0; eq < 2; eq++) {
+          for (int q = 0; q < 48; q++) buf[q] = (uint8_t)(q * 7 + off);
+          u64 old, f; __builtin_memcpy(&old, buf + off, 8); if (!eq) old ^= 1ULL << (off & 63);
+          uint32_t lo = (uint32_t) old, hi = (uint32_t)(old >> 32);
+          asm volatile("stc; lock cmpxchg8b (%3); pushfq; pop %2" : "+a"(lo), "+d"(hi), "=r"(f) : "r"(buf + off), "b"(off * 3u), "c"(eq + 9u) : "cc", "memory");
+          mix(lo); mix(hi); mix(f & FM); for (int q = 0; q < 48; q++) mix(buf[q]);
+      } }
     printf("nohelper %016llx\n", (unsigned long long) h);
     return 0;
 }

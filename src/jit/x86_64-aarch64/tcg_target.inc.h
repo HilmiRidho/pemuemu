@@ -58,6 +58,7 @@ extern void embed_clear(void);
 #define JMAP_CAP   (4u << 20)
 #define JRWX_MAX   256                  /* separate writable + executable ranges; adjacent ones are merged */
 #define JBLOCK_MAX 16384                /* words a block may need at most; the cache is flushed when less is left */
+#define JX87_MAX   24                   /* inline x87 instructions per block: fadd .. fdivr are up to about 450 words each, JMAXI of them would not fit JBLOCK_MAX */
 
 #define RCPU  28
 #define RCF   5                         /* carry-in of adc / sbb / inc / dec (j_cf_x8) */
