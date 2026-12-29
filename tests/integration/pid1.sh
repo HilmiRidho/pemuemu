@@ -12,7 +12,7 @@ echo 'int main(void) { return 0; }' > "$T/t.c"; gcc -O1 -w -static -o "$T/true" 
 export PEMU_ROOTFS_DIR="$T/roots" PEMU_TMPDIR="$T/tmp"; mkdir -p "$PEMU_TMPDIR" "$T/rf/bin" "$T/rf/usr/bin" "$T/rf/etc" "$T/rf/run" "$T/rf/mnt" "$T/rf/dev" "$T/rf/sys" "$T/rf/proc" "$T/rf/tmp"
 cp "$T/g" "$T/rf/bin/g"; echo pid1 > "$T/rf/etc/hostname"; cp "$T/true" "$T/rf/usr/bin/true"; chmod 0755 "$T/rf/bin/g" "$T/rf/usr/bin/true"
 tar -C "$T/rf" --owner=0 --group=0 --numeric-owner -cf "$T/rf.tar" . && "$B/pemu" install p1 "$T/rf.tar" --size 32 > "$T/inst.out" 2>&1 || { echo "pid1: cannot make the image rootfs"; cat "$T/inst.out"; exit 1; }
-PEMU_FAKE_CGROUP=1 timeout 60 "$B/pemu" login p1 -- /bin/g > "$T/out" 2>&1
+PEMU_FAKE_CGROUP=1 timeout 90 "$B/pemu" login p1 -- /bin/g > "$T/out" 2>&1
 grep -v ': ok$' "$T/out" > "$T/bad"
-if [ -s "$T/bad" ] || [ "$(grep -c ': ok$' "$T/out")" -lt 19 ]; then echo "pid1: FAILED"; sed 's/^/    /' "$T/out"; exit 1; fi
+if [ -s "$T/bad" ] || [ "$(grep -c ': ok$' "$T/out")" -lt 49 ]; then echo "pid1: FAILED"; sed 's/^/    /' "$T/out"; exit 1; fi
 echo "pid1: ok"

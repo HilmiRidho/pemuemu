@@ -113,6 +113,7 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
      * default action, when the child lets go of it below. */
     sigset_t unk_old; int unk = 0;
     if (pns_unkill) { sigset_t m; sigemptyset(&m); for (int sg = 1; sg <= 64; sg++) if (pns_unkill >> (sg - 1) & 1) sigaddset(&m, sg); unk = sigprocmask(SIG_BLOCK, &m, &unk_old) == 0; }
+    char cgp[PATH_MAX]; cg_fork_prepare(cgfd, cgp, sizeof cgp);       /* the cgroup of the child (proot/cgtask.inc.h) */
     long pid = host_fork(); int fe = errno;
     if (unk && pid != 0) sigprocmask(SIG_SETMASK, &unk_old, NULL);              /* the parent (or the failed fork) takes its own mask back at once */
 #ifdef HAVE_JIT
@@ -125,6 +126,7 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
     long vpid = pid ? pns_fork_parent(&pf, pid) : 0;
     if (pid == 0) {
         pns_fork_child(&pf);
+        cg_fork_done(host_getpid(), cgp);
         if (unk) sigprocmask(SIG_SETMASK, &unk_old, NULL);                      /* SIG_DFL is back: what arrived meanwhile is delivered now */
         pcap_pub();                                                             /* the child is a new thread id with the sets of the forking thread */
         if (flags & (1ULL << 35)) core_sct.nnp = 1;                             /* CLONE_NNP (clone3): the child starts with no_new_privs */
@@ -148,6 +150,7 @@ static long clone_common(CPU*c, int isclone, u64 flags, u64 stack, u64 ptid, u64
             long ce = cg_into_attach(cgfd, pid);
             if (ce < 0) { host_kill((pid_t) pid, SIGKILL); host_waitpid((pid_t) pid, NULL, 0); return ce; }
         }
+        cg_fork_done(pid, cgp);
         if (pidfd) {
 #ifdef HOP_pidfd_open
             long fd = hs(HOP_pidfd_open, pid, 0, 0, 0, 0, 0);

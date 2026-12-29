@@ -109,6 +109,7 @@ static int core_opt(int argc, char **argv, int *a) {
         if (*a + 1 >= argc || strlen(argv[*a + 1]) >= sizeof cg_dir) return -1;
         snprintf(cg_dir, sizeof cg_dir, "%s", argv[++*a]); cg_on = 1; return 1;
     }
+    if (!strcmp(o, "--cgroup-armed")) { cg_armed = 1; return 1; }  /* hidden: an inherited fd may write to the tree */
     if (!strcmp(o, "--reexec")) { core_reexec = 1; return 1; }
     if (!strcmp(o, "--top")) { core_wait = 1; return 1; }
     if (!strcmp(o, "--pid-ns")) { core_pidns = 1; return 1; }

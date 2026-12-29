@@ -49,6 +49,8 @@ static long core_open_raw(long dfd, const char *p, long hf, long mode, unsigned 
     if (r < 0) return r;
     if (r == 1) return hs(HOP_openat, dfd, (long) p, hf, mode, 0, 0);
     if (fuse_dev_path(gc) && !(hf & O_CREAT)) return fuse_open_dev(hf);                  /* /dev/fuse: a FUSE server of the guest (fuse.inc.h) */
+    if (cg_on && (hf & (O_WRONLY | O_RDWR)) && !(hf & (O_EXCL | O_PATH | O_DIRECTORY))) { long ce = cg_open(host, hf); if (ce != LONG_MIN) return ce; }      /* cgroupfs.inc.h */
+    if (cg_on && !(hf & (O_WRONLY | O_RDWR | O_PATH | O_DIRECTORY))) { long ce = cg_refresh(host); if (ce < 0) return ce; }
     if (fuse_on(host)) { long fe = fuse_touch(host); if (fe < 0) return fe; }             /* FUSE mount: fill the directory / fetch the file before the host opens it */
     static int force = -1; if (force < 0) { const char *e = getenv("PEMU_FAKE_PROC"); force = e && *e == '1'; }
     long f;

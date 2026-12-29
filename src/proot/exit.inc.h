@@ -81,6 +81,7 @@ static void ph_cleanup(void) {
 }
 /* called just before the first guest process leaves with exit_group */
 static void exit_hook(void) {
+    cg_task_exit();                                                 /* leaves its cgroup (cgtask.inc.h) */
     sysv_exit();                                                    /* System V attachments of this process go (shm.inc.h) */
     wm_exit();                                                      /* what this process stored through a writable shared map of an image file reaches the image (image_wmap.inc.h) */
     lk_exit();                                                      /* image rootfs: this process's locks go now, not when it stops waiting below (image_lock.inc.h) */

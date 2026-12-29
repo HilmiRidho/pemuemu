@@ -207,6 +207,13 @@ static int pns_proc(const char *g, char *b, size_t sz) { return pns_proc_view ? 
 static int sq_proc(const char *g, char *b, size_t sz);     /* loopdev.inc.h: /proc/filesystems; -1 = not it */
 static int cg_on;                                          /* cgroupfs.inc.h: the guest has a cgroup2 of its own, its root is cg_dir */
 static char cg_dir[PATH_MAX];
+static int cg_armed;                                       /* an attribute file of it is open for writing here: writes are looked at (inherited by fork and, as --cgroup-armed, by execve) */
+static long cg_refresh(const char *host);                  /* cgtask.inc.h: before a read-open */
+static void cg_fork_prepare(int cgfd, char *path, size_t sz);
+static void cg_fork_done(long pid, const char *path);
+static void cg_task_exit(void);
+static void cg_task_reaped(long pid);
+static long cg_open(const char *host, long hf);            /* cgroupfs.inc.h: LONG_MIN = not an attribute file */
 static int cg_proc(const char *g, char *b, size_t sz);     /* cgroupfs.inc.h: /proc/<pid>/cgroup; -1 = not it */
 static int kuts_proc(const char *g, char *b, size_t sz);   /* kernel_release.inc.h: version / osrelease / hostname ... from the -k values; -1 = not one of them */
 static int fakeproc(const char *g, char *b, size_t sz) {

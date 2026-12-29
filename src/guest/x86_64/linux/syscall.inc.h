@@ -77,6 +77,7 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     if (fuse_nsrv && fuse_sys(n, a0, a1, a2, res)) return 1;          /* the server of a FUSE mount reading its requests / writing replies (fuse.inc.h) */
     if (img_on && img_sys(n, a0, a1, a2, a3, a4, a5, res)) return 1;   /* image rootfs: paths the image serves and image fds (image_syscalls.inc.h); 0 = the host code below */
     if (pns_mfd_sys(n, a0, a1, res)) return 1;                          /* memfd_create under a memfd_noexec scope */
+    if (cg_write_sys(n, a0, a1, a2, res)) return 1;                     /* a write to an attribute file of the guest's cgroup2 (cgroupfs.inc.h) */
     if (pns_nlp_sys(n, a0, a1, a2, res)) return 1;                      /* a write to /proc/sys/kernel/ns_last_pid (os/linux/pidns.inc.h) */
     if (img_on && fsz_cur != FSZ_INF && fsz_host(n, a0, a1, a2, a3, a5, res)) return 1;   /* RLIMIT_FSIZE for host files (binds): image fds were answered above */
     switch (n) {                                       /* hostname / domainname with -k */

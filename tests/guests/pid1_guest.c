@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
+#include <time.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -18,7 +20,10 @@
 #include <unistd.h>
 static void ok(const char *n, int c, int e) { if (c) printf("%s: ok\n", n); else printf("%s: FAIL (errno %d)\n", n, e); }
 static int has(const char *file, const char *needle) { FILE *f = fopen(file, "r"); char l[512]; int r = 0; if (!f) return 0; while (fgets(l, sizeof l, f)) if (strstr(l, needle)) r = 1; fclose(f); return r; }
-int main(void) {
+/* 0 or the errno of open + write */
+static int put(const char *p, const char *v) { int fd = open(p, O_WRONLY | O_TRUNC), e = 0; if (fd < 0) return errno; if (write(fd, v, strlen(v)) != (ssize_t) strlen(v)) e = errno; close(fd); return e; }
+int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "w")) return write(1, "7\n", 2) != 2;
     char p[64], b[16]; struct statfs sf; struct stat st;
     int o = open("/etc/hostname", O_PATH | O_CLOEXEC); snprintf(p, sizeof p, "/proc/self/fd/%d", o);
     int f = open(p, O_RDONLY | O_CLOEXEC); ok("reopen an O_PATH fd through /proc/self/fd, and read it", f >= 0 && read(f, b, sizeof b) >= 0, errno);
@@ -57,6 +62,57 @@ int main(void) {
         close(cg); close(rf);
     }
     mkdir("/sys/fs/cgroup/init.scope/c", 0755); errno = 0; ok("rmdir of a cgroup with a child is EBUSY", rmdir("/sys/fs/cgroup/init.scope") < 0 && errno == EBUSY, errno);
+    { int r = open("/sys/fs/cgroup/cgroup.procs", O_WRONLY); if (write(r, "0\n", 2) != 2) perror("back to the root"); close(r); }
     ok("rmdir the child, then the cgroup", rmdir("/sys/fs/cgroup/init.scope/c") == 0 && rmdir("/sys/fs/cgroup/init.scope") == 0, errno);
+    {   /* the ->write of the attribute files (kernel/cgroup/cgroup.c) */
+        #define CG "/sys/fs/cgroup/t"
+        mkdir(CG, 0755); mkdir(CG "/c", 0755);
+        ok("the pressure files", access(CG "/memory.pressure", F_OK) == 0 && access(CG "/irq.pressure", F_OK) == 0 && has(CG "/cgroup.pressure", "1"), errno);
+        ok("max.depth takes a number", put(CG "/cgroup.max.depth", " 0x1\n") == 0 && has(CG "/cgroup.max.depth", "1"), errno);
+        ok("max.depth: junk is EINVAL, negative is ERANGE", put(CG "/cgroup.max.depth", "x") == EINVAL && put(CG "/cgroup.max.depth", "-1") == ERANGE, errno);
+        errno = 0; ok("mkdir below max.depth is EAGAIN", mkdir(CG "/c/d", 0755) < 0 && errno == EAGAIN, errno);
+        ok("subtree_control: ENOENT, EINVAL, disable is a no-op", put(CG "/cgroup.subtree_control", "+memory") == ENOENT && put(CG "/cgroup.subtree_control", "+nope") == EINVAL && put(CG "/cgroup.subtree_control", "-memory -cpu") == 0, errno);
+        ok("freeze reaches the child", put(CG "/cgroup.freeze", "1") == 0 && has(CG "/cgroup.events", "frozen 1") && has(CG "/c/cgroup.events", "frozen 1") && has(CG "/c/cgroup.freeze", "0"), errno);
+        ok("thaw", put(CG "/cgroup.freeze", "0") == 0 && has(CG "/c/cgroup.events", "frozen 0"), errno);
+        ok("freeze 2 and kill 0 are ERANGE, kill 1 is taken", put(CG "/cgroup.freeze", "2") == ERANGE && put(CG "/cgroup.kill", "0") == ERANGE && put(CG "/cgroup.kill", "1") == 0, errno);
+        ok("a read-only file does not open for writing", put(CG "/cgroup.events", "1") == EACCES, errno);
+        ok("cgroup.pressure hides and shows the pressure files", put(CG "/cgroup.pressure", "0") == 0 && access(CG "/io.pressure", F_OK) != 0 && put(CG "/cgroup.pressure", "1") == 0 && access(CG "/io.pressure", F_OK) == 0, errno);
+        int pf = open(CG "/memory.pressure", O_RDWR | O_CLOEXEC), pe = epoll_create1(0); struct epoll_event pv = { EPOLLPRI, { 0 } };
+        ok("a pressure trigger can be written and polled", pf >= 0 && write(pf, "some 200000 2000000", 20) == 20 && epoll_ctl(pe, EPOLL_CTL_ADD, pf, &pv) == 0, errno);
+        close(pf); close(pe);
+        int fd = open(CG "/cgroup.max.descendants", O_WRONLY), ws = -1; pid_t k = fork();
+        if (k == 0) { char *av[] = { "g", "w", NULL }, *env[] = { NULL }; dup2(fd, 1); close(fd); execve("/bin/g", av, env); _exit(99); }
+        waitpid(k, &ws, 0); close(fd);
+        ok("a write through an fd inherited across execve", WIFEXITED(ws) && WEXITSTATUS(ws) == 0 && has(CG "/cgroup.max.descendants", "7"), errno);
+        ok("remove them", rmdir(CG "/c") == 0 && rmdir(CG) == 0, errno);
+    }
+    {   /* processes: membership, the freezer, cgroup.kill, CPU time, threaded subtrees */
+        #define M "/sys/fs/cgroup/m"
+        mkdir(M, 0755); mkdir(M "/a", 0755);
+        int in = inotify_init1(IN_NONBLOCK); inotify_add_watch(in, M "/cgroup.events", IN_MODIFY);
+        pid_t k = fork(); if (k == 0) { for (;;) pause(); }
+        char n[32], path[64], st[64]; snprintf(n, sizeof n, "%d\n", (int) k); snprintf(path, sizeof path, "/proc/%d/cgroup", (int) k); snprintf(st, sizeof st, "/proc/%d/stat", (int) k);
+        ok("move a child", put(M "/a/cgroup.procs", n) == 0 && has(M "/a/cgroup.procs", n) && has(path, "0::/m/a"), errno);
+        char ib[512]; ok("the parent is populated and its watcher hears it", has(M "/cgroup.events", "populated 1") && read(in, ib, sizeof ib) > 0, errno);
+        errno = 0; ok("rmdir of a populated cgroup is EBUSY", rmdir(M "/a") < 0 && errno == EBUSY, errno);
+        ok("cgroup.procs: no such process is ESRCH, junk is EINVAL", put(M "/cgroup.procs", "999999999") == ESRCH && put(M "/cgroup.procs", "x") == EINVAL, errno);
+        int ws = 0;
+        ok("freeze stops the process", put(M "/cgroup.freeze", "1") == 0 && waitpid(k, &ws, WUNTRACED) == k && WIFSTOPPED(ws), errno);
+        ok("thaw continues it", put(M "/cgroup.freeze", "0") == 0 && waitpid(k, &ws, WCONTINUED) == k && WIFCONTINUED(ws), errno);
+        pid_t g = fork(); if (g == 0) { put(M "/a/cgroup.procs", "0"); if (fork() == 0) for (;;) pause(); for (;;) pause(); }
+        usleep(300000);
+        ok("cgroup.kill kills the subtree", put(M "/cgroup.kill", "1") == 0 && waitpid(k, &ws, 0) == k && WIFSIGNALED(ws) && WTERMSIG(ws) == SIGKILL && waitpid(g, &ws, 0) == g && WIFSIGNALED(ws), errno);
+        ok("then it is empty", has(M "/cgroup.events", "populated 0") && !has(M "/a/cgroup.procs", "\n"), errno);
+        k = fork(); if (k == 0) { put(M "/a/cgroup.procs", "0"); volatile unsigned long x = 0; time_t t = time(NULL); while (time(NULL) - t < 2) x++; _exit(0); }
+        waitpid(k, &ws, 0);
+        ok("cpu.stat counts what an exited process used", !has(M "/cpu.stat", "usage_usec 0\n"), errno);
+        mkdir(M "/a/t", 0755);
+        ok("threaded: type and the thread root", put(M "/a/t/cgroup.type", "threaded") == 0 && has(M "/a/t/cgroup.type", "threaded") && has(M "/a/cgroup.type", "domain threaded"), errno);
+        mkdir(M "/a/t/u", 0755);
+        ok("a child of a threaded cgroup is domain invalid", has(M "/a/t/u/cgroup.type", "domain invalid") && put(M "/a/t/u/cgroup.procs", "0") == EOPNOTSUPP, errno);
+        ok("cgroup.kill of a threaded cgroup is EOPNOTSUPP", put(M "/a/t/cgroup.kill", "1") == EOPNOTSUPP, errno);
+        ok("move a process and then one thread", put(M "/a/cgroup.procs", "0") == 0 && put(M "/a/t/cgroup.threads", "0") == 0 && has("/proc/thread-self/cgroup", "0::/m/a/t"), errno);
+        ok("back to the root and remove", put("/sys/fs/cgroup/cgroup.procs", "0") == 0 && rmdir(M "/a/t/u") == 0 && rmdir(M "/a/t") == 0 && rmdir(M "/a") == 0 && rmdir(M) == 0, errno);
+    }
     return 0;
 }

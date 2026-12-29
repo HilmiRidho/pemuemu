@@ -339,6 +339,7 @@ static long pns_wait4(CPU*c, int*noset) {
     c->r[RDI] = a0; c->r[RSI] = a1;
     if (r > 0) {
         long v = r;
+        if (WIFEXITED(st) || WIFSIGNALED(st)) cg_task_reaped(r);
         if (pns_exists()) {
             v = pns_h2v((int) r);
             if (WIFEXITED(st) || WIFSIGNALED(st)) pns_reaped((int) r, &st);
@@ -361,6 +362,7 @@ static long pns_waitid(CPU*c, int*noset) {
     c->r[RSI] = a1; c->r[RDX] = a2;
     if (r == 0 && a2) {
         int code, hpid; memcpy(&code, info + 8, 4); memcpy(&hpid, info + 16, 4);
+        if (hpid > 0 && code >= 1 && code <= 3 && !(opt & 0x01000000 /*WNOWAIT*/)) cg_task_reaped(hpid);
         if (hpid > 0 && pns_exists()) {
             pns_siginfo(info);
             if (code >= 1 && code <= 3 && !(opt & 0x01000000 /*WNOWAIT*/)) pns_reaped(hpid, NULL);
