@@ -28,6 +28,7 @@
 # sysx87 (tests/guests/jit_sysx87.c): fxsave / xsave with denormal, pseudo-denormal, unnormal, pseudo NaN values, syscall (rcx, r11, flags, signals around it), cpuid.
 # mdbt (tests/guests/jit_mdbt.c): mul / imul / div / idiv r/m8|16 (with #DE) and lock bts / btr / btc in every size, aligned and not.
 # pcmpstr / pcmpstrvex (tests/guests/jit_pcmpstr.c): pcmpistri / pcmpistrm / pcmpestri / pcmpestrm for every imm8 (256 values), implicit and explicit lengths (positive, negative, INT_MIN, 64-bit with REX.W), register and memory operands; pcmpstrvex is the VEX build (needs an AVX host).
+# x87load (tests/guests/jit_x87load.c): fld m32 / m64 / m80 and fstp m80 of zeros, infinities, NaNs, denormals and unnormals, also on a full stack.
 # Each guest is run natively, under the interpreter (-nojit) and under the AArch64 JIT, whose generated code is executed by the interpreter of tests/oracle/aarch64/ (-DPEMU_JIT_EMBED,
 # see tests/oracle/aarch64/embed_hook.inc.h). Interpreter and JIT must agree on every line; the native run only on the lines without a leading '~' (flags that the SDM calls undefined).
 # x86_64 host with gcc and a static libc.  usage: tests/integration/jit_embed.sh [BUILD_DIR]
@@ -43,7 +44,7 @@ $CC -O2 -w -DPEMU_UNIT_TEST_LIBC -DPEMU_JIT_EMBED -c src/pemu.c -o "$T/x64.o"
 $CC -o "$T/core_embed" "$T/x64.o" "$T/a64.o" -lm -lpthread
 rc=0
 export PEMU_X87_LEAN=1          # the bit-level x87 paths on (an aarch64 host runs them by default, an x86_64 host has them off): the x87 guest must give the FPU's results through them
-for g in xsave avx avx2 sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87 x87move x87arith x87ext x87misc x87special mdbt pcmpstr pcmpstrvex shiftx ssen ssen2 cmps mmxn ssex vssen vex2 fpn avxgm nohelper native2 native3 easy medium sysx87; do
+for g in xsave avx avx2 sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmul pfp pin inplace hc hci ro shuf seg fcw mxcsr jrcxz fwait bmi crypto sha x87 x87move x87arith x87ext x87misc x87special x87load mdbt pcmpstr pcmpstrvex shiftx ssen ssen2 cmps mmxn ssex vssen vex2 fpn avxgm nohelper native2 native3 easy medium sysx87; do
     case $g in sysx87) f=tests/guests/jit_sysx87.c; fl=-mno-red-zone ;; medium) f=tests/guests/jit_medium.c; fl="-no-pie -mno-red-zone -mavx" ;; easy) f=tests/guests/jit_easy.c; fl="-no-pie -mno-red-zone" ;; native3) f=tests/guests/jit_native3.c; fl="-mavx -mxsavec -mxsaveopt -mno-red-zone" ;; native2) f=tests/guests/jit_native2.c; fl="-msse4.2 -mmovbe -mfsgsbase -mno-red-zone" ;; nohelper) f=tests/guests/jit_nohelper.c; fl="-mcx16 -msse3" ;; xsave) f=tests/guests/jit_xsave.c; fl=-mavx ;; avx) f=tests/guests/jit_avx.c; fl=-mavx2 ;; avx2) f=tests/guests/jit_avx2.c; fl="-mavx2 -mfma" ;; mmxcvt) f=tests/guests/mmx_cvt.c; fl= ;; sse4_*|vec|pmul|pfp|shuf|ssen2|cmps) f=tests/guests/jit_$g.c; fl=-msse4.2 ;; hci) f=tests/guests/jit_$g.c; fl="-msse4.2" ;; ro|seg|bmi) f=tests/guests/jit_$g.c; fl=-mno-red-zone ;; shiftx) f=tests/guests/jit_shiftx.c; fl="-mno-red-zone -DFULL" ;; crypto) f=tests/guests/jit_$g.c; fl="-maes -mpclmul -msse4.2" ;; pcmpstr) f=tests/guests/jit_pcmpstr.c; fl="-msse4.2 -mno-red-zone" ;; pcmpstrvex) f=tests/guests/jit_pcmpstr.c; fl="-mavx -DVEX -mno-red-zone" ;; sha) f=tests/guests/jit_$g.c; fl="-msha -msse4.2" ;; fpn) f=tests/guests/jit_$g.c; fl=-mavx ;; avxgm) f=tests/guests/jit_avxgm.c; fl="-mavx2 -mf16c" ;; *) f=tests/guests/jit_$g.c; fl= ;; esac
     if [ $g = native2 ] && ! { grep -qw fsgsbase /proc/cpuinfo && grep -qw movbe /proc/cpuinfo; }; then echo "jit_embed native2: host lacks fsgsbase / movbe, skipping"; continue; fi
     if [ $g = native3 ] && ! { grep -qw avx /proc/cpuinfo && grep -qw xsavec /proc/cpuinfo && grep -qw xsaveopt /proc/cpuinfo; }; then echo "jit_embed native3: host lacks avx / xsavec / xsaveopt, skipping"; continue; fi
@@ -98,6 +99,13 @@ for g in xsave avx avx2 sse4_reg sse4_mem alu muldiv ext cvt mmxcvt fuse vec pmu
         if diff -u "$T/native-$g" "$T/$v-$g.def" > "$T/diff"; then echo "jit_embed $g ($v = native): ok"; else cat "$T/diff"; echo "jit_embed $g ($v = native): FAILED"; rc=1; fi
     done
 done
+# crc32 on a host without FEAT_CRC32 (PEMU_JIT_NOCRC): the table loop must give the same results, without the helper (class 1 = 0F 38, opcodes f0 / f1)
+if [ -f "$T/g_fpn" ]; then
+    PEMU_JIT_NOCRC=1 PEMU_JIT_STATS=1 timeout 300 "$T/core_embed" "$T/g_fpn" > "$T/jit-nocrc" 2> "$T/stats-nocrc" || true
+    if ! diff -q "$T/jit-fpn" "$T/jit-nocrc" > /dev/null; then echo "jit_embed fpn without FEAT_CRC32: FAILED, output differs"; rc=1
+    elif grep 'run through a C helper' "$T/stats-nocrc" | grep -qE 'c1 f[01]\]'; then echo "jit_embed fpn without FEAT_CRC32: FAILED, crc32 still runs through the helper"; rc=1
+    else echo "jit_embed fpn without FEAT_CRC32 (table loop): ok"; fi
+fi
 if [ -f "$T/g_xsave" ]; then       # xsave / xrstor (ld.so's symbol lookup) must not fall back to the interpreter
     mkdir -p "$T/hx"; HOME="$T/hx" timeout 60 "$T/core_embed" "$T/g_xsave" > /dev/null 2>&1 || true
     if grep -qE 'jit-fallback.*: (41 )?0f ae (24|2c|34|6c)' "$T/hx/.pemu/pemu.log" 2>/dev/null; then echo "jit_embed: xsave / xrstor still fall back: FAILED"; rc=1

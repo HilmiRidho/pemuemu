@@ -110,6 +110,7 @@ typedef struct {
     u8 m32;                                           /* 1 = this process runs i386 code (interpreter only) */
     u32 tls32[3];                                     /* bases of the GDT TLS entries 12..14 (set_thread_area) */
     V yh[16] __attribute__((aligned(16)));            /* AVX: upper 128 bits of ymm0-15 (avx.inc.h); legacy SSE and the JIT never touch them */
+    const u32 *jcrct;                                 /* JIT: CRC-32C table for hosts without FEAT_CRC32, NULL until the first block runs */
 } CPU;
 
 static CPU cpu;

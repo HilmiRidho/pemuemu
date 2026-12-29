@@ -288,6 +288,7 @@ static void jit_dispatch(CPU *c) {
         }
         t->ic[icidx(pc)].pc = pc; t->ic[icidx(pc)].code = code;
         if (__builtin_expect(!c->jcpt, 0)) jh_cpt_build(c);   /* j_cpuid()'s table */
+        if (__builtin_expect(!c->jcrct, 0)) jh_crc_build(c);  /* j_crc32c_sw()'s table */
         jit_enter(c, code);
         jreg_leave(t);
         if (c->patch == 3 && !__atomic_load_n(PENDP(), __ATOMIC_RELAXED)) continue;      /* syscall now; with a pending signal the run loop handles that first */
@@ -476,7 +477,7 @@ static int jit_init(void) {
         jpin_map[8 + i] = (g_jopt & JOPT_PIN16) && !g_j32 ? (s8) jpin_ext[i] : -1;     /* i386 has no r8..r15: nothing to save around a helper call or at a block exit */
     }
 #ifdef PEMU_JIT_EMBED
-    g_jcrc = !!(g_jopt & JOPT_FPN);
+    g_jcrc = (g_jopt & JOPT_FPN) && !getenv("PEMU_JIT_NOCRC");  /* PEMU_JIT_NOCRC: test the table loop of a host without FEAT_CRC32 */
     g_jrng = 0;                                                   /* the interpreter of tests/oracle/aarch64/ has no RNDR */
     g_jacq = !(g_jopt & JOPT_ACQ) ? 0 : getenv("PEMU_JIT_LDAPR") ? 2 : 1;      /* the interpreter of tests/oracle/aarch64/ executes ldar/stlr, and ldapr (PEMU_EMBED only) */
     g_jrcpc = !!(g_jopt & JOPT_RCPC);                             /* the interpreter of tests/oracle/aarch64/ executes ldapur/stlur (and aborts on a misaligned one) */

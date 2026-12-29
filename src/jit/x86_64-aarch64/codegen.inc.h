@@ -140,6 +140,11 @@ static void jh_rdrand(CPU *c, u64 a) {
 enum { LZ_CFX = 64, LZ_ZFX };
 /* cpuid / rdtsc / xgetbv / rdtscp (k = JI.t) and the string instructions (a = kind | size << 4 | rep << 8 | repne << 9): the helper works on the CPU struct */
 static u32 g_jcpt[33][4];                                  /* j_cpuid()'s table; the values are fixed for the life of the process */
+static u32 g_jcrct[256];                            /* CRC-32C (reflected 0x82F63B78) byte table for hosts without FEAT_CRC32 */
+static void jh_crc_build(CPU *c) {                  /* like jh_cpt_build(): the values are fixed, a second thread writes the same ones */
+    for (u32 i = 0; i < 256; i++) { u32 v = i; for (int k = 0; k < 8; k++) v = (v >> 1) ^ (0x82F63B78u & (0u - (v & 1))); g_jcrct[i] = v; }
+    c->jcrct = g_jcrct;
+}
 static void jh_cpt_build(CPU *c) {
     u64 a = c->r[RAX], b = c->r[RBX], cx = c->r[RCX], d = c->r[RDX];
     for (int i = 0; i < 32; i++) {
@@ -237,9 +242,9 @@ static void jh_hci(CPU *c, u64 ip, u64 pk) {
         break; }
     }
 }
-/* x87 register forms that only move values around (JI.fx, see jfx_kind): the same state changes as x87m() makes, without a call. Scratch: x0-x4, x12, x16, x17; no host flag is written.
- * Whatever is not plain (an unmasked exception pending: #MF; an empty source: stack underflow; a destination that is not empty: stack overflow) branches to the caller's helper call
- * before anything was changed, so the helper sees the state it would have seen without this path. Returns the number of forward branches in sl[]. The state is
+/* x87 register forms that only move values around (JI.fx, see jfx_kind): the same state changes as x87m() makes, without a call. Scratch: x0-x5, x12, x16, x17; no host flag is written.
+ * A stack fault (empty source: underflow; destination not empty: overflow) is answered inline with the flags and the real indefinite of x87m(). Only a pending unmasked exception
+ * (#MF) branches to the caller's helper call, before anything was changed. Returns the number of forward branches in sl[]. The state is
  * fsw (C1 is cleared as the first step of every x87 instruction), top, ftw (bit n set = st[n] holds a value), st[] (16 bytes each: copied, never interpreted, so
  * the format of long double does not matter here). fst / fstp st(i) leave the tag of st(i) as it is, like x87m(). */
 static int j_fx87(const JI *j, u32 **sl) {
@@ -249,39 +254,58 @@ static int j_fx87(const JI *j, u32 **sl) {
     a_andmask(1, 1, 6); sl[n++] = a_cbz_fwd(1, 1);       /* cbnz: an unmasked exception is pending */
     a_ldst_u(2, 1, 2, RCPU, OFF_TOP); a_ldst_u(0, 1, 3, RCPU, OFF_FTW);                  /* w2 = top, w3 = ftw */
     a_movi(1, OFF_ST); a_addsub(1, 0, 0, 1, RCPU, 1);    /* x1 = &st[0] */
-    if (k == 1 || k == 3 || k == 4) {                    /* pushes: st[nt] must be empty (nt = top - 1) */
-        a_addi(1, 16, 2, 1, 0); a_andmask(16, 16, 3);                                    /* x16 = nt */
-        a_shv(0, 1, 17, 3, 16); a_andmask(17, 17, 1); sl[n++] = a_cbz_fwd(1, 17);       /* bit nt of ftw set: overflow */
-    }
+    if (!a_logimm(0, 0, 0, 0, 0xfffffdffu)) jpers_bad = 1;                                /* w5 = fsw & ~C1: what the instruction raises is added, then it is stored */
+    a_mov(5, 0);
     if (k == 1 || k == 2) { a_addi(0, 4, 2, (u32) i, 0); a_andmask(4, 4, 3); }          /* x4 = p = (top + i) & 7 */
-    if (k == 1) { a_shv(0, 1, 17, 3, 4); a_andmask(17, 17, 1); sl[n++] = a_cbz_fwd(0, 17); }     /* st[p] is empty: underflow */
-    if (k == 5 || k == 6) { a_shv(0, 1, 17, 3, 2); a_andmask(17, 17, 1); sl[n++] = a_cbz_fwd(0, 17); }   /* st[top] is empty: underflow */
-    /* committed: nothing below can leave the fast path */
-    if (!a_logimm(0, 0, 0, 0, 0xfffffdffu)) jpers_bad = 1;                                /* fsw &= ~C1 */
-    a_ldst_u(1, 0, 0, RCPU, OFF_FSW);
-    if (k == 2 && i) {                                                                   /* fxch: swap the two 16-byte values */
+    if (k == 2 && i) {                                                                   /* fxch: swap the two 16-byte values (x87m looks at no tag) */
         a_addsh(16, 1, 2, 4); a_addsh(17, 1, 4, 4);
         a_ldp(0, 1, 16, 0); a_ldp(2, 3, 17, 0); a_stp(2, 3, 16, 0); a_stp(0, 1, 17, 0);
     }
-    if (k == 1) { a_addsh(17, 1, 4, 4); a_addsh(12, 1, 16, 4); a_ldp(0, 4, 17, 0); a_stp(0, 4, 12, 0); }       /* st[nt] = st[p] */
-    if (k == 3 || k == 4) {                                                              /* st[nt] = a constant (fld1, fldl2t, fldl2e, fldpi, fldlg2, fldln2, fldz: the values of x87m), bytes taken from this host's long double */
+    /* the masked response to a stack fault is the real indefinite, as the two words of a long double of this host */
+    const u64 ind0 = X87_NATIVE ? 0xC000000000000000ULL : 0, ind1 = X87_NATIVE ? 0xffffULL : 0xffff800000000000ULL;
+    if (k == 1 || k == 3 || k == 4) {                    /* pushes into st[nt], nt = top - 1 */
+        a_addi(1, 16, 2, 1, 0); a_andmask(16, 16, 3);                                    /* x16 = nt */
+        a_addsh(12, 1, 16, 4);
+        a_shv(0, 1, 17, 3, 16); a_andmask(17, 17, 1); u32 *full = a_cbz_fwd(1, 17);     /* bit nt of ftw set: overflow */
+        u32 *empty = NULL;
+        if (k == 1) {
+            a_shv(0, 1, 17, 3, 4); a_andmask(17, 17, 1); empty = a_cbz_fwd(0, 17);      /* st[p] is empty: underflow */
+            a_addsh(17, 1, 4, 4); a_ldp(0, 4, 17, 0);
+        } else {                                                                         /* a constant (fld1, fldl2t, fldl2e, fldpi, fldlg2, fldln2, fldz: the values of x87m), bytes taken from this host's long double */
         static const long double kc[7] = { 1.0L, 3.321928094887362347870319429489390175864831393L, 1.442695040888963407359924681001892137L, 3.141592653589793238462643383279502884L,
                                            0.301029995663981195213738894724493026768189881L, 0.693147180559945309417232121458176568L, 0.0L };
         union { long double v; u64 q[2]; } u; memset(&u, 0, sizeof u); u.v = kc[i];
-        a_addsh(12, 1, 16, 4); a_movi(0, u.q[0]); a_movi(4, u.q[1]); a_stp(0, 4, 12, 0);
+            a_movi(0, u.q[0]); a_movi(4, u.q[1]);
+        }
+        u32 *ok = a_b_fwd(), *under = NULL;
+        if (empty) {
+            jpatch19(empty);
+            a_movi(17, X_IE | X_SF); a_log(0, 1, 0, 5, 5, 17); a_movi(0, ind0); a_movi(4, ind1);
+            under = a_b_fwd();
+        }
+        jpatch19(full);                                                                  /* overflow: C1 = 1, also when the source is empty too */
+        a_movi(17, X_IE | X_SF | X_C1); a_log(0, 1, 0, 5, 5, 17); a_movi(0, ind0); a_movi(4, ind1);
+        jpatch26(ok); if (under) jpatch26(under);
+        a_stp(0, 4, 12, 0);
+        a_movi(17, 1); a_shv(0, 0, 17, 17, 16); a_log(0, 1, 0, 3, 3, 17);               /* orr w3, w3, w17: tag of st[nt] set, top = nt */
+        a_ldst_u(0, 0, 3, RCPU, OFF_FTW); a_ldst_u(2, 0, 16, RCPU, OFF_TOP);
     }
-    if (k == 5 || k == 6) {
-        if (i) { a_addi(0, 4, 2, (u32) i, 0); a_andmask(4, 4, 3); a_addsh(16, 1, 2, 4); a_addsh(17, 1, 4, 4); a_ldp(0, 4, 16, 0); a_stp(0, 4, 17, 0); }   /* st[(top + i) & 7] = st[top] */
+    if (k == 5 || k == 6) {                              /* st[(top + i) & 7] = st[top] */
+        a_addi(0, 4, 2, (u32) i, 0); a_andmask(4, 4, 3); a_addsh(17, 1, 4, 4);
+        a_shv(0, 1, 16, 3, 2); a_andmask(16, 16, 1); u32 *empty = a_cbz_fwd(0, 16);     /* st[top] is empty: underflow */
+        a_addsh(16, 1, 2, 4); a_ldp(0, 4, 16, 0);
+        u32 *ok = a_b_fwd();
+        jpatch19(empty);
+        a_movi(16, X_IE | X_SF); a_log(0, 1, 0, 5, 5, 16); a_movi(0, ind0); a_movi(4, ind1);
+        jpatch26(ok);
+        a_stp(0, 4, 17, 0);
         if (k == 6) {                                                                    /* pop: tag of st[top] cleared, top + 1 */
             a_movi(17, 1); a_shv(0, 0, 17, 17, 2); a_log(0, 0, 1, 3, 3, 17);            /* bic w3, w3, w17 */
             a_ldst_u(0, 0, 3, RCPU, OFF_FTW);
             a_addi(0, 2, 2, 1, 0); a_andmask(2, 2, 3); a_ldst_u(2, 0, 2, RCPU, OFF_TOP);
         }
     }
-    if (k == 1 || k == 3 || k == 4) {                                                    /* push: tag of st[nt] set, top = nt */
-        a_movi(17, 1); a_shv(0, 0, 17, 17, 16); a_log(0, 1, 0, 3, 3, 17);               /* orr w3, w3, w17 */
-        a_ldst_u(0, 0, 3, RCPU, OFF_FTW); a_ldst_u(2, 0, 16, RCPU, OFF_TOP);
-    }
+    a_ldst_u(1, 0, 5, RCPU, OFF_FSW);
     return n;
 }
 static void j_cc_helper(int cc);
@@ -2027,6 +2051,18 @@ static void jg_vssen(const JI *j) {
     }
     if (!L) vx_hz(d);
 }
+/* w0 = crc, x1 = the source (sz bytes, zero-extended): w0 = the new crc, one table step per byte. x1-x4 are clobbered; no host flag is written, so the lazy
+ * flag operands (x9-x11) and the host flags stay. */
+static void j_crc32c_sw(int sz) {
+    c_ld(2, (u32) offsetof(CPU, jcrct));
+    for (int b = 0; b < sz; b++) {
+        a_log(0, 2, 0, 3, 0, 1); a_andmask(3, 3, 8);     /* x3 = (crc ^ byte) & 0xff */
+        a_ldst_ro(2, 1, 4, 2, 3, 1);                     /* ldr w4, [x2, x3, lsl #2] */
+        a_logsh(2, 0, 4, 0, 1, 8);                       /* eor x0, x4, x0, lsr #8 */
+        if (b + 1 < sz) a_lsr(1, 1, 1, 8);
+    }
+}
+
 static void jg_ssen(const JI *j) {
     int rb, off, k = j->t, sz = j->sz;
     fl_flush(j->lvb);                                        /* a memory access or the shift count compare */
@@ -2064,7 +2100,8 @@ static void jg_ssen(const JI *j) {
         if (j->bt == OT_MEM) j_ea(j, &rb, &off); else rb = off = 0;
         j_opld(1, j, 1, sz, rb, off);
         g_ld(0, j->ar, 4, j->rex);
-        E((sz == 8 ? 0x9AC05C00u : 0x1AC05000u | (u32)(sz == 1 ? 0 : sz == 2 ? 1 : 2) << 10) | 1u << 16 | 0u << 5 | 0u);
+        if (g_jcrc) E((sz == 8 ? 0x9AC05C00u : 0x1AC05000u | (u32)(sz == 1 ? 0 : sz == 2 ? 1 : 2) << 10) | 1u << 16 | 0u << 5 | 0u);
+        else j_crc32c_sw(sz);
         g_st(0, j->ar, 4, j->rex); return;
     }
     if (k == SN_ROUND && sz >= 2) {                          /* roundss / roundsd: element 0 only, the rest of the destination stays */

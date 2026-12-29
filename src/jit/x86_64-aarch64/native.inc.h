@@ -266,6 +266,41 @@ static void j_x87_fmem(int dbl, u32 **sl) {
     x_lsr(3, 2, fb + eb); a_logsh(1, 3, 16, 3, 0, 15);     /* x3 = sign << 15 | exponent */
     x_lsl(2, 2, 63 - fb); if (!a_logimm(1, 1, 2, 2, 1ULL << 63)) jpers_bad = 1;
 }
+/* FLD m32 / m64, every value: x2 = the operand -> x2 = significand, x3 = sign << 15 | exponent, w5 = the exception it raises (DE: denormal, IE: signaling NaN, which is
+ * loaded quieted), as x_from_f() / x_from_d(). The arithmetic keeps j_x87_fmem(): it needs a normal number. */
+static void j_x87_fld_fmem(int dbl, u32 **sl) {
+    int fb = dbl ? 52 : 23, eb = dbl ? 11 : 8, bias = dbl ? 1023 : 127;
+    a_movi(5, 0);
+    a_bfm(1, 0, 16, 2, fb, fb + eb - 1);                   /* ubfx x16, x2, #fraction bits, #exponent bits */
+    a_addi(1, 16, 16, 1, 0); a_movi(4, (1u << eb) - 3); a_addsub(1, 1, 1, 31, 16, 4); u32 *special = a_bcond_fwd(8);      /* b.hi: exponent all zeros or all ones */
+    j_x87_fmem(dbl, sl);                                   /* normal (its own range test cannot fail here) */
+    u32 *normal = a_b_fwd();
+    jpatch19(special);
+    a_addi(0, 16, 16, 1, 0);                               /* biased exponent: 0 or all ones */
+    x_lsr(3, 2, fb + eb); x_lsl(3, 3, 15);                 /* x3 = the sign */
+    x_lsl(17, 2, 64 - fb);                                 /* x17 = the fraction, left aligned */
+    u32 *ones = a_cbz_fwd(1, 16);
+    u32 *den = a_cbz_fwd(1, 17);
+    a_movi(2, 0);                                          /* zero */
+    u32 *zero = a_b_fwd();
+    jpatch19(den);                                         /* 0.f * 2^(1 - bias): normalized, exponent 16383 - bias - clz */
+    a_clz(1, 4, 17); a_shv(1, 0, 2, 17, 4);
+    a_movi(16, 16383 - bias); a_addsub(1, 1, 0, 16, 16, 4); a_log(1, 1, 0, 3, 3, 16);
+    a_movi(5, X_DE);
+    u32 *denormal = a_b_fwd();
+    jpatch19(ones);
+    a_movi(16, 0x7fff); a_log(1, 1, 0, 3, 3, 16);
+    x_lsr(2, 17, 1); if (!a_logimm(1, 1, 2, 2, 1ULL << 63)) jpers_bad = 1;
+    u32 *inf = a_cbz_fwd(0, 17);
+    x_lsr(16, 17, 63); u32 *quiet = a_cbz_fwd(1, 16);
+    a_movi(5, X_IE);
+    jpatch19(quiet);
+    if (!a_logimm(1, 1, 2, 2, 1ULL << 62)) jpers_bad = 1;
+    jpatch19(inf);
+    jpatch26(zero); jpatch26(denormal); jpatch26(normal);
+}
+/* (m, se) = the real indefinite, the response to a masked stack fault */
+static void j_x87_indef(int m, int se) { a_movi(m, 0xC000000000000000ULL); a_movi(se, 0xffff); }
 /* the value x11 = significand, x9 = sign << 15 | exponent -> the st slot of x17 */
 static void j_x87_put(void) {
     if (!X87_NATIVE) {
@@ -274,8 +309,10 @@ static void j_x87_put(void) {
         a_stp(10, 12, 17, 0);
     } else a_stp(11, 9, 17, 0);
 }
-/* FLD m32 / m64 / m80 (JI.fx 11 / 12 / 13) and FSTP m80 (14).  Plain cases only, like the arithmetic: a normal number, no pending exception, room on the stack (fld) or a value
- * in st(0) (fstp).  The guest memory access comes before any change of the x87 state, so a fault leaves it as it was. */
+/* FLD m32 / m64 / m80 (JI.fx 11 / 12 / 13) and FSTP m80 (14).  Every value and the stack fault (overflow / underflow) inline, with the flags x87m() sets (it completes
+ * these whatever the mask says). Left to the helper: a pending unmasked exception (#MF) and the m80 encodings without a defined value (pseudo-denormal, unnormal, pseudo
+ * infinity / NaN).  The guest memory access comes before any change of the x87 state, so a fault leaves it as it was. */
+static void j_x87_unpack_any(int m, int se, u32 **sl);
 static int j_x87_mem(const JI *j, u32 **sl) {
     n_sl = 0;
     int k = j->fx, rb, off;
@@ -284,24 +321,42 @@ static int j_x87_mem(const JI *j, u32 **sl) {
     j_ea(j, &rb, &off);
     a_addi(off < 0, 5, rb, (u32)(off < 0 ? -off : off), 0);                                  /* x5 = the address */
     if (k == 14) {
-        j_x87_slot(0, sl); j_x87_unpack(2, 3, sl);
+        j_x87_slot(0, NULL);
+        a_ldst_u(0, 1, 4, RCPU, OFF_FTW); a_shv(0, 1, 4, 4, 16); a_andmask(4, 4, 1);
+        u32 *empty = a_cbz_fwd(0, 4);
+        j_x87_unpack_any(2, 3, sl);
+        a_movi(4, 0);
+        u32 *have = a_b_fwd();
+        jpatch19(empty);
+        j_x87_indef(2, 3); a_movi(4, X_IE | X_SF);
+        jpatch26(have);
         m_st(8, 2, 5, 0); m_st(2, 3, 5, 8);
     } else {
         if (k == 13) {
             m_ld(8, 0, 0, 2, 5, 0); m_ld(2, 0, 0, 3, 5, 8);
-            if (!a_logimm(1, 3, 31, 2, 1ULL << 63)) jpers_bad = 1;
-            X_BAD(a_bcond_fwd(0));                                                           /* no integer bit: zero, denormal, unnormal */
-            a_andmask(16, 3, 15); a_addi(1, 16, 16, 1, 0); a_movi(4, 0x7ffd); a_addsub(1, 1, 1, 31, 16, 4); X_BAD(a_bcond_fwd(8));     /* e == 0 or 0x7fff */
-        } else { m_ld(k == 12 ? 8 : 4, 0, 0, 2, 5, 0); j_x87_fmem(k == 12, sl); }
+            a_andmask(16, 3, 15);
+            u32 *normal = a_cbz_fwd(1, 16);
+            x_lsr(16, 2, 63); X_BAD(a_cbz_fwd(1, 16));                                       /* exponent 0 with the integer bit: pseudo-denormal */
+            u32 *tiny = a_b_fwd();
+            jpatch19(normal);
+            x_lsr(16, 2, 63); X_BAD(a_cbz_fwd(0, 16));                                       /* no integer bit: unnormal, pseudo infinity / NaN */
+            jpatch26(tiny);
+            a_movi(5, 0);
+        } else { m_ld(k == 12 ? 8 : 4, 0, 0, 2, 5, 0); j_x87_fld_fmem(k == 12, sl); }
         a_mov(11, 2); a_mov(9, 3);
         a_ldst_u(2, 1, 4, RCPU, OFF_TOP); a_addi(1, 4, 4, 1, 0); a_andmask(4, 4, 3);         /* x4 = the new top */
-        a_ldst_u(0, 1, 3, RCPU, OFF_FTW); a_shv(0, 1, 17, 3, 4); a_andmask(17, 17, 1); X_BAD(a_cbz_fwd(1, 17));     /* that register is in use: overflow */
+        a_ldst_u(0, 1, 3, RCPU, OFF_FTW); a_shv(0, 1, 17, 3, 4); a_andmask(17, 17, 1);
+        u32 *room = a_cbz_fwd(0, 17);
+        j_x87_indef(11, 9); a_movi(5, X_IE | X_SF | X_C1);                                   /* overflow: the stack fault only, no DE */
+        jpatch19(room);
         a_movi(17, OFF_ST); a_addsub(1, 0, 0, 17, RCPU, 17); a_addsh(17, 17, 4, 4);
         j_x87_put();
         a_movi(16, 1); a_shv(0, 0, 16, 16, 4); a_log(0, 1, 0, 3, 3, 16); a_ldst_u(0, 0, 3, RCPU, OFF_FTW);
         a_ldst_u(2, 0, 4, RCPU, OFF_TOP);
     }
-    if (!a_logimm(0, 0, 0, 0, 0xfffffdffu)) jpers_bad = 1;                                   /* C1 = 0 */
+    a_ldst_u(1, 1, 0, RCPU, OFF_FSW);
+    if (!a_logimm(0, 0, 0, 0, 0xfffffdffu)) jpers_bad = 1;                                   /* C1 = 0, then what this instruction raised */
+    a_log(0, 1, 0, 0, 0, k == 14 ? 4 : 5);
     a_ldst_u(1, 0, 0, RCPU, OFF_FSW);
     if (k == 14) j_x87_pop();
     return n_sl;
@@ -640,7 +695,23 @@ static void j_x87_unpack_z(int m, int se, u32 **sl) {
     else { if (!a_logimm(1, 3, 31, m, 1ULL << 63)) jpers_bad = 1; X_BAD(a_bcond_fwd(0)); }
     jpatch26(done);
 }
-/* m32 / m64 in x2 -> (m, se); a zero is allowed, a denormal, infinity or NaN leaves */
+/* j_x87_unpack_z() for FSTP m80, which raises nothing for any value: denormals, infinity and NaN pass too */
+static void j_x87_unpack_any(int m, int se, u32 **sl) {
+    a_ldp(m, se, 17, 0);
+    if (!X87_NATIVE) {
+        if (!a_logimm(1, 3, 31, m, (1ULL << 49) - 1)) jpers_bad = 1;
+        X_BAD(a_bcond_fwd(1));
+        x_extr(m, se, m, 49); x_lsr(se, se, 48);
+    } else a_andmask(se, se, 16);
+    a_andmask(16, se, 15);
+    u32 *normal = a_cbz_fwd(1, 16);
+    if (X87_NATIVE) { x_lsr(16, m, 63); X_BAD(a_cbz_fwd(1, 16)); }      /* pseudo-denormal (a quad has no integer bit: it reads 0 here) */
+    u32 *done = a_b_fwd();
+    jpatch19(normal);
+    if (!X87_NATIVE) { if (!a_logimm(1, 1, m, m, 1ULL << 63)) jpers_bad = 1; }
+    else { x_lsr(16, m, 63); X_BAD(a_cbz_fwd(0, 16)); }
+    jpatch26(done);
+}
 static void j_x87_fmem_z(int dbl, int m, int se, u32 **sl) {
     int fb = dbl ? 52 : 23, eb = dbl ? 11 : 8;
     x_lsl(16, 2, 64 - fb - eb);                                /* everything but the sign */

@@ -591,7 +591,7 @@ static const u8 *jdec_ssen(JI *j, const u8 *op0, int p66, int pf3, int pf2, int 
     const int fpn = !!(g_jopt & JOPT_FPN);
     if (fpn && map == 1 && o == 0x5B && p66 != pf3 && !pf2) { k = SN_CVT2DQ; sz = pf3; }                 /* cvtps2dq (66) / cvttps2dq (F3): sz = truncate */
     else if (fpn && map == 1 && o == 0xE6 && p66 != pf2 && !pf3) { k = SN_PD2DQ; sz = p66; }             /* cvttpd2dq (66) / cvtpd2dq (F2) */
-    else if (g_jcrc && map == 2 && pf2 && !pf3 && (o == 0xF0 || o == 0xF1)) { k = SN_CRC32; sz = o == 0xF0 ? 1 : w ? 8 : p66 ? 2 : 4; }
+    else if ((g_jopt & JOPT_FPN) && map == 2 && pf2 && !pf3 && (o == 0xF0 || o == 0xF1)) { k = SN_CRC32; sz = o == 0xF0 ? 1 : w ? 8 : p66 ? 2 : 4; }
     else if (fpn && map == 3 && only66 && o >= 0x08 && o <= 0x0B) { k = SN_ROUND; sz = o - 0x08; nimm = 1; }
     else if (fpn && map == 3 && only66 && (o == 0x40 || o == 0x41)) { k = SN_DPP; sz = o - 0x40; nimm = 1; }
     else if (map == 1 && o == 0x50 && !pf2 && !pf3) { k = SN_MOVMSK; sz = p66; greg = 1; }                 /* movmskps / movmskpd */
