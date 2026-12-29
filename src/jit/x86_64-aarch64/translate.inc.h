@@ -30,7 +30,7 @@ static int jflags_dead(u64 ip, const JI *ji, int n) {
         if (t.fr) return 0;
         if (t.fw) return 1;
         if (t.op == JO_JMP) { ip = t.target; continue; }
-        if (jop_ends(t.op) || t.op == JO_FBT) return 0;
+        if (jop_ends(t.op) || t.op == JO_FBT || t.op == JO_SYSCALL) return 0;
         ip += t.len;
     }
     return 0;
@@ -255,6 +255,10 @@ static void jit_dispatch(CPU *c) {
     for (;;) {
         if (__builtin_expect(__atomic_load_n(&g_jflush_req, __ATOMIC_ACQUIRE), 0)) jit_flush_req();
         u64 pc = c->rip;
+        if (c->patch == 3) {                                  /* a block ended at syscall: outside the cache, so a blocking call never holds up a flush */
+            c->patch = 0;
+            c->rip = pc + 2; c->r[RCX] = c->rip; c->r[11] = RF(c); g_os->syscall(c); return;
+        }
         if (c->patch == 2) {                                  /* a block found its guest bytes changed (self-modifying code): translate it again */
             c->patch = 0;
             jtranslate_one(pc, 1);
@@ -283,8 +287,10 @@ static void jit_dispatch(CPU *c) {
             j_sync_icache(site, site + 1); c->patch = 0; jst_chain++;
         }
         t->ic[icidx(pc)].pc = pc; t->ic[icidx(pc)].code = code;
+        if (__builtin_expect(!c->jcpt, 0)) jh_cpt_build(c);   /* j_cpuid()'s table */
         jit_enter(c, code);
         jreg_leave(t);
+        if (c->patch == 3 && !__atomic_load_n(PENDP(), __ATOMIC_RELAXED)) continue;      /* syscall now; with a pending signal the run loop handles that first */
         return;
     }
 }

@@ -116,7 +116,7 @@ static void jh_popf(CPU *c, u64 n) {
 /* i386 segment registers and iret. The ones that can raise #GP (a bad selector, a bad return cs) return 1 WITHOUT having changed anything: the translated code then leaves
  * through the dispatcher, which runs the very instruction in the interpreter and raises the fault from a clean guest state (the signal frame must not be built in the middle of a block). */
 static void jh_cx(CPU *c, u64 w, u64 ea) { cmpxchg_8b16b(c, ea, (int) w); }            /* cmpxchg8b (w = 0) / cmpxchg16b (w = 1) at ea, same code as the interpreter */
-static void jh_xsave(CPU *c, u64 t, u64 ea) {           /* xsave family with the x87 component requested: the interpreter's code (80-bit conversion) */
+static void jh_xsave(CPU *c, u64 t, u64 ea) {           /* xsave family with the x87 component, only with JOPT_NAT off */
     u64 m = (c->r[RDX] << 32) | (u32) c->r[RAX];
     if (t == 0) fx_save(c, (u8*) ea); else if (t == 1) fx_restore(c, (const u8*) ea);
     else if (t == 5) xrstor_do(c, (const u8*) ea, m); else xsave_do(c, (u8*) ea, m, t == 7);
@@ -153,7 +153,6 @@ static void jh_cpt_build(CPU *c) {
 }
 static void jh_sysi(CPU *c, u64 k) {
     if (k == 0) {
-        if (!c->jcpt) jh_cpt_build(c);
         u32 leaf = (u32) c->r[RAX]; cpuid(c);
         if (c->m32 && leaf == 0x80000001u) { c->r[RDX] &= ~(u64)((1u << 11) | (1u << 29)); c->r[RCX] &= ~1ULL; }      /* an i386 process sees no syscall / long mode (as the interpreter) */
     }
@@ -523,17 +522,17 @@ static void j_hc(const JI *j, void *fn, u64 arg) {
 }
 
 /* xsave / xsaveopt / xsavec / xrstor. Without the x87 bit in eax (ld.so's lazy binding) the SSE and AVX components are copied inline, as xsave_do / xrstor_do do
- * with them; with it, jh_xsave. x0 = address, x1 = eax, x2..x4 scratch. */
-static int j_xsave_x87(int rs, u32 **sl);
+ * with them; with it, j_xsave_x87() first. x0 = address, x1 = eax, x2..x4 scratch. */
+static void j_xsave_x87(int rs);
 static void j_xadd0(u32 n) { a_addi(0, 0, 0, n, 0); }
 static void j_xsave(const JI *j) {
     int rb = 0, off = 0, rs = j->t == 5;
     j_ea(j, &rb, &off);
     if (off >= 0) a_addi(0, 0, rb, (u32) off, 0); else a_addi(1, 0, rb, (u32) -off, 0);
     g_ld(1, RAX, 4, 0);
-    u32 *bad[4]; int nbad = 0;
+    u32 *helper = NULL;
     a_bfm(1, 0, 2, 1, 0, 0); u32 *nox87 = a_cbz_fwd(0, 2);
-    if (g_jopt & JOPT_NAT) nbad = j_xsave_x87(rs, bad); else bad[nbad++] = a_cbz_fwd(0, 31);
+    if (g_jopt & JOPT_NAT) j_xsave_x87(rs); else helper = a_cbz_fwd(0, 31);
     jpatch19(nox87);
     if (!rs) {
         a_bfm(1, 0, 2, 1, 1, 1); u32 *nosse = a_cbz_fwd(0, 2);
@@ -572,11 +571,13 @@ static void j_xsave(const JI *j) {
             jpatch26(done); jpatch19(skip);
         }
     }
-    u32 *end = a_b_fwd();
-    for (int i = 0; i < nbad; i++) jpatch19(bad[i]);
-    a_mov(2, 0); a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t);
-    j_callraw((void*) jh_xsave); j_pin_fill();
-    jpatch26(end);
+    if (helper) {                                          /* JOPT_NAT off: the x87 component through the interpreter's code */
+        u32 *end = a_b_fwd();
+        jpatch19(helper);
+        a_mov(2, 0); a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t);
+        j_callraw((void*) jh_xsave); j_pin_fill();
+        jpatch26(end);
+    }
 }
 
 /* the linear source address of movs / cmps / lods: x1, or x5 = x1 + the fs / gs base (i386: the sum wraps at 2^32) */
@@ -2507,7 +2508,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         a_movi(1, j->imm); a_addsub(w == 8, 1, 0, 0, 0, 1); g_st(0, RSP, w, 1);
         break; }
     case JO_SYSI: fl_flush(j->lvb);
-        if ((g_jopt & JOPT_NAT) && j->t == 0) { fl_flush(1); j_cpuid(j); fl.nz = 0; break; }
+        if ((g_jopt & JOPT_NAT) && j->t == 0) { fl_flush(1); j_cpuid(); fl.nz = 0; break; }
         if ((g_jopt & JOPT_NAT) && (j->t == 1 || j->t == 3)) {       /* rdtsc / rdtscp: tsc_now() inline */
             E(0xD53BE040u);                                          /* mrs x0, cntvct_el0 */
             a_movi(1, tsc_mult()); a_mulh(0, 2, 0, 1); a_mul(1, 0, 0, 1); a_extr(1, 0, 2, 0, 32);
@@ -2533,6 +2534,11 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         else if (g_jopt & JOPT_NAT) j_scan(j);
         else j_hc(j, (void*) jh_str, (u64) j->t | (u64) j->sz << 4 | (u64) j->sz2 << 8 | (u64) j->seg << 10);
         break;
+    case JO_SYSCALL:                                     /* ends the block. rip stays on the instruction until jit_dispatch() makes the call: if a signal is pending it is
+                                                          * delivered first and the syscall runs again from here */
+        fl_flush(1);
+        a_movi(0, j->ip); c_st(0, OFF_RIP);
+        a_movi(0, 3); c_st(0, OFF_PATCH); a_b(jepi); return 1;
     case JO_FBT:                                         /* not translated, ends the block: the dispatcher interprets it (outside the cache, so a blocking system call never holds up a flush) */
         fl_flush(1); a_movi(0, j->ip); c_st(0, OFF_RIP); a_movi(0, 1); c_st(0, OFF_PATCH); a_b(jepi); return 1;
     case JO_MOV: {

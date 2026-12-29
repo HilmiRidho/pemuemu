@@ -2,7 +2,7 @@
 /* ------------------------------------------------------------ decoder (static, no guest state) */
 enum { OT_NONE, OT_REG, OT_MEM, OT_IMM };
 enum { JO_FB, JO_FBT, JO_NOP, JO_MOV, JO_MOVX, JO_LEA, JO_PUSH, JO_POP, JO_ALU, JO_NOT, JO_NEG, JO_SHIFT, JO_IMUL,
-       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_MOVFS, JO_MOVTS, JO_PUSHSR, JO_POPSR, JO_CX, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_VX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_FLAGOP, JO_PUSHA, JO_SMALL32, JO_JRCXZ, JO_IRET, JO_SSEN, JO_CRY, JO_PCS, JO_ADX, JO_FSGS, JO_CLFL, JO_XLAT, JO_ENTER, JO_XSAVE, JO_P16, JO_ARPL, JO_BCD, JO_RDR };
+       JO_SETCC, JO_CMOV, JO_CWDE, JO_CDQ, JO_LEAVE, JO_XLD, JO_XST, JO_XLOG, JO_XMOVDLD, JO_XMOVDST, JO_XVEC, JO_PFARITH, JO_PMOVMSKB, JO_XSHI, JO_FMOV, JO_FARITH, JO_CVTSI2F, JO_FCVTF, JO_FCMP, JO_DIV, JO_XDUP, JO_BSF, JO_MUL1, JO_BSWAP, JO_XSHN, JO_XSHUF, JO_XSHUFP, JO_PCVT, JO_MMSHUF, JO_XCHG, JO_XCHGA, JO_CMPXCHG, JO_XADD, JO_XMOVQ, JO_BT, JO_XRR, JO_DF, JO_XLH, JO_POPCNT, JO_PSHUFB, JO_XPALIGN, JO_PTEST, JO_XABS, JO_PMOVX, JO_CVTTF2SI, JO_SYSI, JO_STR, JO_SHD, JO_MD, JO_HCI, JO_PUSHF, JO_POPF, JO_LDD, JO_MOVFS, JO_MOVTS, JO_PUSHSR, JO_POPSR, JO_CX, JO_FCW, JO_FWAIT, JO_MOVBE, JO_VEX, JO_VX, JO_JMP, JO_JCC, JO_CALL, JO_RET, JO_JMPI, JO_CALLI, JO_FLAGOP, JO_PUSHA, JO_SMALL32, JO_JRCXZ, JO_IRET, JO_SSEN, JO_CRY, JO_PCS, JO_ADX, JO_FSGS, JO_CLFL, JO_XLAT, JO_ENTER, JO_XSAVE, JO_P16, JO_ARPL, JO_BCD, JO_RDR, JO_SYSCALL };
 enum { SN_PMADDWD, SN_PMADDUBSW, SN_PSADBW, SN_PMULH, SN_PMULHRSW, SN_PMULDQ, SN_PACKSS, SN_PHADD, SN_PHADDSW, SN_PSIGN, SN_SHIFT, SN_DUP, SN_PSHUFW,
        SN_BLEND, SN_BLENDV, SN_PMINMAX, SN_CVTDQ2PD, SN_PINSR, SN_PEXTR, SN_CVT2DQ, SN_PD2DQ, SN_ROUND, SN_DPP, SN_CRC32, SN_MOVMSK, SN_CMPP, SN_HFP, SN_INSERTPS, SN_UNPCK, SN_PACKUS, SN_ABS, SN_CVTPS2PD, SN_CVTPD2PS, SN_MOVDQQ,
        SN_RCP, SN_PHMINPOS, SN_MPSADBW, SN_CVTPI2F, SN_CVTF2PI, SN_PMOVMSKBM, SN_PSHUFBM, SN_PALIGNRM, SN_MOVNTQ, SN_MASKMOV,
@@ -37,7 +37,7 @@ static inline s16 rd16s(const u8*p) { s16 v; memcpy(&v, p, 2); return v; }
 static inline int jop_ends(int op) { return (op >= JO_JMP && op <= JO_CALLI) || op == JO_JRCXZ || op == JO_IRET; }
 static inline int jterm(const JI*j) {
     if ((j->op == JO_JCC || j->op == JO_CALL || j->op == JO_CALLI) && j->cnt) return 0;
-    return jop_ends(j->op) || j->op == JO_FBT;
+    return jop_ends(j->op) || j->op == JO_FBT || j->op == JO_SYSCALL;
 }
 
 static __thread s64 jd_adj;                                    /* guest address minus buffer address of the bytes being decoded (0 when they are read in place) */
@@ -166,7 +166,7 @@ static const u8 *jfb_end(const u8 *p, int p66, int rexw, int *neutral, int *term
 }
 
 /* Instructions that are meant to leave the translated code: system call, halt, the undefined-opcode traps, breakpoint, port I/O, cli/sti, iret.
- * The dispatcher runs them outside the cache (JO_FBT): a blocking system call must not hold up a cache flush and the exception / signal frames
+ * The dispatcher runs them outside the cache (JO_FBT; 64-bit syscall: JO_SYSCALL, translated but called the same way): a blocking system call must not hold up a cache flush and the exception / signal frames
  * are built from a clean guest state. They are not \"not translated\" in the sense of the jit-fallback log. */
 static int jfb_bydesign(const u8 *q) {
     while (*q == 0x66 || *q == 0xF3 || *q == 0xF2 || *q == 0x64 || *q == 0x65 || *q == 0x67 || *q == 0xF0 || (*q & 0xE7) == 0x26) q++;
@@ -1093,6 +1093,9 @@ static int jdecode_at(JI *j, u64 ip, const u8 *bytes) {
             if (p66 || pf3 || pf2 || !(g_jopt & JOPT_MISC)) FB();
             jmodrm(&p, j, &m, 0); if (BADM(m) || !m.ismem) FB();
             j->op = JO_MOV; j->sz = (u8) opsz; SETRM(m, 0); j->bt = OT_REG; j->br = (u8) m.reg; break;
+        case 0x05:                                           /* syscall (64-bit): the register effects in translated code, the call itself right after the block (jit_dispatch) */
+            if (g_j32 || lock || !(g_jopt & JOPT_NAT)) FB();
+            j->op = JO_SYSCALL; j->fr = 1; break;            /* r11 takes every flag */
         case 0xA2: case 0x31:                                /* cpuid, rdtsc: touch rax rbx rcx rdx only, no flags, no memory */
             if (!(g_jopt & JOPT_HC) || lock) FB();
             j->op = JO_SYSI; j->t = o2 == 0xA2 ? 0 : 1; break;

@@ -26,7 +26,7 @@
  *    x86 needs no explicit flush for self-modifying code, so a block from a page that is writable and executable at the same
  *    time (V8, Wine, Mono ...) first compares the guest bytes it was made from and is translated again when they differ. Such a
  *    block has no superblock, no return-stack-buffer entry point and no flag peeking: it is entered at its start only. Not
- *    covered: a block that rewrites its own later instructions sees the change at its next entry. Instructions that end a block and are not translated (syscall, ...) are
+ *    covered: a block that rewrites its own later instructions sees the change at its next entry. Instructions that end a block and are not translated (hlt, ...) are
  *    interpreted by the dispatcher outside the cache.
  *
  * Register use of translated code:  x28 CPU*   (the pending-event word and the inline cache of the running thread are

@@ -798,6 +798,59 @@ static void j_x87_to80(u32 **sl) {
     } else a_andmask(3, 3, 16);
     if (sl) j_x87_canon(2, 3, sl);
 }
+/* j_x87_to80() for every register value, with the rounding of ld_to80(): the st slot of x17 -> x2 = significand, x3 = sign / exponent. Scratch x10, x16. */
+static void j_x87_to80_any(void) {
+    a_ldp(2, 3, 17, 0);
+    if (X87_NATIVE) { a_andmask(3, 3, 16); return; }           /* the register already is the 80-bit format */
+    a_bfm(1, 0, 10, 2, 0, 48);                                 /* x10 = the 49 fraction bits that do not fit */
+    x_extr(2, 3, 2, 49);
+    x_lsr(16, 3, 48); a_andmask(16, 16, 15);                   /* x16 = exponent */
+    u32 *z = a_cbz_fwd(0, 16); if (!a_logimm(1, 1, 2, 2, 1ULL << 63)) jpers_bad = 1; jpatch19(z);
+    x_lsr(3, 3, 63);                                           /* x3 = sign */
+    a_movi(17, 0x7fff); x_cmp(16, 17); u32 *spec = a_bcond_fwd(0);    /* inf / NaN: truncated, not rounded */
+    if (!a_logimm(1, 0, 17, 2, 1)) jpers_bad = 1;              /* to nearest even: add (rest + 2^48 - 1 + lsb) >> 49 */
+    a_addsub(1, 0, 0, 10, 10, 17); a_movi(17, (1ULL << 48) - 1); a_addsub(1, 0, 0, 10, 10, 17);
+    x_lsr(10, 10, 49);
+    a_addsub(1, 0, 1, 2, 2, 10); u32 *nocarry = a_bcond_fwd(3);       /* adds; b.cc */
+    a_movi(2, 1ULL << 63); a_addi(0, 16, 16, 1, 0);
+    jpatch19(nocarry);
+    u32 *norm = a_cbz_fwd(1, 16); x_lsr(16, 2, 63); jpatch19(norm);   /* a denormal that rounded up to the smallest normal */
+    jpatch19(spec);
+    a_logsh(1, 3, 16, 3, 0, 15);
+}
+/* ld_from80() for every 80-bit pattern, then the store: x11 = significand, x9 = sign << 15 | exponent -> the st slot of x17. Scratch x10, x12, x16. */
+static void j_x87_put_any(void) {
+    u32 *put[5]; int np = 0;
+    a_andmask(16, 9, 15);
+    u32 *zexp = a_cbz_fwd(0, 16);
+    a_movi(10, 0x7fff); x_cmp(16, 10); u32 *fin = a_bcond_fwd(1);
+    if (X87_NATIVE) {                                          /* NaN bit for bit; infinity gets the integer bit */
+        x_lsl(10, 11, 1); put[np++] = a_cbz_fwd(1, 10); a_movi(11, 1ULL << 63);
+    }
+    put[np++] = a_b_fwd();
+    jpatch19(fin);
+    x_lsr(10, 11, 63); put[np++] = a_cbz_fwd(1, 10);           /* normal */
+    u32 *m0 = a_cbz_fwd(0, 11);                                /* unnormal zero */
+    a_clz(1, 10, 11);
+    a_addsub(1, 1, 1, 31, 16, 10); u32 *den = a_bcond_fwd(9);  /* b.ls: exponent <= shift, the result is a denormal */
+    a_shv(1, 0, 11, 11, 10); a_addsub(1, 1, 0, 9, 9, 10); put[np++] = a_b_fwd();
+    jpatch19(den);
+    a_addi(1, 16, 16, 1, 0); a_shv(1, 0, 11, 11, 16);
+    jpatch19(m0);
+    if (!a_logimm(0, 0, 9, 9, 0x8000)) jpers_bad = 1;          /* keep the sign, exponent 0 */
+    jpatch19(zexp);
+    u32 *done = NULL;
+    if (X87_NATIVE) {                                          /* pseudo-denormal: the same value with exponent 1 */
+        x_lsr(10, 11, 63); a_log(1, 1, 0, 9, 9, 10);
+    } else {                                                   /* quad has the same exponent range: the 80-bit denormal is significand << 49 */
+        x_lsl(10, 11, 49); x_lsr(12, 11, 15); a_logsh(1, 12, 12, 9, 0, 48);
+        a_stp(10, 12, 17, 0);
+        done = a_b_fwd();
+    }
+    for (int k = 0; k < np; k++) { if ((*put[k] & 0x7c000000u) == 0x14000000u) jpatch26(put[k]); else jpatch19(put[k]); }
+    j_x87_put();
+    if (done) jpatch26(done);
+}
 /* fnstenv: the 28-byte image at [x5] (fcw, status word, full tag word, zeros); w9 = ftw scratch.  validate: leave for a register that the conversion does not take */
 static void j_x87_stenv(u32 **sl) {
     a_ldst_u(0, 1, 9, RCPU, OFF_FTW); a_movi(11, 0); a_movi(4, 8);
@@ -1186,16 +1239,9 @@ static void j_x87_nzcv(void) {
 }
 #undef X_BAD
 
-/* ---- fxsave / fxrstor and the x87 component of xsave / xrstor, inline. Only canonical 80-bit values (zero, normal, inf, NaN) are converted here; a register or an
- * image holding a denormal or an unnormal leaves for jh_xsave before anything changed.  x5 = image address. x0 / x1 are preserved. */
+/* ---- fxsave / fxrstor and the x87 component of xsave / xrstor, inline, for every register value and image (j_x87_to80_any / j_x87_put_any).
+ * x5 = image address. x0 / x1 are preserved. */
 #define X_BAD(x) (sl[n_sl++] = (x))
-static void j_x87_check_regs(u32 **sl) {                       /* the eight registers, physical order */
-    a_movi(4, 8);
-    u32 *loop = jcur;
-    a_addi(1, 4, 4, 1, 0); x_movr(17, OFF_ST); a_addsh(17, 17, 4, 4);
-    j_x87_to80(sl);
-    a_cbnz_back(4, loop);
-}
 static void j_x87_save(void) {                                 /* bytes 0..23 and 32..159 */
     a_ldst_u(1, 1, 2, RCPU, OFF_FSW); a_ldst_u(1, 1, 3, RCPU, OFF_FCW); a_ldst_u(2, 1, 4, RCPU, OFF_TOP);
     a_log(0, 0, 1, 9, 2, 3); a_andmask(9, 9, 6);               /* pending unmasked: ES and B */
@@ -1206,19 +1252,14 @@ static void j_x87_save(void) {                                 /* bytes 0..23 an
     a_addi(0, 9, 5, 32, 0); a_movi(4, 8);
     u32 *loop = jcur;
     a_movi(12, 8); a_addsub(1, 1, 0, 12, 12, 4); a_ldst_u(2, 1, 11, RCPU, OFF_TOP);
-    j_x87_slotv(11, 12); j_x87_to80(NULL);
+    j_x87_slotv(11, 12); j_x87_to80_any();
     m_st(8, 2, 9, 0); m_st(8, 3, 9, 8); a_addi(0, 9, 9, 16, 0);
     a_addi(1, 4, 4, 1, 0); a_cbnz_back(4, loop);
 }
-static void j_x87_check_image(u32 **sl) {                      /* all the loads that can fault or refuse come before the first change */
+static void j_x87_touch_image(void) {                         /* all the loads that can fault come before the first change */
     a_addi(0, 9, 5, 32, 0); a_movi(4, 8);
     u32 *loop = jcur;
     m_ld(8, 0, 0, 2, 9, 0); m_ld(2, 0, 0, 3, 9, 8);
-    a_andmask(16, 3, 15); u32 *z = a_cbz_fwd(0, 16);
-    a_lsr(1, 16, 2, 63); X_BAD(a_cbz_fwd(0, 16));              /* exponent != 0 needs the integer bit */
-    u32 *ok = a_b_fwd();
-    jpatch19(z); X_BAD(a_cbz_fwd(1, 2));                       /* exponent 0: only zero */
-    jpatch26(ok);
     a_addi(0, 9, 9, 16, 0); a_addi(1, 4, 4, 1, 0); a_cbnz_back(4, loop);
 }
 static void j_x87_restore(void) {
@@ -1231,44 +1272,37 @@ static void j_x87_restore(void) {
     u32 *loop = jcur;
     m_ld(8, 0, 0, 11, 2, 0); m_ld(2, 0, 0, 9, 2, 8);
     a_movi(12, 8); a_addsub(1, 1, 0, 12, 12, 4); a_ldst_u(2, 1, 3, RCPU, OFF_TOP);
-    j_x87_slotv(3, 12); j_x87_put();
+    j_x87_slotv(3, 12); j_x87_put_any();
     a_addi(0, 2, 2, 16, 0); a_addi(1, 4, 4, 1, 0); a_cbnz_back(4, loop);
 }
 static void j_fxsave(const JI *j) {                            /* t = 0 fxsave, 1 fxrstor */
-    int rb = 0, off = 0; u32 *sl[4]; n_sl = 0;
+    int rb = 0, off = 0;
     j_ea(j, &rb, &off);
     if (off >= 0) a_addi(0, 0, rb, (u32) off, 0); else a_addi(1, 0, rb, (u32) -off, 0);
     a_mov(5, 0);
     if (j->t == 0) {
-        j_x87_check_regs(sl);
         j_x87_save();
         a_ldst_u(2, 1, 2, RCPU, (u32) offsetof(CPU, mxcsr)); a_movi(3, 0xffffULL << 32); a_log(1, 1, 0, 2, 2, 3); m_st(8, 2, 5, 24);
         a_addi(0, 4, 5, 160, 0);
         for (int i = 0; i < 16; i++) { q_ldc(0, OFF_X(i)); q_stm(0, 4, 0); a_addi(0, 4, 4, 16, 0); }
         a_movi(2, 0); for (int i = 0; i < 96; i += 8) m_st(8, 2, 4, i);
     } else {
-        j_x87_check_image(sl);
+        j_x87_touch_image();
         a_addi(0, 2, 5, 408, 0); m_ld(8, 0, 0, 3, 2, 0);       /* the last bytes read: a fault there comes before any change */
         j_x87_restore();
         m_ld(4, 0, 0, 2, 5, 24); a_ldst_u(2, 0, 2, RCPU, (u32) offsetof(CPU, mxcsr));
         a_addi(0, 4, 5, 160, 0);
         for (int i = 0; i < 16; i++) { q_ldm(0, 4, 0); q_stc(0, OFF_X(i)); a_addi(0, 4, 4, 16, 0); }
     }
-    u32 *end = a_b_fwd();
-    for (int i = 0; i < n_sl; i++) jpatch19(sl[i]);
-    a_mov(2, 0); a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t);
-    j_callraw((void*) jh_xsave); j_pin_fill();
-    jpatch26(end);
 }
-/* xsave (rs = 0) / xrstor with eax bit 0: the x87 part, x0 = address. Returns the branches to the helper. */
-static int j_xsave_x87(int rs, u32 **sl) {
-    n_sl = 0;
+/* xsave (rs = 0) / xrstor with eax bit 0: the x87 part, x0 = address. */
+static void j_xsave_x87(int rs) {
     a_mov(5, 0);
-    if (!rs) { j_x87_check_regs(sl); j_x87_save(); }
+    if (!rs) j_x87_save();
     else {
         a_addi(0, 9, 5, 512, 0); m_ld(8, 0, 0, 2, 9, 0); m_ld(8, 0, 0, 3, 9, 8);
         a_bfm(1, 0, 4, 3, 63, 63); u32 *std_ = a_cbz_fwd(0, 4); a_log(1, 0, 0, 2, 2, 3); jpatch19(std_);
-        j_x87_check_image(sl);
+        j_x87_touch_image();
         j_x87_restore();
         /* xstate_bv bit 0 clear (the x87 init state): as xrstor_do(), the registers still come from the image, then fcw = 0x37f, fsw = top = ftw = 0 */
         a_addi(0, 9, 5, 512, 0); m_ld(8, 0, 0, 2, 9, 0); m_ld(8, 0, 0, 3, 9, 8);
@@ -1278,7 +1312,6 @@ static int j_xsave_x87(int rs, u32 **sl) {
         a_ldst_u(2, 0, 31, RCPU, OFF_TOP); a_ldst_u(0, 0, 31, RCPU, OFF_FTW);
         jpatch19(live);
     }
-    return n_sl;
 }
 
 /* ---- i386 segment loads, as load_sreg32(): the null selector, the flat selectors 0x2b and (not ss) 0x23, the (fs / gs) set_thread_area entries and the LDT inline. The first LDT
@@ -1339,9 +1372,9 @@ static int j_iret_fast(int n, u32 **sl) {
     c_st(0, OFF_RIP);
     return n_sl;
 }
-/* cpuid from the table jh_sysi built with the interpreter's cpuid(): rows 0..15 basic (subleaf 0), 16..19 leaf 4, 20..22 leaf 0xD, 23..31 extended, 32 zero */
-static void j_cpuid(const JI *j) {
-    c_ld(5, (u32) offsetof(CPU, jcpt)); u32 *slow = a_cbz_fwd(0, 5);
+/* cpuid from the table jh_cpt_build() built with the interpreter's cpuid(): rows 0..15 basic (subleaf 0), 16..19 leaf 4, 20..22 leaf 0xD, 23..31 extended, 32 zero */
+static void j_cpuid(void) {
+    c_ld(5, (u32) offsetof(CPU, jcpt));                        /* set by jit_dispatch() before the first block runs */
     g_ld(0, RAX, 4, 0); g_ld(1, RCX, 4, 0);
     u32 *out[8], *skip; int no = 0;
     a_movi(2, 32);
@@ -1367,9 +1400,5 @@ static void j_cpuid(const JI *j) {
         jpatch19(skip);
     }
     g_st(1, RAX, 8, 0); g_st(3, RBX, 8, 0); g_st(4, RCX, 8, 0); g_st(9, RDX, 8, 0);
-    u32 *end = a_b_fwd();
-    jpatch19(slow);
-    j_hc(j, (void*) jh_sysi, 0);
-    jpatch26(end);
 }
 #undef X_BAD
