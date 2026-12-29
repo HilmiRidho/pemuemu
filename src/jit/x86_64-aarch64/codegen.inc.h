@@ -122,8 +122,8 @@ static void jh_xsave(CPU *c, u64 t, u64 ea) {           /* xsave family with the
     else if (t == 5) xrstor_do(c, (const u8*) ea, m); else xsave_do(c, (u8*) ea, m, t == 7);
 }
 static void jh_pushsr(CPU *c, u64 k) { push_n(c, c->sel[k & 7], (int)(k >> 4)); }       /* push es / cs / ss / ds: k = sreg | size << 4 */
-static u64 jh_popsr(CPU *c, u64 k) { return (u64) popsr32_try(c, (int)(k & 7), (int)(k >> 4)); }
-static u64 jh_ldsr(CPU *c, u64 sr, u64 v) { return (u64) load_sreg32(c, (int) sr, (u16) v); }   /* mov Sreg, r/m16 */
+static u64 jh_popsr(CPU *c, u64 k) { c->jldt = g_ldt32; return (u64) popsr32_try(c, (int)(k & 7), (int)(k >> 4)); }
+static u64 jh_ldsr(CPU *c, u64 sr, u64 v) { c->jldt = g_ldt32; return (u64) load_sreg32(c, (int) sr, (u16) v); }   /* mov Sreg, r/m16 */
 static u64 jh_iret(CPU *c, u64 n) { if (n == 8) { iretq_do(c); return 0; } return (u64) iret32_try(c, (int) n); }
 static u64 jh_cvttf(u64 bits, u64 fl) {                          /* cvttss2si / cvttsd2si: fl bit 0 = source is a double, bit 1 = 64-bit result */
     double v; if (fl & 1) memcpy(&v, &bits, 8); else { u32 u = (u32) bits; float f; memcpy(&f, &u, 4); v = f; }
@@ -1375,6 +1375,68 @@ static int jfuse_form(const JI *j) {
 static void a_addsubi_s(int sf, int sub, int rd, int rn, u32 imm12, int sh12) {         /* adds / subs rd, rn, #imm12 {, lsl #12}; rd 31 = zr */
     E(SFB(sf) | (sub ? 0x40000000u : 0) | 0x31000000u | (u32) sh12 << 22 | (imm12 & 0xfff) << 10 | (u32) rn << 5 | (u32) rd);
 }
+/* Native forms of jh_pusha / jh_popa, the 16-bit jh_pushf / jh_popf, jh_pushsr, jh_arpl and nested jh_enter. Scratch x0..x5. As in the helpers, rsp (and rbp) are
+ * committed only after the last access, so a fault restarts cleanly. */
+static void j_push_n(int rv, int n) {                           /* push_n: n bytes of rv (not x0) below rsp; the store comes first */
+    int w = g_j32 ? 4 : 8;
+    g_ld(0, RSP, w, 1); if (w == 4) a_addi32(1, 0, 0, (u32) n); else a_addi(1, 0, 0, (u32) n, 0);
+    m_st(n, rv, 0, 0); g_st(0, RSP, w, 1);
+}
+static void j_pusha(int n) {                                    /* i386: every address wraps at 2^32; the pushed esp is the old one */
+    for (int r = 0; r < 8; r++) { g_ld(2, RSP, 4, 0); a_addi32(1, 2, 2, (u32)(n * (r + 1))); g_ld(1, r, n, 0); m_st(n, 1, 2, 0); }
+    g_ld(2, RSP, 4, 0); a_addi32(1, 2, 2, (u32)(8 * n)); g_st(2, RSP, 8, 0);
+}
+static void j_popa(int n) {                                     /* edi first; the saved esp is skipped (not read), as in do_popa */
+    for (int r = 7; r >= 0; r--) {
+        if (r == RSP) continue;
+        g_ld(2, RSP, 4, 0); a_addi32(0, 2, 2, (u32)(n * (7 - r))); m_ld(n, 0, 0, 1, 2, 0); g_st(1, r, n, 0);
+    }
+    g_ld(2, RSP, 4, 0); a_addi32(0, 2, 2, (u32)(8 * n)); g_st(2, RSP, 8, 0);
+}
+static void j_popf16(void) {                                    /* the upper bits of rflags stay; same mask as the 4 / 8 byte form */
+    int w = g_j32 ? 4 : 8;
+    j_mat();
+    g_ld(0, RSP, w, 1); m_ld(2, 0, 0, 1, 0, 0);
+    g_ld(0, RSP, w, 1); if (w == 4) a_addi32(0, 0, 0, 2); else a_addi(0, 0, 0, 2, 0); g_st(0, RSP, w, 1);
+    c_ld(0, OFF_RFL); a_movi(2, ~0xffffULL); a_log(1, 0, 0, 0, 0, 2); a_log(1, 1, 0, 0, 0, 1);
+    a_movi(1, CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_ | 0x40000 | 0x200000); a_log(1, 0, 0, 0, 0, 1);
+    a_movi(1, 0x202); a_log(1, 1, 0, 0, 0, 1); c_st(0, OFF_RFL);
+}
+static void j_arpl(const JI *j) {                               /* x0 = destination selector, x1 = source RPL; only ZF changes */
+    int rb = 0, off = 0, mem = j->at == OT_MEM;
+    j_mat();
+    if (mem) { j_ea(j, &rb, &off); if (off >= 0) a_addi(0, 2, rb, (u32) off, 0); else a_addi(1, 2, rb, (u32) -off, 0); m_ld(2, 0, 0, 0, 2, 0); }
+    else g_ld(0, j->ar, 2, 0);
+    g_ld(1, j->br, 2, 0); a_andmask(1, 1, 2);
+    a_andmask(3, 0, 2); a_addsub(0, 1, 1, 31, 3, 1);            /* cmp w3, w1 */
+    u32 *keep = a_bcond_fwd(2);                                 /* b.hs: the destination RPL is not below the source's */
+    a_bfi(0, 1, 0, 2);
+    if (mem) m_st(2, 0, 2, 0); else g_st(0, j->ar, 2, 0);
+    c_ld(0, OFF_RFL); a_movi(1, ZF_); a_log(1, 1, 0, 0, 0, 1);
+    u32 *done = a_b_fwd();
+    jpatch19(keep);
+    c_ld(0, OFF_RFL); a_movi(1, ZF_); a_log(1, 0, 1, 0, 0, 1);
+    jpatch26(done);
+    c_st(0, OFF_RFL);
+}
+static void j_enter_nested(const JI *j) {                       /* do_enter with level 1..31: x2 = sp, x3 = old frame pointer walking down, x4 = count, x5 = new frame */
+    int w = g_j32 ? 4 : 8, n = j->sz;
+    unsigned lv = j->t;
+#define ENT_DEC(r) do { if (w == 4) a_addi32(1, r, r, (u32) n); else a_addi(1, r, r, (u32) n, 0); } while (0)
+    g_ld(2, RSP, w, 1); g_ld(3, RBP, w, 1);
+    ENT_DEC(2); m_st(n, 3, 2, 0); a_mov(5, 2);
+    if (lv > 1) {
+        a_movi(4, lv - 1);
+        u32 *top = jcur;
+        ENT_DEC(3); m_ld(n, 0, 0, 1, 3, 0); ENT_DEC(2); m_st(n, 1, 2, 0);
+        a_addsubi_s(0, 1, 4, 4, 1, 0);
+        E(0x54000000u | ((u32)(top - jcur) & 0x7ffff) << 5 | 1u);       /* b.ne top */
+    }
+    ENT_DEC(2); m_st(n, 5, 2, 0);
+#undef ENT_DEC
+    a_movi(1, j->imm); a_addsub(w == 8, 1, 0, 2, 2, 1);
+    g_st(5, RBP, n == 2 ? 2 : w, 1); g_st(2, RSP, w, 1);
+}
 /* 8/16-bit cmp / test whose only reader is a jcc on Z and C (e, ne, b, ae, be, a). Both operands are zero-extended, so a 32-bit subs / ands gives the same Z and C
  * as the narrow operation (the N and V of the shifted form are not needed): no lsl of the operands into the top bits, an immediate goes straight into the instruction,
  * a register operand is extended by the instruction itself (subs ... , uxtb / uxth). Returns 0 when the operand forms are not handled (the generic path runs). */
@@ -2402,6 +2464,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
     case JO_ENTER: {                                     /* enter imm16, 0: push rbp; rbp = rsp; rsp -= imm */
         int w = g_j32 ? 4 : 8;
         fl_flush(j->lvb);
+        if (j->t && (g_jopt & JOPT_NAT)) { fl_flush(1); j_enter_nested(j); fl.nz = 0; break; }
         if (j->t) { j_hc(j, (void*) jh_enter, j->imm | (u64) j->t << 16 | (u64) j->sz << 24); break; }
         if (j->sz == 2) {                                /* 0x66: a 2-byte push of bp, then bp = the low word of rsp */
             g_ld(1, RBP, w, 1); g_ld(0, RSP, w, 1); a_addi(1, 0, 0, 2, 0); if (w == 4) a_movw(0, 0);
@@ -2420,6 +2483,8 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
             a_movw(1, 0); g_st(1, RAX, 8, 0); a_lsr(1, 1, 0, 32); g_st(1, RDX, 8, 0);
             if (j->t == 3) { a_movi(1, 0); g_st(1, RCX, 8, 0); }
             fl.nz = 0;
+        } else if ((g_jopt & JOPT_NAT) && j->t == 2) {               /* xgetbv: XCR0 is a constant */
+            a_movi(0, pemu_xcr0()); g_st(0, RAX, 8, 0); a_movi(0, 0); g_st(0, RDX, 8, 0);
         } else j_hc(j, (void*) jh_sysi, j->t);
         break;
     case JO_BCD: fl_flush(1);
@@ -3239,16 +3304,21 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         break; }
     case JO_ARPL:
         fl_flush(1); fl.nz = 0;
+        if (g_jopt & JOPT_NAT) { j_arpl(j); break; }
         if (j->at == OT_MEM) { j_ea(j, &rb, &off); if (off >= 0) a_addi(0, 2, rb, (u32) off, 0); else a_addi(1, 2, rb, (u32) -off, 0); } else a_movi(2, 0);
         a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU);
         a_movi(1, (u64) j->ar | (u64) j->br << 4 | (u64)(j->at == OT_MEM) << 8);
         j_callraw((void*) jh_arpl); j_pin_fill(); break;
-    case JO_PUSHA: fl_flush(j->lvb); j_hc(j, j->t ? (void*) jh_popa : (void*) jh_pusha, j->sz); break;
+    case JO_PUSHA: fl_flush(j->lvb);
+        if (g_jopt & JOPT_NAT) { if (j->t) j_popa(j->sz); else j_pusha(j->sz); break; }
+        j_hc(j, j->t ? (void*) jh_popa : (void*) jh_pusha, j->sz); break;
     case JO_PUSHF:
         fl_flush(1);
         if ((g_jopt & JOPT_NAT) && j->sz == (g_j32 ? 4 : 8)) {
             j_mat(); c_ld(0, OFF_RFL); a_movi(1, 2); a_log(1, 1, 0, 0, 0, 1); j_push(0); fl.nz = 0;
-        } else j_hc(j, (void*) jh_pushf, j->sz);          /* 16-bit slot */
+        } else if ((g_jopt & JOPT_NAT) && j->sz == 2) {   /* 16-bit slot */
+            j_mat(); c_ld(1, OFF_RFL); a_movi(2, 2); a_log(1, 1, 0, 1, 1, 2); j_push_n(1, 2); fl.nz = 0;
+        } else j_hc(j, (void*) jh_pushf, j->sz);
         break;
     case JO_POPF:
         fl_flush(1);
@@ -3256,7 +3326,8 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
             j_mat(); j_pop(0);                             /* j_mat leaves nothing lazy behind that could overwrite the new flags later */
             a_movi(1, CF_ | PF_ | AF_ | ZF_ | SF_ | DF_ | OF_ | 0x40000 | 0x200000); a_log(1, 0, 0, 0, 0, 1);
             a_movi(1, 0x202); a_log(1, 1, 0, 0, 0, 1); c_st(0, OFF_RFL); fl.nz = 0; fl.pend = 0;
-        } else j_hc(j, (void*) jh_popf, j->sz);
+        } else if ((g_jopt & JOPT_NAT) && j->sz == 2) { j_popf16(); fl.nz = 0; fl.pend = 0; }
+        else j_hc(j, (void*) jh_popf, j->sz);
         break;
     case JO_MOVFS:                                       /* i386 mov r/m16|r32, Sreg: the selector is c->sel[t], a halfword load from the CPU struct */
         if (j->at == OT_MEM) { fl_flush(j->lvb); j_ea_x(j, sz, &rb, &off); }
@@ -3267,7 +3338,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         if (j->bt == OT_MEM) j_ea_x(j, 2, &rb, &off);
         j_opld(2, j, 1, 2, rb, off);
         {
-            u32 *sl[4], *done = NULL; int ns = 0;
+            u32 *sl[JSREG_BAD], *done = NULL; int ns = 0;
             if (g_jopt & JOPT_NAT) { a_andmask(1, 2, 16); ns = j_sreg(j->t, sl); done = a_b_fwd(); for (int k = 0; k < ns; k++) jpatch19(sl[k]); }
             if (g_jopt & JOPT_NAT) a_mov(2, 1);
             a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t);
@@ -3276,11 +3347,13 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
             if (done) jpatch26(done);
         }
         fl.nz = 0; break;
-    case JO_PUSHSR: fl_flush(j->lvb); j_hc(j, (void*) jh_pushsr, (u64) j->t | (u64) sz << 4); break;
+    case JO_PUSHSR: fl_flush(j->lvb);
+        if (g_jopt & JOPT_NAT) { a_ldst_u(1, 1, 1, RCPU, OFF_SEL + 2u * j->t); j_push_n(1, sz); break; }
+        j_hc(j, (void*) jh_pushsr, (u64) j->t | (u64) sz << 4); break;
     case JO_POPSR:
         fl_flush(1);
         {
-            u32 *sl[4], *done = NULL; int ns = 0;
+            u32 *sl[JSREG_BAD], *done = NULL; int ns = 0;
             if (g_jopt & JOPT_NAT) {
                 g_ld(2, RSP, 4, 0); m_ld(sz, 0, 0, 1, 2, 0); a_andmask(1, 1, 16);
                 ns = j_sreg(j->t, sl);

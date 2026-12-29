@@ -1107,21 +1107,40 @@ static int j_xsave_x87(int rs, u32 **sl) {
     return n_sl;
 }
 
-/* ---- i386 segment loads: the null selector, the flat data selector 0x2b and (fs / gs) the set_thread_area entries inline; LDT, 0x23 and every #GP go to the helper.
- * w1 = selector (preserved). Returns the branches to the helper, taken before anything changed. */
+/* ---- i386 segment loads, as load_sreg32(): the null selector, the flat selectors 0x2b and (not ss) 0x23, the (fs / gs) set_thread_area entries and the LDT inline. The first LDT
+ * load of a CPU goes to the helper, which leaves the table's address in c->jldt; so does every #GP (and a TLS entry in es / ss / ds). w1 = selector (preserved);
+ * scratch x0, x2..x5. Returns the branches to the helper (at most JSREG_BAD), taken before anything changed. */
+#define JSREG_BAD 12
 static int j_sreg(int sr, u32 **sl) {
     n_sl = 0;
-    u32 *nul = NULL;
-    a_movi(4, 0);
+    u32 *nul = NULL, *code = NULL;
+    a_movi(4, 0);                                              /* x4 = the new fs / gs base */
     a_addsubi_s(0, 1, 31, 1, 0x2b, 0); u32 *flat = a_bcond_fwd(0);
+    if (sr != 2) { a_addsubi_s(0, 1, 31, 1, 0x23, 0); code = a_bcond_fwd(0); }
     a_addsubi_s(0, 1, 31, 1, 4, 0);
     if (sr == 2) X_BAD(a_bcond_fwd(3)); else nul = a_bcond_fwd(3);
+    a_bfm(1, 0, 3, 1, 2, 2); u32 *gdt = a_cbz_fwd(0, 3);       /* bit 2 (TI): the LDT */
+    a_ldst_u(3, 1, 5, RCPU, (u32) offsetof(CPU, jldt)); X_BAD(a_cbz_fwd(0, 5));
+    a_lsr(0, 3, 1, 3); a_addsh(3, 3, 3, 1); a_addsh(5, 5, 3, 2);                   /* x5 = &g_ldt32[v >> 3] (12 bytes each) */
+    a_ldst_u(2, 1, 0, 5, (u32) offsetof(Desc32, flags));
+    a_bfm(1, 0, 2, 0, 31, 31); X_BAD(a_cbz_fwd(0, 2));         /* not in use */
+    a_bfm(1, 0, 2, 0, 5, 5); X_BAD(a_cbz_fwd(1, 2));           /* not present */
+    a_bfm(1, 0, 2, 0, 2, 3);                                   /* bit 0: code, bit 1: read_exec_only */
+    if (sr == 2) X_BAD(a_cbz_fwd(1, 2));                       /* ss: writable data */
+    else { a_addsubi_s(0, 1, 31, 2, 3, 0); X_BAD(a_bcond_fwd(0)); }                 /* execute-only code */
+    if (sr >= 4) a_ldst_u(2, 1, 4, 5, (u32) offsetof(Desc32, base));
+    else {                                                     /* es / ss / ds: only a flat segment */
+        a_bfm(1, 0, 2, 0, 4, 4); X_BAD(a_cbz_fwd(0, 2));
+        a_ldst_u(2, 1, 2, 5, (u32) offsetof(Desc32, limit)); a_movi(3, 0xfffff); a_addsub(0, 1, 1, 31, 2, 3); X_BAD(a_bcond_fwd(1));
+        a_ldst_u(2, 1, 2, 5, (u32) offsetof(Desc32, base)); X_BAD(a_cbz_fwd(1, 2));
+    }
+    u32 *ldt = a_b_fwd();
+    jpatch19(gdt);
     if (sr >= 4) {
-        a_bfm(1, 0, 3, 1, 2, 2); X_BAD(a_cbz_fwd(1, 3));
         a_lsr(0, 3, 1, 3); a_addi32(1, 3, 3, 12); a_addsubi_s(0, 1, 31, 3, 3, 0); X_BAD(a_bcond_fwd(2));
         a_addsh(5, RCPU, 3, 2); a_ldst_u(2, 1, 4, 5, (u32) offsetof(CPU, tls32));
     } else X_BAD(a_cbz_fwd(0, 31));                            /* always taken */
-    jpatch19(flat); if (nul) jpatch19(nul);
+    jpatch19(flat); if (code) jpatch19(code); if (nul) jpatch19(nul); jpatch26(ldt);
     a_ldst_u(1, 0, 1, RCPU, OFF_SEL + 2u * (u32) sr);
     if (sr >= 4) c_st(4, sr == 4 ? OFF_FS : OFF_GS);
     return n_sl;
