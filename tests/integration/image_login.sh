@@ -14,7 +14,27 @@ gcc -O1 -static -o "$T/pg" tests/guests/image_guest.c 2>/dev/null || skip "canno
 gcc -O1 -static -o "$T/sl" tests/guests/sleep_guest.c 2>/dev/null || skip "cannot build a static guest"
 printf '#include <stdio.h>\nint main(void) { puts("hi from guest"); return 0; }\n' > "$T/hello.c"
 gcc -O1 -static -o "$T/hello" "$T/hello.c" 2>/dev/null || skip "cannot build a static guest"
-mkdir -p "$T/rf/bin" "$T/rf/etc"; cp "$T/pg" "$T/rf/bin/img_guest"; cp "$T/hello" "$T/rf/bin/hello"; cp "$T/sl" "$T/rf/bin/sleep_guest"
+cat > "$T/mnt.c" <<'EOT'
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+int main(void) {
+    char l[4096], mp[256], t[64]; unsigned ma, mi; struct stat st;
+    FILE *f = fopen("/proc/mounts", "r"); if (!f || stat("/", &st)) return 1;
+    while (fgets(l, sizeof l, f)) if (sscanf(l, "%*s %255s %63s", mp, t) == 2 && !strcmp(mp, "/")) printf("mounts %s\n", t);
+    fclose(f);
+    if (!(f = fopen("/proc/self/mountinfo", "r"))) return 1;
+    while (fgets(l, sizeof l, f)) {
+        char *d = strstr(l, " - ");
+        if (d && sscanf(l, "%*d %*d %u:%u %*s %255s", &ma, &mi, mp) == 3 && !strcmp(mp, "/") && sscanf(d + 3, "%63s", t) == 1)
+            printf("mountinfo %s dev %s\n", t, ma == major(st.st_dev) && mi == minor(st.st_dev) ? "ok" : "mismatch");
+    }
+    return 0;
+}
+EOT
+gcc -O1 -static -o "$T/mnt" "$T/mnt.c" 2>/dev/null || skip "cannot build a static guest"
+mkdir -p "$T/rf/bin" "$T/rf/etc"; cp "$T/mnt" "$T/rf/bin/mnt_guest"; cp "$T/pg" "$T/rf/bin/img_guest"; cp "$T/hello" "$T/rf/bin/hello"; cp "$T/sl" "$T/rf/bin/sleep_guest"
 tar -C "$T/rf" -cf "$T/rf.tar" . || skip "tar missing"
 export PEMU_ROOTFS_DIR="$T/rootfs" TMPDIR="$T" PEMU_TMPDIR="$T"
 rc=0
@@ -36,6 +56,10 @@ done
 # calls on the image, then a second session on the same image
 out=$(timeout 120 "$P" login demo /bin/img_guest write 2>&1); echo "$out" | grep -q '^img_guest: all ok$' || { echo "$out" | grep -v '^ok'; fail "login demo: write pass"; }
 out=$(timeout 60 "$P" login demo /bin/img_guest read 2>&1);   echo "$out" | grep -q '^img_guest: all ok$' || { echo "$out" | grep -v '^ok'; fail "login demo: read pass (the first session's files)"; }
+# "/" in the mount table is the image (ext2, on the device stat() reports), not the host file system that holds it
+out=$(timeout 60 "$P" login demo /bin/mnt_guest 2>&1)
+[ "$out" = "mounts ext2
+mountinfo ext2 dev ok" ] || { echo "$out"; fail "/proc/mounts or mountinfo does not show / as ext2"; }
 # no command: the shell is looked up in the image (none here: /bin/sh is missing, the message names it)
 timeout 60 "$P" login demo </dev/null >"$T/sh.out" 2>&1; grep -q '/bin/sh' "$T/sh.out" || { cat "$T/sh.out"; fail "login demo without a command did not look for /bin/sh in the image"; }
 

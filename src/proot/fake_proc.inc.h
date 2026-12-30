@@ -10,7 +10,8 @@
  * (`df` then fails with ENOENT on each and exits 1) and none of them is how the guest sees its own tree.  pemu has no mount
  * namespace, so the table is built here from three things: the rootfs as "/", host mounts that lie below the rootfs directory
  * (shown at their guest path), and pemu's own bind table (-b, mount -o bind, /dev /proc /sys).  The file system type and options of
- * a line come from the host mount that holds the directory behind it.  Always served (not only as a fallback), see core_open. */
+ * a line come from the host mount that holds the directory behind it.  Exception: "/" of an image rootfs (--img) is not a host
+ * directory (the one behind it only holds the run files), so its line says what statfs() and stat() say: ext2 on device PV_DEV.  Always served (not only as a fallback), see core_open. */
 #define PEMU_FP 16384                                    /* size of the buffer a fake /proc file is built in */
 struct core_mi { const char *id, *dev, *root, *mp, *opts, *fst, *src, *sup; char mpu[PATH_MAX]; };
 static int mi_load(char **buf, struct core_mi **out) {                  /* host mountinfo -> array; *buf and *out are heap, caller frees */
@@ -106,7 +107,10 @@ static int fakemounts(int info, char *b, size_t sz) {
     char *buf; struct core_mi *a; int n = mi_load(&buf, &a);
     size_t o = 0; int id = 1, full = 0;
 #define EMIT(...) do { if (!full) { size_t w = mnt_line(info, __VA_ARGS__, b + o, sz - o); if (w) o += w; else full = 1; } } while (0)
-    EMIT(id, 0, n ? &a[mi_of(a, n, rt)] : NULL, rt, "/", 1); id++;
+    struct core_mi img; memset(&img, 0, sizeof img); char idev[24];       /* image rootfs: the line of "/" */
+    snprintf(idev, sizeof idev, "%u:%u", PV_DEV >> 8, PV_DEV & 0xff);
+    img.dev = idev; img.opts = "rw,relatime"; img.fst = "ext2"; img.src = "rootfs"; img.sup = "rw";
+    EMIT(id, 0, img_on ? &img : n ? &a[mi_of(a, n, rt)] : NULL, rt, "/", 1); id++;
     size_t rl = strlen(rt);
     for (int i = 0; i < n; i++) {                              /* host mounts below the rootfs directory, at their guest path */
         const char *mp = a[i].mpu; size_t l = strlen(mp);
