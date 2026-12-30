@@ -11,6 +11,9 @@
  *    consistent at such a call. After a fault the pinned registers are read from the signal context (jit_fault).
  *    Six of the pinned registers live in caller-saved host registers: a call of any C helper (j_callabs) saves them to
  *    the CPU struct before and reloads them after, so a helper may clobber them.
+ *  - Guest xmm0..xmm15 (i386: xmm0..xmm7) live in v16..v31 the same way (JOPT_XMM). The emitters turn an access of CPU.x[] into a register
+ *    operation of one instruction (jxmm); CPU.x[] is current only while the code is left or a C helper runs (j_callraw, all of v16..v31 are
+ *    caller-saved). After a fault they come from the FPSIMD record of the signal context. The upper ymm halves stay in CPU.yh[].
  *  - Arithmetic flags stay lazy, exactly as in the interpreter (la/lb/lr/lmeta). When the next instruction of the
  *    block reads the flags (jcc, setcc, cmovcc) the host flags (NZCV) of the producing instruction are used directly
  *    (cmp + b.cond). The lazy fields are only written when the flags can still be observed (liveness within the
@@ -46,6 +49,7 @@
 extern void embed_run(u64 *x, u64 pc, u64 stop);
 extern u64 embed_pc(void);
 extern u64 embed_x(int n);
+extern const void *embed_v(void);
 extern void embed_clear(void);
 #endif
 
@@ -157,7 +161,8 @@ static unsigned long long jst_fused, jst_xdead;                  /* statistics: 
 #define JOPT_FPN  1048576u              /* float <-> int conversions, round*, dpps / dppd and crc32 as AArch64 instructions instead of a C helper call */
 #define JOPT_NAT  2097152u              /* pusha / popa, 16-bit pushf / popf, push sreg, arpl, xgetbv, nested enter, AES-NI, PCLMULQDQ, the SHA extensions and PCMP{E,I}STR{I,M} (legacy and VEX 128-bit forms) as AArch64 code (JO_CRY / JO_PCS, native.inc.h), ADCX / ADOX (JO_ADX), and x87 fadd / fsub(r) / fmul(p) / fchs / fabs inline (JO_HCI fast path, needs JOPT_X87) instead of a C helper call */
 #define JOPT_RWX  4194304u              /* translate writable + executable pages too, every such block checking its guest bytes on entry (off: interpret them) */
-static unsigned g_jopt = JOPT_RWX | JOPT_FPN | JOPT_MISC | JOPT_SHFL | JOPT_FP | JOPT_PIN | JOPT_SB | JOPT_RSB | JOPT_FCMP | JOPT_DIV | JOPT_CC | JOPT_INT | JOPT_ATOM | JOPT_RCPC | JOPT_SSE4 | JOPT_ARITH | JOPT_FUSE | JOPT_PIN16 | JOPT_ACQ | JOPT_HC | JOPT_X87 | JOPT_SSEN | JOPT_NAT;   /* PEMU_JIT_OPT=<mask> overrides (0 = none): handy to bisect a misbehaving guest */
+#define JOPT_XMM  8388608u              /* guest xmm registers live in v16..v31 while translated code runs */
+static unsigned g_jopt = JOPT_XMM | JOPT_RWX | JOPT_FPN | JOPT_MISC | JOPT_SHFL | JOPT_FP | JOPT_PIN | JOPT_SB | JOPT_RSB | JOPT_FCMP | JOPT_DIV | JOPT_CC | JOPT_INT | JOPT_ATOM | JOPT_RCPC | JOPT_SSE4 | JOPT_ARITH | JOPT_FUSE | JOPT_PIN16 | JOPT_ACQ | JOPT_HC | JOPT_X87 | JOPT_SSEN | JOPT_NAT;   /* PEMU_JIT_OPT=<mask> overrides (0 = none): handy to bisect a misbehaving guest */
 /* Register pinning: guest registers live in host registers while translated code runs, so an access is one register
  * operand and they survive chained block-to-block branches. The CPU struct is only written back when translated code is
  * left (jepi), around an interpreter fallback (j_pin_spill / j_pin_fill), around every C helper call for the
@@ -166,6 +171,7 @@ static unsigned g_jopt = JOPT_RWX | JOPT_FPN | JOPT_MISC | JOPT_SHFL | JOPT_FP |
  *   r8  r9  r10 r11 r12 r13 r14 r15 : x6  x7  x8  x13 x26 x27 x14 x15 (JOPT_PIN16)
  * x6, x7, x8, x13, x14 and x15 are scratch in the code that handled r8..r15 in memory; nothing in the translator may use
  * them as a temporary any more (the register-use list at the top says which scratch registers are left). */
+static int jxmm_n;                                              /* guest xmm registers pinned (0, 8 or 16), set once in jit_init() */
 static const u8 jpin_base[8] = { 19, 20, 21, 22, 23, 24, 25, 29 };
 static const u8 jpin_ext[8]  = { 6, 7, 8, 13, 26, 27, 14, 15 };
 static s8 jpin_map[16] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };     /* guest register -> host register, -1: in the CPU struct */

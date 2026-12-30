@@ -309,6 +309,23 @@ static u64 jit_pc2rip(void *u) {
     while (hi - lo > 1) { u32 mid = (lo + hi) / 2; if (jm_off[mid] <= off) lo = mid; else hi = mid; }
     return jm_off[lo] <= off ? jm_pc[lo] : 0;
 }
+/* the FPSIMD record of the signal frame: __reserved holds { u32 magic, u32 size } records; FPSIMD_MAGIC is followed by fpsr, fpcr, vregs[32] */
+static const u8 *jit_sig_vregs(void *u) {
+#ifdef PEMU_JIT_EMBED
+    (void) u; return (const u8*) embed_v();
+#elif defined(__aarch64__)
+    const u8 *p = (const u8*) ((ucontext_t*) u)->uc_mcontext.__reserved, *end = p + 4096;
+    while (p + 8 <= end) {
+        u32 magic = *(const u32*) p, size = *(const u32*) (p + 4);
+        if (magic == 0x46508001u) return p + 16;
+        if (!magic || size < 8 || size > (u32)(end - p)) break;
+        p += size;
+    }
+    return NULL;
+#else
+    (void) u; return NULL;
+#endif
+}
 static void jit_fault(void *u, CPU *c) {                          /* fault in translated code: guest rip and the pinned registers come from the signal context */
     u64 regs[16], r;
     for (int i = 0; i < 16; i++) {
@@ -320,10 +337,13 @@ static void jit_fault(void *u, CPU *c) {                          /* fault in tr
         regs[i] = ((ucontext_t*) u)->uc_mcontext.regs[h];
 #endif
     }
+    u8 xmm[16][16]; const u8 *vr = jxmm_n ? jit_sig_vregs(u) : NULL;
+    if (vr) memcpy(xmm, vr + 16 * 16, sizeof xmm);                 /* v16..v31 */
     r = jit_pc2rip(u);                                            /* (the embedded interpreter's state is cleared here) */
     if (!r) return;
     c->rip = r;
     for (int i = 0; i < 16; i++) if (jpin_map[i] >= 0) c->r[i] = regs[i];
+    if (vr) memcpy(c->x, xmm, 16u * (size_t) jxmm_n);
 }
 static void jit_region_abort(void) { __atomic_store_n(&t_jt.active, 0, __ATOMIC_SEQ_CST); }      /* after a fault longjmp'ed out of the cache */
 
@@ -487,15 +507,18 @@ static int jit_init(void) {
     g_jacq = !(g_jopt & JOPT_ACQ) ? 0 : (getauxval(AT_HWCAP) & (1ul << 15)) ? 2 : 1;   /* HWCAP_LRCPC: FEAT_LRCPC (ldapr) */
     g_jrcpc = (g_jopt & JOPT_RCPC) && (getauxval(AT_HWCAP) & (1ul << 26));      /* HWCAP_ILRCPC: FEAT_LRCPC2 (ldapur/stlur) */
 #endif
+    jxmm_n = !(g_jopt & JOPT_XMM) ? 0 : g_j32 ? 8 : 16;          /* before the trampoline is emitted */
     jcur = jbase;
     jenter = jcur;                                                /* void jenter(CPU *c, void *code, volatile u64 *pend, JEnt *ic) */
     E(0xA9800000u | (u32)(-12 & 0x7f) << 15 | 30u << 10 | 31u << 5 | 29u);           /* stp x29, x30, [sp, #-96]! */
     a_stp(27, 28, 31, 16); a_stp(25, 26, 31, 32); a_stp(19, 20, 31, 48); a_stp(21, 22, 31, 64); a_stp(23, 24, 31, 80);
     a_mov(28, 0); c_st(2, OFF_JPP); c_st(3, OFF_JIC);              /* the thread's pending word and inline cache are reached through the CPU struct */
     j_pin_fill();                                                 /* the guest registers into their host registers */
+    j_xmm_xfer(1);
     E(0xD5033FDFu);                                               /* isb: code other threads translated is visible */
     a_br(1);
     jepi = jcur;
+    j_xmm_xfer(0);
     j_pin_spill();
     a_ldp(25, 26, 31, 32); a_ldp(27, 28, 31, 16); a_ldp(19, 20, 31, 48); a_ldp(21, 22, 31, 64); a_ldp(23, 24, 31, 80);
     E(0xA8C00000u | 12u << 15 | 30u << 10 | 31u << 5 | 29u);                         /* ldp x29, x30, [sp], #96 */

@@ -870,7 +870,8 @@ static void j_x87_rndint(u32 **sl) {
 /* FSQRT: precision 64 and round to nearest only; st(0) is a zero or a positive normal number.  The root s of N = significand << 63 or 64 (by the parity of the
  * exponent): the high 32 bits of s bit by bit from the high half of N, the low 32 bits with one division (Karatsuba square root), then at most one step back. */
 static void j_x87_sqrt(u32 **sl) {
-    a_andmask(2, 1, 12); a_bfm(0, 0, 2, 2, 8, 31); a_movi(16, 3); a_addsub(0, 1, 1, 31, 2, 16); X_BAD(a_bcond_fwd(1));
+    a_andmask(2, 1, 12); a_bfm(0, 0, 2, 2, 8, 31); a_movi(16, 3); a_addsub(0, 1, 1, 31, 2, 16); X_BAD(a_bcond_fwd(8));   /* round to nearest only */
+    a_movi(16, 1); a_addsub(0, 1, 1, 31, 2, 16); X_BAD(a_bcond_fwd(0));                                  /* PC = 1 is reserved */
     j_x87_slot(0, sl); j_x87_unpack_z(2, 3, sl);
     a_movi(11, 0); a_movi(12, 0);
     u32 *zero = a_cbz_fwd(0, 2);                                                /* +-0 is its own root */
@@ -907,7 +908,23 @@ static void j_x87_sqrt(u32 **sl) {
     a_log(1, 1, 0, 16, 9, 10); a_addsub(1, 1, 1, 31, 16, 31); a_cset(11, 1);    /* inexact: r != 0 */
     a_addsub(1, 1, 1, 31, 10, 2); a_cset(12, 8);                                /* up: r > s (the root is never halfway) */
     a_addsub(1, 1, 1, 31, 9, 31); a_cset(16, 1); a_log(1, 1, 0, 12, 12, 16);
+    /* precision control: 64 bits uses x12 as it is; 53 and 24 bits round the truncated root s (x2) itself, with r != 0 as the sticky bit (no double rounding) */
+    a_ldst_u(1, 1, 16, RCPU, OFF_FCW); a_bfm(0, 0, 16, 16, 8, 9);
+    a_movi(17, 3); a_addsub(0, 1, 1, 31, 16, 17); u32 *narrow = a_bcond_fwd(1);
     a_addsub(1, 0, 0, 2, 2, 12);
+    u32 *done = a_b_fwd();
+    jpatch19(narrow);
+    a_movi(4, 40); a_movi(5, 11); a_movi(17, 2); a_addsub(0, 1, 1, 31, 16, 17); a_csel(1, 0, 4, 5, 4);      /* drop = PC == 2 ? 11 : 40 */
+    a_movi(5, 1); a_shv(1, 0, 5, 5, 4); a_addi(1, 17, 5, 1, 0);                  /* x5 = one unit in the last place, x17 = the dropped bits */
+    a_log(1, 0, 0, 16, 2, 17); a_log(1, 1, 0, 16, 16, 11);                       /* x16 = dropped bits | sticky */
+    a_addsub(1, 1, 1, 31, 16, 31); a_cset(11, 1);                                /* inexact */
+    a_shv(1, 1, 9, 2, 4); a_andmask(9, 9, 1); a_addsub(1, 0, 0, 16, 16, 9);      /* + the kept lsb: ties go to even */
+    a_lsr(1, 9, 5, 1); a_addsub(1, 1, 1, 31, 16, 9); a_cset(12, 8);              /* up: above half */
+    a_log(1, 0, 1, 2, 2, 17);                                                    /* truncate */
+    a_shv(1, 0, 9, 12, 4); a_addsub(1, 0, 1, 2, 2, 9);                           /* + up << drop */
+    u32 *nocarry = a_bcond_fwd(3);
+    a_movi(2, 1ULL << 63); a_addi(0, 3, 3, 1, 0);                                /* rounded up to the next power of two */
+    jpatch19(nocarry); jpatch26(done);
     jpatch19(zero);
     j_x87_setpe();
     a_mov(11, 2); a_mov(9, 3);

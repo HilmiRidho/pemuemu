@@ -54,11 +54,19 @@ static void j_pin_xfer(int ld, int cs_only) {
         } else if (ld) c_ld(h, OFF_R(n)); else c_st(h, OFF_R(n));
     }
 }
+/* all pinned xmm registers to (ld 0) or from (ld 1) CPU.x[]: stp / ldp q, emitted raw (these are the accesses jxmm() must not touch). x16 is the pointer. */
+static void j_xmm_xfer(int ld) {
+    if (!jxmm_n) return;
+    a_movi(16, (u64) offsetof(CPU, x)); a_addsub(1, 0, 0, 16, RCPU, 16);
+    for (int n = 0; n < jxmm_n; n += 2) E((ld ? 0xAD400000u : 0xAD000000u) | (u32) n << 15 | (u32)(17 + n) << 10 | 16u << 5 | (u32)(16 + n));
+}
 static void j_pin_spill(void) { j_pin_xfer(0, 0); }
 static void j_pin_fill(void)  { j_pin_xfer(1, 0); }
 /* A C helper (x0..x5 = arguments, result in x0) clobbers the caller-saved host registers, so the guest registers pinned in them are saved to the CPU
  * struct before the call and reloaded after it. Nothing but x0 is live across it. j_fb saves everything itself and calls j_callraw. */
-static void j_callabs(void *f) { j_pin_xfer(0, 1); j_callraw(f); j_pin_xfer(1, 1); }
+/* call with the xmm registers in CPU.x[]: the helper reads and writes them there. x0..x5 and x0's result pass through. */
+static void j_call(void *f) { j_xmm_xfer(0); j_callraw(f); j_xmm_xfer(1); }
+static void j_callabs(void *f) { j_pin_xfer(0, 1); j_call(f); j_pin_xfer(1, 1); }
 /* x86 memory ordering (TSO) for guests with more than one thread (g_jmt): every load is followed by dmb ishld and every
  * store is preceded by dmb ishst. ishld orders the load before all later loads AND stores (load->load, load->store);
  * ishst orders all earlier stores before the store (store->store). Only store->load may be reordered, as on x86. A full
@@ -146,8 +154,9 @@ static void m_ld(int sz, int sgn, int sf, int rt, int rn, int off) {      /* gue
 #define OFF_X(n) ((u32) offsetof(CPU, x) + 16u * (u32)(n))
 #define OFF_YH(n) ((u32) offsetof(CPU, yh) + 16u * (u32)(n))                      /* upper 128 bits of ymm n (AVX) */
 _Static_assert(offsetof(CPU, yh) + 16 * 16 <= 32760, "the JIT reaches yh with scaled immediates (ldr q: 65520, str x: 32760)");
-static void q_ldc(int vt, u32 off) { E(0x3DC00000u | ((off >> 4) & 0xfff) << 10 | (u32) RCPU << 5 | (u32) vt); }       /* ldr qt, [cpu, #off] */
-static void q_stc(int vt, u32 off) { E(0x3D800000u | ((off >> 4) & 0xfff) << 10 | (u32) RCPU << 5 | (u32) vt); }       /* str qt, [cpu, #off] */
+static void q_mov(int vd, int vn) { E(0x4EA01C00u | (u32) vn << 16 | (u32) vn << 5 | (u32) vd); }
+static void q_ldc(int vt, u32 off) { u32 b; int v = jxmm(RCPU, off, &b); if (v >= 0) { q_mov(vt, v); return; } E(0x3DC00000u | ((off >> 4) & 0xfff) << 10 | (u32) RCPU << 5 | (u32) vt); }       /* ldr qt, [cpu, #off] */
+static void q_stc(int vt, u32 off) { u32 b; int v = jxmm(RCPU, off, &b); if (v >= 0) { q_mov(v, vt); return; } E(0x3D800000u | ((off >> 4) & 0xfff) << 10 | (u32) RCPU << 5 | (u32) vt); }       /* str qt, [cpu, #off] */
 static void q_ldm(int vt, int rn, int off) { E(0x3CC00000u | ((u32) off & 0x1ff) << 12 | (u32) rn << 5 | (u32) vt); a_dmb_ld(); }  /* ldur qt, [rn, #off] */
 static void q_stm(int vt, int rn, int off) { a_dmb_st(); E(0x3C800000u | ((u32) off & 0x1ff) << 12 | (u32) rn << 5 | (u32) vt); }  /* stur qt, [rn, #off] */
 static void q_log(int op, int vd, int vn, int vm) {                      /* 0 eor 1 orr 2 and 3 bic: vd = vn op vm (16b) */
@@ -174,8 +183,20 @@ static void q_ins8h(int vd, int di, int vn, int si) { E(0x6E000400u | (u32)((di 
 static void q_ins2d(int vd, int di, int vn, int si) { E(0x6E000400u | (u32)((di << 4) | 8) << 16 | (u32)(si << 3) << 11 | (u32) vn << 5 | (u32) vd); }   /* mov vd.d[di], vn.d[si] */
 static void q_dup4s(int vd, int vn, int lane) { E(0x4E040400u | (u32)(lane << 3) << 16 | (u32) vn << 5 | (u32) vd); }   /* dup vd.4s, vn.s[lane] */
 /* scalar float: sz 8 = double (d regs), 4 = single (s regs). Loads/stores touch only the low sz bytes of the xmm slot. */
-static void f_ldc(int sz, int vt, u32 off) { E((sz == 8 ? 0xFD400000u : 0xBD400000u) | ((off >> (sz == 8 ? 3 : 2)) & 0xfff) << 10 | (u32) RCPU << 5 | (u32) vt); }   /* ldr dt/st, [cpu, #off] */
-static void f_stc(int sz, int vt, u32 off) { E((sz == 8 ? 0xFD000000u : 0xBD000000u) | ((off >> (sz == 8 ? 3 : 2)) & 0xfff) << 10 | (u32) RCPU << 5 | (u32) vt); }   /* str dt/st, [cpu, #off] */
+static void f_ldc(int sz, int vt, u32 off) {                             /* the rest of vt is zeroed */
+    u32 b; int v = jxmm(RCPU, off, &b);
+    if (v >= 0) {
+        if (!b) E((sz == 8 ? 0x1E604000u : 0x1E204000u) | (u32) v << 5 | (u32) vt);                    /* fmov dt / st, dv / sv */
+        else E(0x5E000400u | a_imm5(sz == 8 ? 3 : 2, b) | (u32) v << 5 | (u32) vt);                    /* mov dt / st, v.d[i] / v.s[i] */
+        return;
+    }
+    E((sz == 8 ? 0xFD400000u : 0xBD400000u) | ((off >> (sz == 8 ? 3 : 2)) & 0xfff) << 10 | (u32) RCPU << 5 | (u32) vt);   /* ldr dt/st, [cpu, #off] */
+}
+static void f_stc(int sz, int vt, u32 off) {                             /* only sz bytes of the register change */
+    u32 b; int v = jxmm(RCPU, off, &b);
+    if (v >= 0) { E(0x6E000400u | a_imm5(sz == 8 ? 3 : 2, b) | (u32) vt << 5 | (u32) v); return; }     /* ins v.d[i] / v.s[i], vt[0] */
+    E((sz == 8 ? 0xFD000000u : 0xBD000000u) | ((off >> (sz == 8 ? 3 : 2)) & 0xfff) << 10 | (u32) RCPU << 5 | (u32) vt);   /* str dt/st, [cpu, #off] */
+}
 static void f_ldm(int sz, int vt, int rn, int off) { E((sz == 8 ? 0xFC400000u : 0xBC400000u) | ((u32) off & 0x1ff) << 12 | (u32) rn << 5 | (u32) vt); a_dmb_ld(); }          /* ldur dt/st, [rn, #off] (zeroes the rest of vt) */
 static void f_stm(int sz, int vt, int rn, int off) { a_dmb_st(); E((sz == 8 ? 0xFC000000u : 0xBC000000u) | ((u32) off & 0x1ff) << 12 | (u32) rn << 5 | (u32) vt); }          /* stur dt/st, [rn, #off] */
 #define OFF_MM(n) ((u32) offsetof(CPU, mm) + 8u * (u32)(n))
@@ -184,13 +205,13 @@ static void vm_ldc(int mmx, int vt, int n) { if (mmx) f_ldc(8, vt, OFF_MM(n)); e
 static void vm_stc(int mmx, int vt, int n) { if (mmx) f_stc(8, vt, OFF_MM(n)); else q_stc(vt, OFF_X(n)); }
 static void vm_ldm(int mmx, int vt, int rb, int off) { if (mmx) f_ldm(8, vt, rb, off); else q_ldm(vt, rb, off); }
 static void vm_stm(int mmx, int vt, int rb, int off) { if (mmx) f_stm(8, vt, rb, off); else q_stm(vt, rb, off); }
-/* x86 fsqrt: the NaN made from a negative operand is negative (AArch64's default NaN is positive).  -0 and NaN operands are not "< 0".  Clobbers v31. */
+/* x86 fsqrt: the NaN made from a negative operand is negative (AArch64's default NaN is positive).  -0 and NaN operands are not "< 0".  Clobbers v7 (not v16..v31: guest xmm). */
 static void v_sqrt(int dbl, int scalar, int vd, int vs) {
     u32 ty = dbl ? 1u << 22 : 0;
-    E((scalar ? 0x5EA0E800u : 0x4EA0E800u) | ty | (u32) vs << 5 | 31u);                      /* fcmlt v31, vs, #0.0 */
+    E((scalar ? 0x5EA0E800u : 0x4EA0E800u) | ty | (u32) vs << 5 | 7u);                      /* fcmlt v31, vs, #0.0 */
     E((scalar ? 0x1E21C000u : 0x6EA1F800u) | ty | (u32) vs << 5 | (u32) vd);                 /* fsqrt */
-    q_shi(6, dbl ? 64 : 32, 31, 31, dbl ? 63 : 31);                                          /* keep the sign bit of the mask */
-    E(0x4EA01C00u | 31u << 16 | (u32) vd << 5 | (u32) vd);                                   /* orr */
+    q_shi(6, dbl ? 64 : 32, 7, 7, dbl ? 63 : 31);                                          /* keep the sign bit of the mask */
+    E(0x4EA01C00u | 7u << 16 | (u32) vd << 5 | (u32) vd);                                   /* orr */
 }
 static void f_arith(int t, int sz, int vd, int vn, int vm) {             /* t: 0 fadd 1 fmul 2 fsub 3 fdiv 4 fsqrt (vd = sqrt(vm)) */
     static const u32 opc[4] = { 0x2, 0x0, 0x3, 0x1 };

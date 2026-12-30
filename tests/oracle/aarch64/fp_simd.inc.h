@@ -388,6 +388,13 @@ static int simd_insn(CPU*c, u32 i) {
         }
         memcpy(d, t, 16); return 0;
     }
+    if ((i & 0xFFE0FC00) == 0x5E000400) {                      /* DUP (element), scalar: mov dd / sd, vn.d[i] / .s[i] */
+        int imm5 = (i >> 16) & 31;
+        if (!(imm5 & 15)) return -1;
+        int sz = __builtin_ctz((unsigned) imm5), idx = imm5 >> (sz + 1), esz = 1 << sz;
+        u8 t[16] = {0};
+        memcpy(t, (u8*) c->v[rn] + idx * esz, (size_t) esz); memcpy(c->v[rd], t, 16); return 0;
+    }
     if ((i & 0x9FE08400) == 0x0E000400) {                      /* copy: DUP (element/general), INS, SMOV, UMOV */
         int imm5 = (i >> 16) & 31, imm4 = (i >> 11) & 15, op = (i >> 29) & 1;
         if (!(imm5 & 15)) return -1;

@@ -533,7 +533,7 @@ static void j_bail_nz(const JI *j) {
 static void j_poll(int rt) { c_ld(rt, OFF_PW); }      /* rt = the pending-event word of this thread (one load: the word is in the CPU struct) */
 static void j_fb(const JI *j) {                       /* run one instruction through the interpreter */
     a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU);
-    j_callraw((void*) jh_step);                        /* every pinned register is in the CPU struct already */
+    j_call((void*) jh_step);                        /* every pinned register is in the CPU struct already */
     j_pin_fill(); fl.nz = 0;
 }
 
@@ -541,7 +541,7 @@ static void j_fb(const JI *j) {                       /* run one instruction thr
  * write any register and may fault inside guest memory), but nothing is decoded again: the operands were resolved when the block was translated. */
 static void j_hc(const JI *j, void *fn, u64 arg) {
     a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, arg);
-    j_callraw(fn);
+    j_call(fn);
     j_pin_fill(); fl.nz = 0;
 }
 
@@ -599,7 +599,7 @@ static void j_xsave(const JI *j) {
         u32 *end = a_b_fwd();
         jpatch19(helper);
         a_mov(2, 0); a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t);
-        j_callraw((void*) jh_xsave); j_pin_fill();
+        j_call((void*) jh_xsave); j_pin_fill();
         jpatch26(end);
     }
 }
@@ -2458,7 +2458,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
             u32 *done = a_b_fwd();
             jpatch19(zero); jpatch19(over);
             a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t | (u64) sz << 4 | (u64) j->len << 8);
-            j_callraw((void*) jh_md); j_pin_fill();      /* x2 still holds the operand */
+            j_call((void*) jh_md); j_pin_fill();      /* x2 still holds the operand */
             jpatch26(done);
         }
         fl.nz = 0;
@@ -2473,7 +2473,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         u32 *fxs[64]; int nfx = 0, fxd = 0; u32 *fxj = NULL;
         if (j->fx) { nfx = j->fx >= 15 ? j_x87_ext(j, fxs) : j->fx >= 11 ? j_x87_mem(j, fxs) : j->fx >= 7 ? j_x87_arith(j, fxs) : j_fx87(j, fxs); fxj = a_b_fwd(); fxd = 1; for (int q = 0; q < nfx; q++) jpatch19(fxs[q]); }     /* inline; the helper below takes the cases that are not plain */
         a_mov(0, RCPU); a_movi(1, j->ip); a_movi(2, pk);
-        if (j->hq) { a_movi(3, j->ip); c_st(3, OFF_RIP); j_pin_spill(); j_callraw((void*) jh_hci); j_pin_fill(); }
+        if (j->hq) { a_movi(3, j->ip); c_st(3, OFF_RIP); j_pin_spill(); j_call((void*) jh_hci); j_pin_fill(); }
         else j_callabs((void*) jh_hci);
         if (fxd) jpatch26(fxj);
         fl.nz = 0;
@@ -3043,7 +3043,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
             if (j->at == OT_MEM) j_ea(j, &rb, &off);
             j_opld(2, j, 0, sz, rb, off);
             a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t | (u64) sz << 4 | (u64) j->len << 8);
-            j_callraw((void*) jh_md); j_pin_fill(); fl.nz = 0;
+            j_call((void*) jh_md); j_pin_fill(); fl.nz = 0;
             break;
         }
         fl_flush(j->lvb); fl.nz = 0;
@@ -3277,7 +3277,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         for (int k = 0; k < ns; k++) jpatch19(sl[k]);
         a_mov(2, 1);                                                     /* divisor (zero-extended) -> x2: jh_md raises #DE without decoding again */
         a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t | (u64) sz << 4 | (u64) j->len << 8);
-        j_callraw((void*) jh_md); j_pin_fill();
+        j_call((void*) jh_md); j_pin_fill();
         jpatch26(done);
         fl.nz = 0;
         break; }
@@ -3382,7 +3382,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         if (j->at == OT_MEM) { j_ea(j, &rb, &off); if (off >= 0) a_addi(0, 2, rb, (u32) off, 0); else a_addi(1, 2, rb, (u32) -off, 0); } else a_movi(2, 0);
         a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU);
         a_movi(1, (u64) j->ar | (u64) j->br << 4 | (u64)(j->at == OT_MEM) << 8);
-        j_callraw((void*) jh_arpl); j_pin_fill(); break;
+        j_call((void*) jh_arpl); j_pin_fill(); break;
     case JO_PUSHA: fl_flush(j->lvb);
         if (g_jopt & JOPT_NAT) { if (j->t) j_popa(j->sz); else j_pusha(j->sz); break; }
         j_hc(j, j->t ? (void*) jh_popa : (void*) jh_pusha, j->sz); break;
@@ -3416,7 +3416,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
             if (g_jopt & JOPT_NAT) { a_andmask(1, 2, 16); ns = j_sreg(j->t, sl); done = a_b_fwd(); for (int k = 0; k < ns; k++) jpatch19(sl[k]); }
             if (g_jopt & JOPT_NAT) a_mov(2, 1);
             a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t);
-            j_callraw((void*) jh_ldsr); j_pin_fill(); fl.nz = 0;
+            j_call((void*) jh_ldsr); j_pin_fill(); fl.nz = 0;
             j_bail_nz(j);
             if (done) jpatch26(done);
         }
@@ -3435,7 +3435,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
                 done = a_b_fwd(); for (int k = 0; k < ns; k++) jpatch19(sl[k]);
             }
             a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) j->t | (u64) sz << 4);
-            j_callraw((void*) jh_popsr); j_pin_fill(); fl.nz = 0;
+            j_call((void*) jh_popsr); j_pin_fill(); fl.nz = 0;
             j_bail_nz(j);
             if (done) jpatch26(done);
         }
@@ -3446,7 +3446,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
         j_ea(j, &rb, &off);
         if (off >= 0) a_addi(0, 2, rb, (u32) off, 0); else a_addi(1, 2, rb, (u32) -off, 0);
         a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) (sz == 16));
-        j_callraw((void*) jh_cx); j_pin_fill(); fl.nz = 0;
+        j_call((void*) jh_cx); j_pin_fill(); fl.nz = 0;
         break;
     case JO_IRET:                                        /* iret / iretd / iretw / iretq: jh_iret pops the frame and sets rip, then an indirect jump; a bad cs goes to the interpreter */
         fl_flush(1);
@@ -3454,7 +3454,7 @@ static int jemit(const JI *j) {          /* returns 1 when it ended the block (t
             u32 *sl[4], *go = NULL; int ns = 0;
             if (g_jopt & JOPT_NAT) { ns = j_iret_fast(sz, sl); go = a_b_fwd(); for (int k = 0; k < ns; k++) jpatch19(sl[k]); }
             a_movi(0, j->ip); c_st(0, OFF_RIP); j_pin_spill(); a_mov(0, RCPU); a_movi(1, (u64) sz);
-            j_callraw((void*) jh_iret); j_pin_fill(); fl.nz = 0; fl.pend = 0;
+            j_call((void*) jh_iret); j_pin_fill(); fl.nz = 0; fl.pend = 0;
             j_bail_nz(j);
             c_ld(0, OFF_RIP);
             if (go) jpatch26(go);

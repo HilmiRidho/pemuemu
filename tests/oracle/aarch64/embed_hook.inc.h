@@ -18,10 +18,12 @@ static void embed_hostcall(CPU *c) {
     /* A real C function may clobber every caller-saved register (AAPCS64: x1..x17) and the condition flags; the callee-saved ones (x19..x30, sp) survive.
      * Translated code must not rely on more than that, so scramble what a call may destroy. */
     for (int i = 1; i <= 17; i++) c->x[i] = 0xBADC0DE000000000ULL ^ ((u64) i << 40) ^ (u64) i;
+    for (int i = 0; i < 32; i++) if (i < 8 || i >= 16) memset(c->v[i], 0xA5, 16); else memset((u8*) c->v[i] + 8, 0xA5, 8);   /* v8..v15 keep their low halves */
     c->nzcv = (c->nzcv + 5) & 15;
 }
 u64 embed_pc(void) { return (embed_cur && !embed_in_host) ? embed_cur->pc : 0; }
 u64 embed_x(int n) { return embed_cur ? embed_cur->x[n] : 0; }      /* register n of the AArch64 code that is running (fault recovery) */
+const void *embed_v(void) { return embed_cur ? (const void*) embed_cur->v : NULL; }
 void embed_clear(void) { embed_cur = NULL; embed_in_host = 0; }
 /* run AArch64 code at pc until it reaches `stop`; x[0..30] = registers, x[31] = sp (in/out) */
 void embed_run(u64 *x, u64 pc, u64 stop) {

@@ -101,7 +101,23 @@ static void a_rbit(int sf, int rd, int rn) { E(SFB(sf) | 0x5AC00000u | (u32) rn 
 static void a_clz(int sf, int rd, int rn) { E(SFB(sf) | 0x5AC01000u | (u32) rn << 5 | (u32) rd); }    /* clz */
 static void a_cset(int rd, int cc) { E(0x1A9F07E0u | (u32)(cc ^ 1) << 12 | (u32) rd); }              /* cset wd, cc */
 /* loads and stores: size 0 b, 1 h, 2 w, 3 x;  opc 0 store, 1 load, 2 load sign-extended to x, 3 load sign-extended to w */
-static void a_ldst_u(int size, int opc, int rt, int rn, u32 off) { E((u32) size << 30 | 0x39000000u | (u32) opc << 22 | ((off >> size) & 0xfff) << 10 | (u32) rn << 5 | (u32) rt); }
+/* pinned xmm registers (JOPT_XMM): the host vector register that holds byte `off` of the CPU struct, -1 if it is in memory. *lane = the byte inside it.
+ * Every replacement is exactly one instruction, as the access it stands for: hand-counted branch offsets stay valid. */
+static inline int jxmm(int rn, u32 off, u32 *lane) {
+    u32 d = off - (u32) offsetof(CPU, x);                       /* wraps to a huge value below x[] */
+    if (rn != RCPU || d >= 16u * (u32) jxmm_n) return -1;
+    *lane = d & 15; return 16 + (int)(d >> 4);
+}
+static inline u32 a_imm5(int size, u32 lane) { return (((lane >> size) << 1 | 1u) << size) << 16; }   /* lane / element size field of DUP, INS, UMOV, SMOV */
+static void a_ldst_u(int size, int opc, int rt, int rn, u32 off) {
+    u32 b; int v = jxmm(rn, off, &b);
+    if (v >= 0) {
+        if (opc == 0) E(0x4E001C00u | a_imm5(size, b) | (u32) rt << 5 | (u32) v);                                  /* ins v.<t>[i], rt */
+        else E((opc == 1 ? (size == 3 ? 0x4E003C00u : 0x0E003C00u) : opc == 2 ? 0x4E002C00u : 0x0E002C00u) | a_imm5(size, b) | (u32) v << 5 | (u32) rt);   /* umov / smov */
+        return;
+    }
+    E((u32) size << 30 | 0x39000000u | (u32) opc << 22 | ((off >> size) & 0xfff) << 10 | (u32) rn << 5 | (u32) rt);
+}
 static void a_ldst_s(int size, int opc, int rt, int rn, int off) { E((u32) size << 30 | 0x38000000u | (u32) opc << 22 | ((u32) off & 0x1ff) << 12 | (u32) rn << 5 | (u32) rt); }
 static void a_ldst_pre(int size, int opc, int rt, int rn, int off) { E((u32) size << 30 | 0x38000C00u | (u32) opc << 22 | ((u32) off & 0x1ff) << 12 | (u32) rn << 5 | (u32) rt); }    /* str/ldr rt, [rn, #off]!  (rt != rn) */
 static void a_ldst_post(int size, int opc, int rt, int rn, int off) { E((u32) size << 30 | 0x38000400u | (u32) opc << 22 | ((u32) off & 0x1ff) << 12 | (u32) rn << 5 | (u32) rt); }   /* str/ldr rt, [rn], #off   (rt != rn) */
