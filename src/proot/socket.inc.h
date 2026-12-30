@@ -177,10 +177,16 @@ static int sock_hook(int op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
     if (fakeroot && (op == PEMU_S_BIND || op == PEMU_S_CONNECT || op == PEMU_S_SENDTO || op == PEMU_S_SENDMSG || op == PEMU_S_SENDMMSG || op == PEMU_S_ACCEPT || op == PEMU_S_ACCEPT4)) idtab_sync();   /* peers look our fake ids up by pid */
     switch (op) {
     case PEMU_S_BIND: case PEMU_S_CONNECT:
+        if (g_trace && op == PEMU_S_CONNECT && a1 && (unsigned) a2 >= 3 && (unsigned) a2 <= sizeof su) {   /* debug: the guest's address, before translation */
+            const struct sockaddr_un *g = (const void*) a1;
+            if (g->sun_family == AF_UNIX) { int ab = !g->sun_path[0]; core_tr("pemu: connect guest=\"%s%.*s\"\n", ab ? "@" : "", (int) ((unsigned) a2 - 2 - ab), g->sun_path + ab); }
+        }
         e = unix_prep((const void*) a1, (unsigned) a2, &su, &sl, &tfd, op == PEMU_S_CONNECT);
+        if (g_trace && op == PEMU_S_CONNECT) core_tr("pemu: connect prep=%d host=\"%s\"\n", e, e == 1 ? su.sun_path : "");
         if (e < 0) RET(e);
         if (e == 0) return 0;
         r = hs(op == PEMU_S_BIND ? HOP_bind : HOP_connect, (long) a0, (long) &su, (long) sl, 0, 0, 0);
+        if (g_trace && op == PEMU_S_CONNECT) core_tr("pemu: connect host result=%ld\n", r);
         if (tfd >= 0) host_close(tfd);
         RET(r);
     case PEMU_S_SENDTO:
