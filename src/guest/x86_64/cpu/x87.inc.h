@@ -371,12 +371,11 @@ static int x_fast(CPU*c, int k, long double a, long double b, long double*out) {
     int P = x_pcbits(c), sh = 128 - P, rc = x_rc(c);
     if (sticky) w |= 1;
     xu128 rem = w & (((xu128) 1 << sh) - 1), half = (xu128) 1 << (sh - 1), t = w >> sh; int up = 0, inex = rem != 0;
-    int be0 = E + 16383;                                                      /* biased exponent before rounding: tininess is judged on it */
     int bump = rc == 0 ? (rem > half || (rem == half && (t & 1))) : (inex && (rc == 2 ? !neg : rc == 1 ? neg : 0));      /* nearest even / down / up / toward zero, on the magnitude */
     if (bump) { t++; up = 1; if (t >> P) { t >>= 1; E++; } }
     int be = E + 16383, ex = 0;
     if (be > 0x7ffe && !(c->fcw & X_OE)) { be -= 24576; ex = X_OE; }          /* unmasked OE: the rounded result with the exponent brought back by 2^-24576 */
-    else if (be0 < 1 && !(c->fcw & X_UE)) { be += 24576; ex = X_UE; }         /* unmasked UE (the result is tiny, exact or not): exponent + 2^24576 */
+    else if (be < 1 && !(c->fcw & X_UE)) { be += 24576; ex = X_UE; }         /* unmasked UE (still tiny after rounding, exact or not): exponent + 2^24576 */
     else if (be < 1 || be > 0x7ffe) return 0;
     if (ex && (be < 1 || be > 0x7ffe)) return 0;
     *out = x_pack((u64)(t << (64 - P)), be, neg);
@@ -409,7 +408,7 @@ static long double x_arith(CPU*c, int k, long double a, long double b) {
     if (k != 0 && (isfinite(s) || !(c->fcw & X_OE)) && isfinite(a) && isfinite(b) && a != 0 && b != 0 && (!isfinite(s) || fabsl(s) < 0x1p-16300L || fabsl(a) < 0x1p-16300L || fabsl(b) < 0x1p-16300L)) {
         /* tiny operands or result: the error term of the host operation is not representable down here, so run the operation on the significands
          * (|f| in [0.5, 1): everything is normal), then scale back; the result is rounded once onto the final (possibly denormal) grid by x_rdir;
-         * underflow is judged before rounding, as the CPU does. */
+         * underflow is judged after rounding to the precision control with an unbounded exponent, as the CPU does. */
         int ea, eb; long double fa = frexpl(a, &ea), fb = frexpl(b, &eb), p1, e1; int up1, sc;
         if (k == 1) { p1 = fa * fb; e1 = fmal(fa, fb, -p1); up1 = e1 > 0; sc = ea + eb; }
         else { p1 = fa / fb; e1 = fmal(-p1, fb, fa); up1 = (e1 > 0) != (fb < 0); sc = ea - eb; }
@@ -423,7 +422,7 @@ static long double x_arith(CPU*c, int k, long double a, long double b) {
               if (ex + 24576 > 16384) { c->fsw = (u16)((c->fsw & ~X_C1) | (rr ? X_C1 : 0)); x_exc(c, fl | X_OE | (ix ? X_PE : 0)); return sa; } }       /* unmasked OE */
             tinyA = tiny;
             if (tiny) { int ix2, rr2; long double sn = x_rdir(rc, p1, ee, sc + 24576, pcb, &ix2, &rr2, 0); if (fabsl(sn) >= 0x1p8194L) tinyA = 0; }   /* rounds up to 2^-16382: not tiny */
-            if (tiny && !(c->fcw & X_UE)) { long double sb = x_rdir(rc, p1, ee, sc + 24576, pcb, &ix, &rr, 0);
+            if (tinyA && !(c->fcw & X_UE)) { long double sb = x_rdir(rc, p1, ee, sc + 24576, pcb, &ix, &rr, 0);
               c->fsw = (u16)((c->fsw & ~X_C1) | (rr ? X_C1 : 0)); x_exc(c, fl | X_UE | (ix ? X_PE : 0)); return sb; }                                           /* unmasked UE */
         }
         if (isinf(s)) { fl |= X_OE | X_PE; ru = 1; if (x_noinf(rc, signbit(s))) { s = x_maxfin(pcb, signbit(s)); ru = 0; } }
@@ -435,8 +434,10 @@ static long double x_arith(CPU*c, int k, long double a, long double b) {
     if (k == 0 && !(c->fcw & X_UE) && s != 0 && fabsl(s) < 0x1p-16382L && isfinite(a) && isfinite(b)) {
         /* unmasked UE of an addition (a denormal or zero operand keeps it off the fast path): the sum, rounded to the precision control, exponent + 24576 */
         int ix, rr; long double sa = x_rdir(rc, s, e, 24576, pcb, &ix, &rr, 0);
-        c->fsw = (u16)((c->fsw & ~X_C1) | (rr ? X_C1 : 0)); x_exc(c, fl | X_UE | (ix ? X_PE : 0));
-        return sa;
+        if (fabsl(sa) < 0x1p8194L) {                                              /* rounding up to 2^-16382 is not tiny: the general path below */
+            c->fsw = (u16)((c->fsw & ~X_C1) | (rr ? X_C1 : 0)); x_exc(c, fl | X_UE | (ix ? X_PE : 0));
+            return sa;
+        }
     }
     if ((rc || fabsl(s) < 0x1p-16300L) && isfinite(s) && s != 0) {                 /* directed rounding, or a result near the denormal range (its grid depends on the precision control) */
         long double ee = (k == 6 && e != 0) ? (((e > 0) == (b > 0)) ? 1.0L : -1.0L) : e; int ix, rr;
@@ -459,6 +460,8 @@ static long double x_arith(CPU*c, int k, long double a, long double b) {
         if (x_noinf(rc, signbit(r))) { r = x_maxfin(pcb, signbit(r)); ru = 0; }
     }
     else if (inex) { fl |= X_PE; if (x_den(r) || r == 0) fl |= X_UE; }          /* r == 0: a tiny exact value that rounded to zero */
+    if (inex && fabsl(r) == 0x1p-16382L) {                                       /* reached on the denormal grid, but still tiny when rounded with an unbounded exponent: UE */
+        int ix, rr; if (fabsl(x_rdir(rc, s, e, 24576, pcb, &ix, &rr, 0)) < 0x1p8194L) fl |= X_UE; }
     c->fsw = (u16)((c->fsw & ~X_C1) | (ru ? X_C1 : 0)); x_exc(c, fl);
     return r;
 }

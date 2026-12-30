@@ -18,7 +18,8 @@ int main(void) {
         asm volatile("push %2; popfq; setc %b1; setz %h1; pushfq; pop %0" : "=r"(f), "=Q"(r) : "r"((a & FM) | 0x202) : "cc");
         mix(f & FM); mix(r & 0xffff);
         /* cmpxchg / xadd, register forms */
-#define CX(sfx, mod) { u64 d = a, ax = (i + k) & 1 ? a : b; asm volatile("cmpxchg" sfx " %" mod "3, %" mod "1; pushfq; pop %2" : "+a"(ax), "+r"(d), "=r"(f) : "r"(b ^ 5) : "cc"); mix(ax); mix(d); mix(f & FM); }
+#define CX(sfx, mod) { u64 d = a, ax = (i + k) & 1 ? a : b; asm volatile("cmpxchg" sfx " %" mod "3, %" mod "1; pushfq; pop %2" : "+a"(ax), "+r"(d), "=r"(f) : "r"(b ^ 5) : "cc"); /* 32-bit form: the upper half of the register that is not written (RAX if equal, the destination if not) differs between CPUs */ \
+    if (sfx[0] == 'l') { if (f & 0x40) ax = (uint32_t) ax; else d = (uint32_t) d; } mix(ax); mix(d); mix(f & FM); }
         CX("q", "q") CX("l", "k") CX("w", "w") CX("b", "b")
 #define XA(sfx, mod) { u64 d = a, q = b; asm volatile("xadd" sfx " %" mod "1, %" mod "0; pushfq; pop %2" : "+r"(d), "+r"(q), "=r"(f) :: "cc"); mix(d); mix(q); mix(f & FM); }
         XA("q", "q") XA("l", "k") XA("w", "w") XA("b", "b")

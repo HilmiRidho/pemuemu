@@ -390,8 +390,8 @@ static void j_x87_class(int m, int se, int c, u32 **sl) {
 }
 /* returns the number of forward branches in sl[] (patch with jpatch19).
  * Inline: every rounding and precision control; normal, zero and infinite operands and NaN registers, with the masked responses of x_arith() (IE, ZE, the NaN choice of
- * x_nanpick(), the sign of an exact zero). Left to the helper: an exception whose response is unmasked and stops the store (IE, ZE), a denormal or NaN memory operand,
- * a denormal register, a result that is tiny before rounding or overflows, and the reserved precision control 01. */
+ * x_nanpick(), the sign of an exact zero). Denormal registers with a nonzero finite partner too. Left to the helper: an exception whose response is unmasked and stops the store (IE, ZE, DE), a denormal or NaN memory operand,
+ * a denormal register next to a zero / infinity / NaN, a tiny result next to the smallest normal number, and the reserved precision control 01. */
 static int j_x87_arith(const JI *j, u32 **sl) {
     n_sl = 0;
     int mem = j->fx == 8, op = j->hb, mb = j->fxi, r = (mb >> 3) & 7, i = mb & 7;
@@ -458,6 +458,7 @@ static int j_x87_arith(const JI *j, u32 **sl) {
     }
     /* result: x11 = significand (bit 63 set), x12 = the bits below it (with sticky), x9 = biased exponent, x1 bit 15 = sign */
     u32 *exact0 = NULL;
+    u32 *normal = jcur;                                        /* denormal operands come back here, normalised */
     if (k == 1) {
         a_addsub(1, 0, 0, 9, 9, 10); a_movi(16, 16383); a_addsub(1, 1, 0, 9, 9, 16);
         a_log(1, 2, 0, 1, 1, 3);                               /* sign = sa ^ sb */
@@ -484,7 +485,7 @@ static int j_x87_arith(const JI *j, u32 **sl) {
         a_logsh(1, 12, 12, 4, 0, 63); a_logsh(1, 12, 12, 4, 0, 62);
     } else {
         /* make |A| >= |B| */
-        a_addsub(1, 1, 1, 31, 9, 10); u32 *ordered1 = a_bcond_fwd(8); u32 *swap1 = a_bcond_fwd(3);
+        a_addsub(1, 1, 1, 31, 9, 10); u32 *ordered1 = a_bcond_fwd(12); u32 *swap1 = a_bcond_fwd(11);   /* signed: a denormal's exponent is <= 0 */
         a_addsub(1, 1, 1, 31, 0, 2); u32 *ordered2 = a_bcond_fwd(2);
         jpatch19(swap1);
         a_mov(16, 0); a_mov(0, 2); a_mov(2, 16); a_mov(16, 1); a_mov(1, 3); a_mov(3, 16); a_mov(16, 9); a_mov(9, 10); a_mov(10, 16);
@@ -534,7 +535,8 @@ static int j_x87_arith(const JI *j, u32 **sl) {
         a_log(1, 1, 0, 12, 12, 5);                             /* the sticky bit */
     }
     u32 *round = jcur;
-    x_cmpi(9, 1); X_BAD(a_bcond_fwd(11));                      /* b.lt: tiny before rounding */
+    a_movi(10, 0);                                             /* x10 = 1: tiny with UE unmasked */
+    x_cmpi(9, 1); u32 *tiny = a_bcond_fwd(11);                 /* b.lt: tiny before rounding (below) */
     a_ldst_u(1, 1, 2, RCPU, OFF_FCW);
     a_bfm(0, 0, 3, 2, 8, 11); a_movi(16, 3); a_addsub(0, 1, 1, 31, 3, 16); u32 *other = a_bcond_fwd(1);
     /* precision 64, round to nearest even: up iff (rem | lsb) > half */
@@ -545,6 +547,7 @@ static int j_x87_arith(const JI *j, u32 **sl) {
     a_addsub(1, 1, 1, 31, 12, 31); a_cset(5, 1);               /* x5 = inexact (PE) */
     u32 *rounded = a_b_fwd();
     jpatch19(other);
+    u32 *generic = jcur;
     {   /* any other control: cut = 0 / 11 / 40 bits of x11 below the result (precision 64 / 53 / 24); x12 := the remainder left aligned, sticky in bit 0 */
         a_bfm(0, 0, 3, 2, 8, 9);                               /* w3 = PC */
         a_movi(4, 0); a_movi(16, 11); a_movi(17, 2); x_cmp(3, 17); a_csel(1, 0, 4, 16, 4);
@@ -570,9 +573,15 @@ static int j_x87_arith(const JI *j, u32 **sl) {
         a_addsub(1, 0, 0, 9, 9, 16); a_logsh(1, 11, 11, 16, 0, 63);
     }
     jpatch26(rounded);
-    x_cmpi(9, 0x7ffe); X_BAD(a_bcond_fwd(12));                 /* b.gt: overflow */
+    u32 *unmasked = a_cbz_fwd(1, 10);
+    {   /* x9 = 0: a denormal result, unless it rounded up to the smallest normal number. that one may still report UE (tiny with an unbounded exponent): helper */
+        u32 *nz = a_cbz_fwd(1, 9); x_lsr(9, 11, 63); X_BAD(a_cbz_fwd(1, 9)); jpatch19(nz);
+    }
+    x_cmpi(9, 0x7ffe); u32 *ovf = a_bcond_fwd(12);             /* b.gt: overflow (below) */
+    a_movi(2, 0);                                              /* x2 = IE / ZE / OE / UE to report */
+    { u32 *nz = a_cbz_fwd(1, 9); a_logsh(1, 2, 31, 5, 0, 4); jpatch19(nz); }   /* masked UE: tiny and inexact */
+    u32 *merge = jcur;
     x_lsr(16, 1, 15); a_andmask(16, 16, 1); a_logsh(1, 9, 9, 16, 0, 15);                     /* x9 = sign << 15 | exponent */
-    a_movi(2, 0);                                              /* x2 = IE / ZE to report */
     /* committed: x11 = significand, x9 = sign and exponent, x4 = C1, x5 = PE */
     u32 *commit = jcur;
     j_x87_slot(dst, NULL);
@@ -590,8 +599,86 @@ static int j_x87_arith(const JI *j, u32 **sl) {
         x_lsl(9, 9, 15); a_movi(11, 0); a_movi(4, 0); a_movi(5, 0); a_movi(2, 0);
         a_b(commit);
     }
+    /* ---- tiny before rounding, UE masked: shift (x11 : x12) onto the denormal grid, then the generic rounding (the grid follows the precision control) ---- */
+    jpatch19(tiny);
+    a_ldst_u(1, 1, 2, RCPU, OFF_FCW); a_bfm(0, 0, 16, 2, 4, 4);
+    u32 *um = a_cbz_fwd(0, 16);
+    {   /* just below 2^-16382 with the top bits all ones: may round to "not tiny" with an unbounded exponent, the helper decides */
+        u32 *below = a_cbz_fwd(1, 9); a_log(1, 1, 1, 16, 31, 11); x_lsr(16, 16, 40); X_BAD(a_cbz_fwd(0, 16)); jpatch19(below);
+        a_movi(4, 1); a_addsub(1, 1, 0, 4, 4, 9);              /* x4 = 1 - exponent: the shift, >= 1 */
+        a_addsub(1, 1, 1, 31, 12, 31); a_cset(5, 1);           /* x5 = sticky (x_cmpi uses x16) */
+        x_cmpi(4, 64); u32 *far = a_bcond_fwd(2);
+        a_movi(17, 64); a_addsub(1, 1, 0, 17, 17, 4); a_shv(1, 0, 12, 11, 17); a_log(1, 1, 0, 12, 12, 5); a_shv(1, 1, 11, 11, 4);
+        u32 *shifted = a_b_fwd();
+        jpatch19(far);
+        u32 *beyond = a_bcond_fwd(8);
+        a_log(1, 1, 0, 12, 11, 5); u32 *exact64 = a_b_fwd();
+        jpatch19(beyond);
+        a_movi(12, 1);
+        jpatch26(exact64);
+        a_movi(11, 0);
+        jpatch26(shifted);
+        a_movi(9, 0);
+        a_b(generic);
+    }
+    /* UE unmasked: round with an unbounded exponent; still tiny afterwards -> exponent + 24576, UE with ES and B */
+    jpatch19(um); a_movi(10, 1); a_b(generic);
+    jpatch19(unmasked);
+    {
+        a_movi(2, 0);
+        x_cmpi(9, 1); u32 *normal_after = a_bcond_fwd(10);     /* b.ge: rounded up to the smallest normal number */
+        a_movi(16, 24576); a_addsub(1, 0, 0, 9, 9, 16); a_movi(2, 0x8090);
+        jpatch19(normal_after);
+        a_b(merge);
+    }
+    /* ---- overflow, OE masked: infinity, or the largest finite number of the precision control when rounding toward it ---- */
+    jpatch19(ovf);
+a_ldst_u(1, 1, 16, RCPU, OFF_FCW); a_bfm(0, 0, 17, 16, 3, 3);
+    u32 *om = a_cbz_fwd(0, 17);
+    a_ldst_u(1, 1, 4, RCPU, OFF_FCW);                          /* x4 = fcw (x_cmpi uses x16) */
+    {
+        a_bfm(0, 0, 3, 4, 8, 9);                              /* w3 = PC */
+        a_movi(11, ~0ULL); a_movi(17, ~0ULL << 11); x_cmpi(3, 2); a_csel(1, 0, 11, 17, 11); a_movi(17, ~0ULL << 40); x_cmpi(3, 0); a_csel(1, 0, 11, 17, 11);
+        a_bfm(0, 0, 17, 4, 10, 11); x_lsr(16, 1, 15); a_andmask(16, 16, 1); a_logsh(1, 16, 16, 17, 0, 1);    /* x16 = RC << 1 | sign */
+        a_movi(17, 0xE4); a_shv(1, 1, 17, 17, 16); a_andmask(17, 17, 1);          /* does that pair stay finite? */
+        u32 *inf = a_cbz_fwd(0, 17);
+        a_movi(9, 0x7ffe); a_movi(4, 0); u32 *got = a_b_fwd();
+        jpatch19(inf);
+        a_movi(11, 1ULL << 63); a_movi(9, 0x7fff); a_movi(4, 1);
+        jpatch26(got);
+        a_movi(5, 1); a_movi(2, 8);                            /* PE, OE */
+        a_b(merge);
+    }
+    /* OE unmasked: the rounded result with the exponent - 24576, OE with ES and B */
+    jpatch19(om); a_movi(16, 24576); a_addsub(1, 1, 0, 9, 9, 16); a_movi(2, 0x8088); a_b(merge);
     /* ---- an operand that is a zero, an infinity or a NaN (a denormal leaves) ---- */
     jpatch19(odd_a); jpatch19(odd_b);
+    {   /* both operands nonzero finite, at least one a denormal, DE masked: normalise (exponent 1 - shift), set DE (the helper would set it too, if a later check leaves) */
+        u32 *no[10]; int nn = 0;
+        for (int s = 0; s < 2; s++) {
+            int m = s ? 2 : 0, e = s ? 10 : 9;
+            a_movi(16, 0x7fff); x_cmp(e, 16); no[nn++] = a_bcond_fwd(0);
+            u32 *den = a_cbz_fwd(0, e);
+            if (X87_NATIVE) { x_lsr(16, m, 63); no[nn++] = a_cbz_fwd(0, 16); }
+            u32 *ok = a_b_fwd();
+            jpatch19(den);
+            no[nn++] = a_cbz_fwd(0, m); x_lsr(16, m, 63); no[nn++] = a_cbz_fwd(1, 16);   /* zero, pseudo-denormal */
+            jpatch26(ok);
+        }
+        a_ldst_u(1, 1, 4, RCPU, OFF_FCW); a_bfm(0, 0, 16, 4, 1, 1); no[nn++] = a_cbz_fwd(0, 16);
+        a_ldst_u(1, 1, 4, RCPU, OFF_FSW); a_movi(16, 2); a_log(0, 1, 0, 4, 4, 16); a_ldst_u(1, 0, 4, RCPU, OFF_FSW);
+        for (int s = 0; s < 2; s++) {
+            int m = s ? 2 : 0, e = s ? 10 : 9;
+            u32 *den = a_cbz_fwd(0, e);
+            if (!X87_NATIVE) { if (!a_logimm(1, 1, m, m, 1ULL << 63)) jpers_bad = 1; }
+            u32 *ok = a_b_fwd();
+            jpatch19(den);
+            a_clz(1, 4, m); a_shv(1, 0, m, m, 4); a_movi(e, 1); a_addsub(1, 1, 0, e, e, 4);
+            jpatch26(ok);
+        }
+        a_b(normal);
+        for (int q = 0; q < nn; q++) jpatch19(no[q]);
+    }
     j_x87_class(0, 1, 4, sl); j_x87_class(2, 3, 5, sl);        /* x4 = class of A, x5 = class of B */
     a_movi(9, 3); x_cmp(4, 9); u32 *nan_a = a_bcond_fwd(0); x_cmp(5, 9); u32 *nan_b = a_bcond_fwd(0);
     u32 *res[4], *res0[4], *inv[4]; int nres = 0, nres0 = 0, ninv = 0;      /* res0: x11 / x9 set, nothing to report; inv: the invalid operations */

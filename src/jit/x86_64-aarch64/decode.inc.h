@@ -375,7 +375,7 @@ static int jdec_vx(JI *j, const u8 **pq, int two) {
         case 0x71: case 0x72: case 0x73: t = VXK_SHI; shape = 2; nimm = 1; sz = o == 0x71 ? 16 : o == 0x72 ? 32 : 64; break;
         case 0x6E: if (L || vv) return 0; t = VXK_MOVD; sz = W ? 8 : 4; nds = 0; special = 1; break;
         case 0x7E: if (L || vv) return 0; t = VXK_MOVDST; sz = W ? 8 : 4; nds = 0; special = 1; break;
-        case 0xD6: if (L || vv) return 0; t = VXK_MOVQST; nds = 0; special = 1; break;
+        case 0xD6: if (L || vv) return 0; if ((*p >> 6) == 3) break; t = VXK_MOVQST; nds = 0; special = 1; break;   /* register form: SN_VMOVQRR below */
         default: break;
         }
         if (t < 0 && (pp == 2 || pp == 3)) {                                                              /* F3: ss, F2: sd */
