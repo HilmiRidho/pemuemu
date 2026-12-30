@@ -13,6 +13,7 @@
 #include <sys/utsname.h>
 #include <elf.h>
 #include <stdarg.h>
+#define PEMU_HAVE_TRACE 1                  /* src/proot/ may log with core_tr when g_trace is set */
 static __thread int g_is_thread;           /* set in threads created by CLONE_THREAD */
 static __thread u64 g_clear_tid;           /* CLONE_CHILD_CLEARTID address of this thread */
 static char g_self[4096];                  /* host path of the running emulator image (re-exec, /proc/self/exe) */
