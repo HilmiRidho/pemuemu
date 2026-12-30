@@ -130,6 +130,8 @@ public class PemuService extends Service {
         env.add("HISTFILE=" + new File(files, "bash_history").getAbsolutePath());
         env.add("TERMINFO=" + terminfo.getAbsolutePath());
         env.add("PEMU_BIN=" + pemuBin);
+        // keep translated code between runs (less re-translation when a program starts again); pemu creates the folder (0700)
+        env.add("PEMU_JIT_CACHE=" + new File(home, ".pemu/jit").getAbsolutePath());
         env.add("PEMU_X11_DIR=" + x11.getAbsolutePath());
         // libvirgl_test_server.so = virglrenderer's vtest server (extracted by Android into the native lib folder, like libpemu.so)
         env.add("PEMU_VIRGL_BIN=" + ctx.getApplicationInfo().nativeLibraryDir + "/libvirgl_test_server.so");
