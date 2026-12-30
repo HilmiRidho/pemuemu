@@ -6,7 +6,7 @@ enum { JO_FB, JO_FBT, JO_NOP, JO_MOV, JO_MOVX, JO_LEA, JO_PUSH, JO_POP, JO_ALU, 
 enum { SN_PMADDWD, SN_PMADDUBSW, SN_PSADBW, SN_PMULH, SN_PMULHRSW, SN_PMULDQ, SN_PACKSS, SN_PHADD, SN_PHADDSW, SN_PSIGN, SN_SHIFT, SN_DUP, SN_PSHUFW,
        SN_BLEND, SN_BLENDV, SN_PMINMAX, SN_CVTDQ2PD, SN_PINSR, SN_PEXTR, SN_CVT2DQ, SN_PD2DQ, SN_ROUND, SN_DPP, SN_CRC32, SN_MOVMSK, SN_CMPP, SN_HFP, SN_INSERTPS, SN_UNPCK, SN_PACKUS, SN_ABS, SN_CVTPS2PD, SN_CVTPD2PS, SN_MOVDQQ,
        SN_RCP, SN_PHMINPOS, SN_MPSADBW, SN_CVTPI2F, SN_CVTF2PI, SN_PMOVMSKBM, SN_PSHUFBM, SN_PALIGNRM, SN_MOVNTQ, SN_MASKMOV,
-       SN_VSHUFPS, SN_VSHUFPD, SN_VMOVLH, SN_VMOVHL, SN_VSHLV, SN_VPERMILV, SN_VPERMD, SN_VEXTEND, SN_VCVT, SN_VRCP, SN_VHALF, SN_VBCAST128, SN_VLOAD, SN_VFMAS, SN_VMOVMSK, SN_VPINSR, SN_VCVTPH, SN_VCVTPS2PH, SN_VMASKMOV, SN_VGATHER, SN_VPMULUDQ, SN_VMOVQRR };      /* from SN_VSHUFPS on: VEX only, jg_vx2 */      /* from SN_RCP on: jg_ssen_ext */
+       SN_VSHUFPS, SN_VSHUFPD, SN_VMOVLH, SN_VMOVHL, SN_VSHLV, SN_VPERMILV, SN_VPERMD, SN_VEXTEND, SN_VCVT, SN_VRCP, SN_VHALF, SN_VBCAST128, SN_VLOAD, SN_VFMAS, SN_VMOVMSK, SN_VPINSR, SN_VCVTPH, SN_VCVTPS2PH, SN_VMASKMOV, SN_VGATHER, SN_VPMULUDQ, SN_VMOVQRR, SN_VNNI, SN_VGF };      /* from SN_VSHUFPS on: VEX only, jg_vx2 */      /* from SN_RCP on: jg_ssen_ext */
 /* JO_CRY (AES-NI, PCLMULQDQ, SHA; JI.t = NK_*) and JO_PCS (PCMP{E,I}STR{I,M}; JI.t = the opcode 0x60..0x63) are translated by native.inc.h. */
 enum { NK_AESENC, NK_AESENCLAST, NK_AESDEC, NK_AESDECLAST, NK_AESIMC, NK_AESKEYGEN, NK_CLMUL, NK_SHA1RNDS4, NK_SHA1NEXTE, NK_SHA1MSG1, NK_SHA1MSG2, NK_SHA256RNDS2, NK_SHA256MSG1, NK_SHA256MSG2 };
 /* JO_VEX kinds (JI.t): the BMI1 / BMI2 general-register instructions behind a C4 prefix. The ones that write flags come first (VX_BEXTR writes them too, but sits last so the numbers of the others stay). */
@@ -316,6 +316,15 @@ static int jdec_vx(JI *j, const u8 **pq, int two) {
     if (map < 1 || map > 3) return 0;
     u8 o = *p++;
     if (g_j32) { R = X = B = 0; vv &= 7; if (vex_w_gpr(map, o)) W = 0; }          /* i386: eight registers */ int t = -1, sz = 0, sz2 = 0, nds = 1, nimm = 0, shape = 0, scalar = 0, special = 0;   /* shape 0: reg = dst, vvvv = src1, rm = src2; 1: rm = dst, reg = src; 2: vvvv = dst, rm = src (shifts by an immediate) */
+    if (pp == 1 && L && (g_jopt & JOPT_NAT) && ((map == 2 && o >= 0xDC && o <= 0xDF) || (map == 3 && o == 0x44))) {   /* VAES, VPCLMULQDQ on ymm: hq = 2 */
+        static const u8 aes256[4] = { NK_AESENC, NK_AESENCLAST, NK_AESDEC, NK_AESDECLAST };
+        j->rex = (u8)(0x40 | R << 2 | X << 1 | B);
+        JM m; jmodrm(&p, j, &m, map == 3);
+        j->at = OT_REG; j->ar = (u8) m.reg; j->hoff = (u8) vv; j->bt = m.ismem ? OT_MEM : OT_REG; j->br = (u8) m.rm; j->hq = 2;
+        if (map == 3) j->imm = *p++;
+        j->op = JO_CRY; j->t = (u8)(map == 2 ? aes256[o - 0xDC] : NK_CLMUL); j->fr = j->fw = 0;
+        *pq = p; return 1;
+    }
     if (pp == 1 && !L && (g_jopt & JOPT_NAT) && ((map == 2 && o >= 0xDB && o <= 0xDF) || (map == 3 && (o == 0x44 || o == 0xDF || (o >= 0x60 && o <= 0x63))))) {
         /* VEX.128 AES-NI, PCLMULQDQ and PCMP{E,I}STR{I,M} (native.inc.h, hq = 1: bits 128-255 of the destination are cleared). vaesenc / vaesenclast / vaesdec / vaesdeclast / vpclmulqdq take vvvv as the first
          * source; vaesimc, vaeskeygenassist and vpcmp?str? need vvvv = 1111 (read back as 0). The 256-bit forms (VAES, VPCLMULQDQ on ymm) stay with the helper. */
@@ -502,6 +511,9 @@ static int jdec_vx(JI *j, const u8 **pq, int two) {
             if (o == 0xC4) { k = SN_VPINSR; s = 1; ni = 1; }
             else if (o == 0xC5) { k = SN_PEXTR; s = 1; ni = 1; nov = 1; ro = 1; v2 = 0; }
         }
+        if (map == 2 && pp == 1 && !W && o >= 0x50 && o <= 0x53) { k = SN_VNNI; s = o - 0x50; }      /* AVX-VNNI */
+        if (map == 2 && pp == 1 && !W && o == 0xCF) { k = SN_VGF; s = 0; }                            /* vgf2p8mulb */
+        if (map == 3 && pp == 1 && W && (o == 0xCE || o == 0xCF)) { k = SN_VGF; s = o - 0xCD; ni = 1; }  /* vgf2p8affine(inv)qb */
         if ((mo && !m3) || (ro && m3)) return 0;
         if (k >= 0) goto found_;
         v2 = 1;
@@ -589,7 +601,9 @@ static const u8 *jdec_ssen(JI *j, const u8 *op0, int p66, int pf3, int pf2, int 
     const int only66 = p66 && !pf3 && !pf2;
     int k = -1, sz = 0, nimm = 0, greg = 0;                  /* greg: 1 = the rm operand is a general register, 2 = the reg operand is */
     const int fpn = !!(g_jopt & JOPT_FPN);
-    if (fpn && map == 1 && o == 0x5B && p66 != pf3 && !pf2) { k = SN_CVT2DQ; sz = pf3; }                 /* cvtps2dq (66) / cvttps2dq (F3): sz = truncate */
+    if (map == 2 && only66 && o == 0xCF) { k = SN_VGF; sz = 0; }                                        /* gf2p8mulb */
+    else if (map == 3 && only66 && (o == 0xCE || o == 0xCF)) { k = SN_VGF; sz = o - 0xCD; nimm = 1; }  /* gf2p8affine(inv)qb */
+    else if (fpn && map == 1 && o == 0x5B && p66 != pf3 && !pf2) { k = SN_CVT2DQ; sz = pf3; }                 /* cvtps2dq (66) / cvttps2dq (F3): sz = truncate */
     else if (fpn && map == 1 && o == 0xE6 && p66 != pf2 && !pf3) { k = SN_PD2DQ; sz = p66; }             /* cvttpd2dq (66) / cvtpd2dq (F2) */
     else if ((g_jopt & JOPT_FPN) && map == 2 && pf2 && !pf3 && (o == 0xF0 || o == 0xF1)) { k = SN_CRC32; sz = o == 0xF0 ? 1 : w ? 8 : p66 ? 2 : 4; }
     else if (fpn && map == 3 && only66 && o >= 0x08 && o <= 0x0B) { k = SN_ROUND; sz = o - 0x08; nimm = 1; }

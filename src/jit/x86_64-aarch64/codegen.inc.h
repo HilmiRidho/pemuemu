@@ -139,7 +139,7 @@ static void jh_rdrand(CPU *c, u64 a) {
  * LZ_CFX: host C = x86 CF (after bt), LZ_ZFX: host Z = x86 ZF (after tzcnt/lzcnt/popcnt). Both are set by "subs xzr, x0, #1" on the helper's 0/1 result. */
 enum { LZ_CFX = 64, LZ_ZFX };
 /* cpuid / rdtsc / xgetbv / rdtscp (k = JI.t) and the string instructions (a = kind | size << 4 | rep << 8 | repne << 9): the helper works on the CPU struct */
-static u32 g_jcpt[33][4];                                  /* j_cpuid()'s table; the values are fixed for the life of the process */
+static u32 g_jcpt[34][4];                                  /* j_cpuid()'s table; the values are fixed for the life of the process */
 static u32 g_jcrct[256];                            /* CRC-32C (reflected 0x82F63B78) byte table for hosts without FEAT_CRC32 */
 static void jh_crc_build(CPU *c) {                  /* like jh_cpt_build(): the values are fixed, a second thread writes the same ones */
     for (u32 i = 0; i < 256; i++) { u32 v = i; for (int k = 0; k < 8; k++) v = (v >> 1) ^ (0x82F63B78u & (0u - (v & 1))); g_jcrct[i] = v; }
@@ -153,6 +153,8 @@ static void jh_cpt_build(CPU *c) {
         cpuid(c);
         g_jcpt[i][0] = (u32) c->r[RAX]; g_jcpt[i][1] = (u32) c->r[RBX]; g_jcpt[i][2] = (u32) c->r[RCX]; g_jcpt[i][3] = (u32) c->r[RDX];
     }
+    c->r[RAX] = 7; c->r[RCX] = 1; cpuid(c);
+    g_jcpt[33][0] = (u32) c->r[RAX]; g_jcpt[33][1] = (u32) c->r[RBX]; g_jcpt[33][2] = (u32) c->r[RCX]; g_jcpt[33][3] = (u32) c->r[RDX];
     c->r[RAX] = a; c->r[RBX] = b; c->r[RCX] = cx; c->r[RDX] = d;
     c->jcpt = &g_jcpt[0][0];
 }
@@ -1849,10 +1851,80 @@ static void jg_vgather(const JI *j) {
     for (int o = n * eb; o < 32; o += 8) a_ldst_u(3, 0, 31, RCPU, off_ymm(d, o));
     for (int o = 0; o < 32; o += 8) a_ldst_u(3, 0, 31, RCPU, off_ymm(vv, o));
 }
+/* GFNI: v<d> = v<a> * v<b> in GF(2^8) mod x^8+x^4+x^3+x+1, 16 bytes; d may be a or b. Scratch v2-v4, v7 */
+static void q_gfmul(int d, int a, int b) {
+    q_3(0x0E20E000u, 2, a, b); q_3(0x4E20E000u, 3, a, b);              /* pmull / pmull2: 16-bit products */
+    q_3(0x4E005800u, 4, 2, 3); q_3(0x4E001800u, 2, 2, 3);              /* uzp2: high bytes, uzp1: low bytes */
+    E(0x4F00E400u | 27u << 5 | 7u);                                    /* movi v7.16b, #0x1b */
+    q_3(0x0E20E000u, 3, 4, 7); q_3(0x4E20E000u, 4, 4, 7);              /* fold the high byte */
+    q_3(0x4E005800u, 7, 3, 4); q_3(0x4E001800u, 3, 3, 4); q_log(0, 2, 2, 3);
+    E(0x4F00E400u | 27u << 5 | 4u);
+    q_3(0x0E20E000u, 3, 7, 4); q_3(0x4E20E000u, 4, 7, 4);              /* and the carry of that fold */
+    q_3(0x4E001800u, 3, 3, 4); q_log(0, d, 2, 3);
+}
+/* v0 = affine(v0 or its inverse, matrix v1) ^ imm. Scratch v2-v4, v6, v7, x0 */
+static void q_gfaffine(int inv, int imm) {
+    if (inv) {                                                          /* x^254 */
+        q_log(1, 6, 0, 0);
+        for (int i = 0; i < 6; i++) { q_gfmul(6, 6, 6); q_gfmul(6, 6, 0); }
+        q_gfmul(0, 6, 6);
+    }
+    a_movi(0, 0x0707070707070707ULL); E(0x9E670000u | 0u << 5 | 6u);   /* fmov d6, x0: tbl index of matrix byte 7 */
+    a_movi(0, 0x0F0F0F0F0F0F0F0FULL); E(0x4E181C00u | 0u << 5 | 6u);   /* ins v6.d[1], x0 */
+    E(0x4F00E400u | 4u); E(0x4F00E400u | 1u << 5 | 7u);                /* v4 = 0, v7 = 1 */
+    for (int b = 0; b < 8; b++) {
+        q_3(0x4E000000u, 3, 1, 6);                                     /* tbl: matrix byte 7 - b of each qword */
+        q_log(2, 3, 3, 0); q_2(0x4E205800u, 3, 3); q_log(2, 3, 3, 7);  /* parity */
+        if (b) q_shi(6, 8, 3, 3, b);
+        q_log(1, 4, 4, 3);
+        if (b < 7) q_v3(1, 0, 6, 6, 7);
+    }
+    E(0x4F00E400u | (u32)(imm >> 5) << 16 | (u32)(imm & 31) << 5 | 3u);
+    q_log(0, 0, 4, 3);
+}
+/* sz: 0 mulb, 1 affineqb, 2 affineinvqb. vex = 0: the legacy form, the upper half of the destination is kept */
+static void jg_gf(const JI *j, int vex) {
+    const int d = j->ar, s1 = vex ? j->hoff : d, L = vex ? j->hq : 0;
+    vx2_src(j, 16 << L, 1, 5);
+    for (int h = 0; h <= L; h++) {
+        q_ldc(0, h ? OFF_YH(s1) : OFF_X(s1));
+        if (h) q_log(1, 1, 5, 5);
+        if (!j->sz) q_gfmul(0, 0, 1); else q_gfaffine(j->sz == 2, (int)(j->imm & 0xff));
+        q_stc(0, h ? OFF_YH(d) : OFF_X(d));
+    }
+    if (vex && !L) vx_hz(d);
+}
+/* AVX-VNNI. sz bit 0 = saturate, bit 1 = words (vpdpwssd) instead of bytes (vpdpbusd) */
+static void jg_vnni(const JI *j) {
+    const int d = j->ar, s1 = j->hoff, L = j->hq, sat = j->sz & 1;
+    vx2_src(j, 16 << L, 1, 5);
+    for (int h = 0; h <= L; h++) {
+        const int src = h ? 5 : 1;
+        q_ldc(0, h ? OFF_YH(s1) : OFF_X(s1)); q_ldc(6, h ? OFF_YH(d) : OFF_X(d));
+        if (!(j->sz & 2)) {
+            q_2(0x2F08A400u, 2, 0); q_2(0x0F08A400u, 3, src); q_3(0x4E609C00u, 2, 2, 3); q_2(0x4E602800u, 2, 2);   /* uxtl, sxtl, mul, saddlp */
+            q_2(0x6F08A400u, 4, 0); q_2(0x4F08A400u, 3, src); q_3(0x4E609C00u, 4, 4, 3); q_2(0x4E602800u, 4, 4);
+            q_3(0x4EA0BC00u, 2, 2, 4);                                                                              /* addp .4s */
+            q_3(sat ? 0x4EA00C00u : 0x4EA08400u, 6, 6, 2);                                                          /* sqadd / add */
+        } else {
+            q_3(0x0E60C000u, 2, 0, src); q_3(0x4E60C000u, 4, 0, src);                                              /* smull / smull2 */
+            if (!sat) { q_3(0x4EA0BC00u, 2, 2, 4); q_3(0x4EA08400u, 6, 6, 2); }
+            else {                                                                                                  /* the exact sum in 64 bits, then saturate */
+                q_2(0x4EA02800u, 2, 2); q_2(0x4EA02800u, 4, 4);
+                q_3(0x0EA01000u, 2, 2, 6); q_3(0x4EA01000u, 4, 4, 6);                                              /* saddw / saddw2 */
+                q_2(0x0EA14800u, 6, 2); q_2(0x4EA14800u, 6, 4);                                                    /* sqxtn / sqxtn2 */
+            }
+        }
+        q_stc(6, h ? OFF_YH(d) : OFF_X(d));
+    }
+    if (!L) vx_hz(d);
+}
 static void jg_vx2(const JI *j) {
     int k = j->t, sz = j->sz, L = j->hq, d = j->ar, s1 = j->hoff, imm = (int)(j->imm & 0xff), rb, off;
     switch (k) {
     case SN_VGATHER: jg_vgather(j); break;
+    case SN_VNNI: jg_vnni(j); break;
+    case SN_VGF: jg_gf(j, 1); break;
     case SN_VMASKMOV: {                                                      /* sz = lane size log2 | store << 4; only the elements whose mask (vvvv) has the top bit set touch memory */
         const int lg = sz & 15, es = 1 << lg, st = sz >> 4, n = (16 << L) / es;
         if (!st) { E(0x6F00E400u); E(0x6F00E401u); }                        /* movi v0.2d, #0 / v1 */
@@ -2067,6 +2139,7 @@ static void jg_ssen(const JI *j) {
     int rb, off, k = j->t, sz = j->sz;
     fl_flush(j->lvb);                                        /* a memory access or the shift count compare */
     if (j->sz2 == 1) { jg_vssen(j); return; }
+    if (j->t == SN_VGF) { jg_gf(j, 0); return; }
     if (k >= SN_RCP) { jg_ssen_ext(j); return; }
     if (k == SN_PEXTR) {                                     /* umov w0, v1.<b|h|s|d>[i] */
         int i = (int)(j->imm & (((j->mmx ? 8 : 16) >> sz) - 1));

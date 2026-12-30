@@ -102,7 +102,7 @@ again:;
         }
         ip += j->len;
         if (jterm(j)) break;
-        if (j->op == JO_HCI && j->fx >= 7 && ++nheavy >= JX87_MAX) break;      /* the block stays within JBLOCK_MAX words */
+        if (((j->op == JO_HCI && j->fx >= 7) || (j->op == JO_SSEN && j->t == SN_VGF && j->sz)) && ++nheavy >= JX87_MAX) break;      /* the block stays within JBLOCK_MAX words */
     }
     u64 endip = ip;
     if (!chk && n && !jterm(&ji[n - 1])) ji[n - 1].dn = (u8) jflags_dead(endip, ji, n);       /* the block ends by falling through */

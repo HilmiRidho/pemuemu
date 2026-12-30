@@ -19,8 +19,29 @@ static void n_mvn(int vd, int vn) { n_op2(0x6E205800u, vd, vn); }
 
 /* ---- AES-NI, PCLMULQDQ, SHA.  JI: t = kind (NK_*), ar = ModRM.reg (destination), hoff = first source (= ar in the legacy form, VEX.vvvv), br / bt = second source,
  * hq = VEX (bits 128-255 of the destination are cleared), imm = imm8. No flags, no general registers. */
+/* VAES / VPCLMULQDQ on ymm: the 128-bit operation on each lane; both halves of the source are read before the first write */
+static void j_crypto256(const JI *j) {
+    const int k = j->t, d = j->ar, s1 = j->hoff, ha = (int)(j->imm & 1), hb = (int)((j->imm >> 4) & 1);
+    if (j->bt == OT_MEM) fl_flush(j->lvb);
+    vx2_src(j, 32, 1, 5);
+    for (int h = 0; h < 2; h++) {
+        q_ldc(0, h ? OFF_YH(s1) : OFF_X(s1));
+        if (h) q_log(1, 1, 5, 5);
+        if (k == NK_CLMUL) {
+            if (ha && hb) n_op3(0x4EE0E000u, 0, 0, 1);
+            else { if (ha) n_ext(0, 0, 0, 8); if (hb) n_ext(1, 1, 1, 8); n_op3(0x0EE0E000u, 0, 0, 1); }
+        } else {
+            n_zero(2);
+            if (k <= NK_AESENCLAST) { n_op2(0x4E284800u, 0, 2); if (k == NK_AESENC) n_op2(0x4E286800u, 0, 0); }
+            else { n_op2(0x4E285800u, 0, 2); if (k == NK_AESDEC) n_op2(0x4E287800u, 0, 0); }
+            q_log(0, 0, 0, 1);
+        }
+        q_stc(0, h ? OFF_YH(d) : OFF_X(d));
+    }
+}
 static void j_crypto(const JI *j) {
     int k = j->t, d = j->ar, s1 = j->hoff, rb, off;
+    if (j->hq == 2) { j_crypto256(j); return; }
     if (j->bt == OT_MEM) { fl_flush(j->lvb); j_ea(j, &rb, &off); q_ldm(1, rb, off); } else q_ldc(1, OFF_X(j->br));       /* v1 = second source */
     if (k != NK_AESIMC && k != NK_AESKEYGEN) q_ldc(0, OFF_X(s1));                                                        /* v0 = first source */
     switch (k) {
@@ -1547,7 +1568,7 @@ static int j_iret_fast(int n, u32 **sl) {
     c_st(0, OFF_RIP);
     return n_sl;
 }
-/* cpuid from the table jh_cpt_build() built with the interpreter's cpuid(): rows 0..15 basic (subleaf 0), 16..19 leaf 4, 20..22 leaf 0xD, 23..31 extended, 32 zero */
+/* cpuid from the table jh_cpt_build() built with the interpreter's cpuid(): rows 0..15 basic (subleaf 0), 16..19 leaf 4, 20..22 leaf 0xD, 23..31 extended, 32 zero, 33 leaf 7 subleaf 1 */
 static void j_cpuid(void) {
     c_ld(5, (u32) offsetof(CPU, jcpt));                        /* set by jit_dispatch() before the first block runs */
     g_ld(0, RAX, 4, 0); g_ld(1, RCX, 4, 0);
@@ -1560,7 +1581,9 @@ static void j_cpuid(void) {
         a_addi32(0, 2, 1, k ? 20 : 16); out[no++] = a_cbz_fwd(0, 31);
         jpatch19(skip);
     }
-    a_addsubi_s(0, 1, 31, 0, 7, 0); skip = a_bcond_fwd(1); out[no++] = a_cbz_fwd(1, 1); jpatch19(skip);
+    a_addsubi_s(0, 1, 31, 0, 7, 0); skip = a_bcond_fwd(1);
+    a_addsubi_s(0, 1, 31, 1, 1, 0); a_movi(3, 33); a_csel(0, 0 /* eq */, 2, 3, 2);       /* leaf 7 subleaf 1: row 33 */
+    out[no++] = a_cbz_fwd(1, 1); jpatch19(skip);
     a_movw(2, 0); out[no++] = a_cbz_fwd(0, 31);
     jpatch19(ext);
     a_movi(3, 0x80000000ULL); a_addsub(0, 1, 0, 3, 0, 3);

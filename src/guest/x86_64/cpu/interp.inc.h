@@ -113,7 +113,7 @@ static void cpuid(CPU*c) {
            cc = PEMU_CPUID1_ECX | (1u << 12) | (1u << 26) | (1u << 27) | (1u << 28) | (1u << 29);                                                          /* x86-64-v2 plus PCLMULQDQ, MOVBE, AES-NI, RDRAND; no XSAVE/AVX */
         d = PEMU_CPUID1_EDX_N(pemu_ncpu()); }
     else if (leaf == 2) { a = 1; }                                                      /* one round, no cache descriptors */
-    else if (leaf == 7) { if (sub == 0) { b = PEMU_CPUID7_EBX | (1u << 5); cc = PEMU_CPUID7_ECX; } }
+    else if (leaf == 7) { if (sub == 0) { a = 1; b = PEMU_CPUID7_EBX | (1u << 5); cc = PEMU_CPUID7_ECX; } else if (sub == 1) a = PEMU_CPUID71_EAX; }
     else if (leaf == 0xD) { if (sub == 0) { a = 7; b = 832; cc = 832; } else if (sub == 1) { a = 3; b = 832; } else if (sub == 2) { a = 256; b = 576; } }                          /* structured extended features: subleaf 0 only (EAX = highest subleaf = 0); ECX / EDX clear */
     else if (leaf == 4) {                                                               /* deterministic cache parameters */
         static const u32 e[4][4] = {

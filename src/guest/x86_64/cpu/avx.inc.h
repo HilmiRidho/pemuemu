@@ -94,7 +94,7 @@ static int vx_class(int map, int pp, int op, int *ish) {
     }
     if (pp != 1) return 0;
     if (map == 2) {
-        if (op <= 0x0B || op == 0x28 || op == 0x29 || op == 0x2B || op == 0x37 || (op >= 0x38 && op <= 0x40) || (op >= 0xDC && op <= 0xDF)) return VC_NDS | VC_LANES;
+        if (op <= 0x0B || op == 0x28 || op == 0x29 || op == 0x2B || op == 0x37 || (op >= 0x38 && op <= 0x40) || (op >= 0xDC && op <= 0xDF) || op == 0xCF) return VC_NDS | VC_LANES;
         if (op >= 0x1C && op <= 0x1E) return VC_LANES;
         if (op == 0x41 || op == 0xDB) return 0 | 128;                          /* unary, 128-bit only */
         return 0;
@@ -104,7 +104,7 @@ static int vx_class(int map, int pp, int op, int *ish) {
     case 0x0A: case 0x0B: case 0x21: return VC_NDS;
     case 0x0C: *ish = 4; return VC_NDS | VC_LANES;
     case 0x0D: *ish = 2; return VC_NDS | VC_LANES;
-    case 0x0E: case 0x0F: case 0x40: case 0x41: case 0x44: return VC_NDS | VC_LANES;
+    case 0x0E: case 0x0F: case 0x40: case 0x41: case 0x44: case 0xCE: case 0xCF: return VC_NDS | VC_LANES;
     case 0x42: *ish = 3; return VC_NDS | VC_LANES;
     case 0x14: case 0x15: case 0x16: case 0x17: case 0x60: case 0x61: case 0x62: case 0x63: return VC_DIRECT;
     case 0x20: case 0x22: return VC_NDS | VC_GPRSRC;
@@ -481,6 +481,19 @@ static int vex_avx(CPU*c, I*in, int two) {
     if (in->m32) { R = X = B = 0; vv &= 7; if (vex_w_gpr(map, op)) W = 0; }
     in->rex = in->m32 ? 0 : (0x40 | (W << 3) | (R << 2) | (X << 1) | B); in->w = W;
     in->p66 = pp == 1; in->rep = pp == 2; in->repne = pp == 3;
+    if (map == 2 && pp == 1 && !W && op >= 0x50 && op <= 0x53) {       /* AVX-VNNI: vpdpbusd(s), vpdpwssd(s) */
+        M m; modrm(c, in, &m, 0);
+        Y s, a = yld(c, vv), d = yld(c, m.reg); ysrc(c, &m, L, &s);
+        for (int i = 0; i < (L ? 8 : 4); i++) {
+            const V *av = i < 4 ? &a.lo : &a.hi, *sv = i < 4 ? &s.lo : &s.hi; V *dv = i < 4 ? &d.lo : &d.hi;
+            int k = i & 3; long long t = (int32_t) dv->d[k];
+            if (op < 0x52) for (int j = 0; j < 4; j++) t += (int) av->b[4 * k + j] * (int)(int8_t) sv->b[4 * k + j];
+            else for (int j = 0; j < 2; j++) t += (long long)(int16_t) av->w[2 * k + j] * (int16_t) sv->w[2 * k + j];
+            if (op & 1) t = t > INT32_MAX ? INT32_MAX : t < INT32_MIN ? INT32_MIN : t;
+            dv->d[k] = (u32) t;
+        }
+        yst(c, m.reg, &d, L); return 0;
+    }
     int ish, cl = vx_class(map, pp, op, &ish);
     if (cl > 0 || cl == 128 || (cl == 0 && 0)) {
         int fl = cl == 128 ? 128 : cl;

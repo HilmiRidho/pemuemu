@@ -84,6 +84,10 @@ static int mmx38(CPU*c, I*in, int op, int is3a) {               /* SSSE3 on mm r
     }
     *d = r.q[0]; return 0;
 }
+/* GFNI: arithmetic in GF(2^8), polynomial x^8 + x^4 + x^3 + x + 1 */
+static u8 gf_mul(u8 a, u8 b) { u8 r = 0; for (int i = 0; i < 8; i++) { if (b & 1) r ^= a; b >>= 1; a = (u8)((a << 1) ^ ((a & 0x80) ? 0x1b : 0)); } return r; }
+static u8 gf_inv(u8 a) { u8 r = 1; for (int i = 0; i < 254; i++) r = gf_mul(r, a); return a ? r : 0; }        /* a^254 */
+static u8 gf_affine(u8 x, u64 m, u8 imm) { u8 r = 0; for (int i = 0; i < 8; i++) r |= (u8)(__builtin_parity((u8)(m >> (8 * (7 - i))) & x) << i); return r ^ imm; }
 static int sse38(CPU*c, I*in, int op, int is3a) {
     M m; V sv, *s = NULL; int imm8 = 0;
     if (!is3a && (op == 0xF0 || op == 0xF1) && !in->repne && !in->rep) {                          /* movbe r, m / m, r: a byte-swapping load / store (no register form) */
@@ -125,6 +129,13 @@ static int sse38(CPU*c, I*in, int op, int is3a) {
     modrm(c, in, &m, is3a ? 1 : 0);
     if (is3a) imm8 = *in->ip++;
     V*d = &c->x[m.reg], t = *d;
+    if (is3a ? (op == 0xCE || op == 0xCF) : op == 0xCF) {                  /* gf2p8affineqb / gf2p8affineinvqb / gf2p8mulb */
+        SRC(16);
+        V r;
+        for (int i = 0; i < 16; i++) r.b[i] = !is3a ? gf_mul(t.b[i], s->b[i]) : gf_affine(op == 0xCF ? gf_inv(t.b[i]) : t.b[i], s->q[i / 8], (u8) imm8);
+        *d = r;
+        return 0;
+    }
     if (!is3a) {
         int pm = (op >= 0x20 && op <= 0x25) || (op >= 0x30 && op <= 0x35);
         if (!pm) SRC(16);
