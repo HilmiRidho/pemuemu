@@ -69,6 +69,16 @@ static int uev_sys(u64 n, u64 a0, u64 a1, u64 a2, long *res) {
     return 0;
 }
 
+/* The guest's mprotect.  The host may refuse PROT_EXEC on a file mapping (EACCES: the file is on a noexec file system, such as the mmap cache of an image
+ * stored there, or an SELinux execmod rule).  Guest code is only read (interpreter and JIT), never run by the host, so the pages are made readable instead:
+ * Wine maps a DLL without PROT_EXEC and adds it afterwards.  The JIT is told the guest's protection (jit_post_syscall). */
+static long guest_mprotect(u64 addr, u64 len, u64 prot) {
+    long r = hs(HOP_mprotect, (long) addr, (long) len, (long) prot, 0, 0, 0);
+    if ((r == -EACCES || r == -EPERM) && (prot & PROT_EXEC))
+        r = hs(HOP_mprotect, (long) addr, (long) len, (long) ((prot & ~(u64) PROT_EXEC) | PROT_READ), 0, 0, 0);
+    return r;
+}
+
 /* ---- built-in proot hook: guest x86_64 syscalls that name a path or an identity.
  * Returns 1 and sets *res when it handled the call, 0 to let the normal translation run. */
 static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long *res) {
@@ -722,7 +732,7 @@ static long gsys_raw(CPU*c, int*noset) {
         return r;
     case 10:                                                                                    /* mprotect */
         if (ms_hit(a0, a1)) return -EPERM;
-        return hs(HOP_mprotect, (long) a0, (long) a1, (long) a2, 0, 0, 0);
+        return guest_mprotect(a0, a1, a2);
     case 28:                                                                                    /* madvise: not a discard of sealed read-only anonymous memory */
         if (ms_is_discard((long) a2) && MS_ON()) {
             u64 stop;
@@ -762,8 +772,7 @@ static long gsys_raw(CPU*c, int*noset) {
     case 331: return -EINVAL;                                                                                /* pkey_free: no key was ever allocated */
     case 329: if ((int) a3 != -1) return -EINVAL;                                                            /* pkey_mprotect(addr, len, prot, -1) is mprotect */
               if (ms_hit(a0, a1)) return -EPERM;
-              r = hs(HOP_mprotect, (long) a0, (long) a1, (long) a2, 0, 0, 0);
-              return r;
+              return guest_mprotect(a0, a1, a2);
     /* rseq: an emulator cannot restart a critical section on preemption, so claiming it would corrupt per-CPU data.  ENOSYS makes glibc and others fall back.
      * Every thread of every glibc program asks, and nothing is wrong with that: not written to .pemu/pemu.log (seccomp is answered by sc_call). */
     case 334: log_noted = 1; return -ENOSYS;
