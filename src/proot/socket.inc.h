@@ -179,6 +179,12 @@ static int sock_hook(int op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
     if (fakeroot && (op == PEMU_S_BIND || op == PEMU_S_CONNECT || op == PEMU_S_SENDTO || op == PEMU_S_SENDMSG || op == PEMU_S_SENDMMSG || op == PEMU_S_ACCEPT || op == PEMU_S_ACCEPT4)) idtab_sync();   /* peers look our fake ids up by pid */
     switch (op) {
     case PEMU_S_BIND: case PEMU_S_CONNECT:
+        /* Android refuses bind() on a netlink socket to an app (EACCES).  For a subscription to route events (family AF_NETLINK = 16, nl_groups != 0)
+         * answer success and leave the socket unbound: no event ever arrives.  Wine's nsiproxy does this at start. */
+        if (op == PEMU_S_BIND && a1 && (unsigned) a2 >= 12 && *(const uint16_t*) a1 == 16 && ((const uint32_t*) a1)[2] != 0) {
+            r = hs(HOP_bind, (long) a0, (long) a1, (long) a2, 0, 0, 0);
+            RET(r == -EACCES ? 0 : r);
+        }
 #ifdef PEMU_HAVE_TRACE   /* core_tr / g_trace exist only with the Linux layer (not in tests/unit) */
         if (g_trace && op == PEMU_S_CONNECT && a1 && (unsigned) a2 >= 3 && (unsigned) a2 <= sizeof su) {   /* debug: the guest's address, before translation */
             const struct sockaddr_un *g = (const void*) a1;
