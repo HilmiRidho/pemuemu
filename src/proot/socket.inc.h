@@ -86,6 +86,8 @@ static int unix_prep(const void *a, unsigned len, struct sockaddr_un *o, unsigne
     if (s->sun_family != AF_UNIX || !s->sun_path[0]) return 0;
     char gp[sizeof s->sun_path + 1]; size_t n = len - 2; if (n > sizeof s->sun_path) n = sizeof s->sun_path;
     memcpy(gp, s->sun_path, n); gp[n] = 0;
+    /* test workaround: there is no nscd here; answer as a missing socket without translating the path (wineboot dies in that step) */
+    if (!strcmp(gp, "/var/run/nscd/socket")) return -ENOENT;
     char host[PEMU_HP];
     long pr = core_path(AT_FDCWD, gp, follow, host, sizeof host, NULL);
     if (pr < 0) return (int) pr;                       /* ELOOP, ENAMETOOLONG ...: answer as the kernel would; passing the GUEST path on would have the host resolve it (reproduced: connect() reached a host socket where open() said ELOOP) */
