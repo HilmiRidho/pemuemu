@@ -35,10 +35,9 @@ static int core_slot(void) {
 }
 /* Add a bind.  Returns 0, or -errno: -ENOSPC table full, -ENOENT/-... host path unusable, -EINVAL guest path not absolute.
  * A slot freed by umount (or by chroot) is reused, so mount/umount cycles never exhaust the table. */
-static int add_bind(const char *h, const char *g) {
-    char rh[PATH_MAX], gg[PATH_MAX];
+static int add_bind_real(const char *rh, const char *g) {     /* rh is taken as it is: it need not exist (/dev/log) */
+    char gg[PATH_MAX];
     if (g[0] != '/') return -EINVAL;
-    if (!realpath(h, rh)) return -(errno ? errno : ENOENT);
     int slot = core_slot(); if (slot < 0) return -ENOSPC;
     snprintf(gg, sizeof gg, "%s", g); core_norm(gg);
     struct core_bind *b = &core_b[slot];
@@ -50,6 +49,13 @@ static int add_bind(const char *h, const char *g) {
     if (slot == core_nb) core_nb++;
     tab_end();
     return 0;
+}
+
+static int add_bind(const char *h, const char *g) {
+    char rh[PATH_MAX];
+    if (g[0] != '/') return -EINVAL;
+    if (!realpath(h, rh)) return -(errno ? errno : ENOENT);
+    return add_bind_real(rh, g);
 }
 
 /* The mount that serves a canonical guest path: the longest matching bind, the most recently added one on a tie (index 0 = the

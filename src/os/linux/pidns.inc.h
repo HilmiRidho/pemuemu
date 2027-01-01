@@ -646,6 +646,55 @@ static int pns_reaper(void) {
     host_exit(WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st));
 }
 
+/* ---- /dev/log.  The kernel makes no such node: it is the socket a syslog daemon bind()s (net/unix/af_unix.c, unix_bind_bsd).  The guest's /dev is the
+ * host's, where a session cannot create it, so on a host without one the guest path /dev/log is bound to <session dir>/log.  There the monitor binds a
+ * real datagram socket, and the host kernel gives the guest the usual behaviour: stat shows a socket, connect/sendto work, and a daemon in the guest
+ * takes over with unlink + bind.  An init session gets the empty place only: its init makes /dev/log itself. */
+static int devlog_fd = -1, devlog_out = -1;
+static void devlog_drain(int s) {
+    (void) s;
+    int e = errno; char b[8192]; long n;
+    while ((n = hs(HOP_recvfrom, devlog_fd, (long) b, sizeof b - 1, MSG_DONTWAIT, 0, 0)) >= 0) {
+        if (devlog_out < 0) continue;
+        while (n > 0 && (b[n - 1] == '\n' || b[n - 1] == 0)) n--;
+        b[n++] = '\n';
+        if (host_write(devlog_out, b, (size_t) n) < 0) devlog_out = -1;
+    }
+    errno = e;
+}
+/* before the guest is forked: it inherits the bind, and its first connect() cannot be too early */
+static void devlog_open(void) {
+    size_t gl; int raw; struct stat st;
+    core_pick("/dev/log", &gl, &raw);
+    if (!raw || host_stat("/dev/log", &st) == 0) return;   /* the user's own bind or /dev, or the host has a /dev/log: leave it */
+    char p[PATH_MAX];
+    if (snprintf(p, sizeof p, "%s/log", pns_dir) >= (int) sizeof p) return;
+    if (!con_want) {
+        struct sockaddr_un u; memset(&u, 0, sizeof u); u.sun_family = AF_UNIX;
+        int d = -1;
+        if ((size_t) snprintf(u.sun_path, sizeof u.sun_path, "%s", p) >= sizeof u.sun_path) {
+            if ((d = host_open(pns_dir, O_PATH | O_DIRECTORY | O_CLOEXEC)) < 0) return;
+            snprintf(u.sun_path, sizeof u.sun_path, "/proc/self/fd/%d/log", d);
+        }
+        devlog_fd = (int) hs(HOP_socket, AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, 0, 0, 0);
+        if (devlog_fd >= 0 && (hs(HOP_bind, devlog_fd, (long) &u, sizeof u, 0, 0, 0) != 0 || chmod(p, 0666) != 0)) { host_close(devlog_fd); devlog_fd = -1; }
+        if (d >= 0) host_close(d);
+        if (devlog_fd < 0) return;
+    }
+    (void) add_bind_real(p, "/dev/log");
+}
+/* in the monitor: read on SIGIO, so that a sender never blocks on a full queue */
+static void devlog_serve(void) {
+    if (devlog_fd < 0) return;
+    const char *f = getenv("PEMU_SYSLOG");
+    if (f && f[0] == '/') devlog_out = host_open(f, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600);
+    struct sigaction sa; memset(&sa, 0, sizeof sa); sigemptyset(&sa.sa_mask); sa.sa_handler = devlog_drain; sa.sa_flags = SA_RESTART;
+    sigaction(SIGIO, &sa, NULL);
+    host_fcntl(devlog_fd, 8 /*F_SETOWN*/, host_getpid());
+    host_fcntl(devlog_fd, F_SETFL, O_ASYNC | O_NONBLOCK);
+    devlog_drain(0);
+}
+
 /* Returns 0 only in the new guest process (number 1, or 2 below pns_reaper); the caller of this never leaves it. */
 static int pns_session(int reap) {
     if (!pns_dir[0]) { core_err("pemu: PID namespace: no session directory (set PEMU_TMPDIR, or use --host-pids)\n"); return -1; }
@@ -659,6 +708,7 @@ static int pns_session(int reap) {
     int mine = (int) getpgrp(), tpg = 0, tty = hs(HOP_ioctl, 0, 0x540F /*TIOCGPGRP*/, (long) &tpg, 0, 0, 0) == 0 && tpg == mine, fst = 0;
     if (con_m >= 0 && con_st) *con_st = con_boot;
     struct sigaction chld; pns_chld_dfl(&chld);
+    devlog_open();
     pid_t g = host_fork();
     if (g < 0) { core_err("pemu: fork: %s\n", strerror(errno)); return -1; }
     if (g == 0) {
@@ -668,10 +718,12 @@ static int pns_session(int reap) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         if (getppid() != self) host_exit(1);
         con_child();
+        if (devlog_fd >= 0) { host_close(devlog_fd); devlog_fd = -1; }
         return reap ? pns_reaper() : 0;
     }
     pns_fork_parent(&f, g);
     pns_init_first = g;
+    devlog_serve();
     struct sigaction sa; memset(&sa, 0, sizeof sa); sigemptyset(&sa.sa_mask);
     sa.sa_handler = SIG_IGN; sigaction(SIGINT, &sa, NULL); sigaction(SIGQUIT, &sa, NULL); sigaction(SIGTTOU, &sa, NULL);
     sa.sa_sigaction = pns_init_fwd; sa.sa_flags = SA_SIGINFO;

@@ -84,6 +84,7 @@ pemu is **not a security boundary**.
 | `PEMU_ROOTFS_DIR` | rootfs folder |
 | `PEMU_TMPDIR=/abs` | FUSE cache, `/dev/shm`, SysV IPC (default `~/.pemu/tmp`, never host `/tmp`; prefer tmpfs) |
 | `PEMU_ALLOW_UNCHECKED=1` | install downloads without a SHA-256 |
+| `PEMU_SYSLOG=/abs` | on a host without `/dev/log`, `pemu login` provides the socket; append what arrives there to this host file (default: dropped) |
 | `PEMU_JIT=0` | disable the JIT |
 | `PEMU_JIT_CACHE=/abs` | keep translated blocks (off by default) |
 | `PEMU_JIT_OPT=MASK` | toggle optional translations (debugging) |

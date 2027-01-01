@@ -35,6 +35,8 @@ static void core_placeholder(const char *g, mode_t type) {
  * followed unless the guest path ends in '!'), a missing host path is a warning, not an error. */
 static int bind_user(const char *h, const char *g, int must) {
     char rh[PATH_MAX], gg[PATH_MAX], gc[PATH_MAX];
+    /* execve: the session's /dev/log (pidns.inc.h).  Its host file may be gone (rm /dev/log) or be a guest's symlink: never resolve it on the host */
+    if (core_reexec && g && !strcmp(g, "/dev/log!")) return add_bind_real(h, "/dev/log") < 0 ? -1 : 0;
     if (!realpath(h, rh)) {
         if (must && !getenv("PROOT_IGNORE_MISSING_BINDINGS")) core_note(PEMU_WARNING, "can't sanitize binding \"%s\": %s", h, strerror(errno));
         return -1;
