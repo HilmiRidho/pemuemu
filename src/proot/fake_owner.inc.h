@@ -27,7 +27,8 @@ static void fcap_kill(const char *host, int follow) {
     (void) chmod(host, st.st_mode & 07777);
 }
 static void fcap_kill_fd(int fd) { char p[40]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd); fcap_kill(p, 1); }
-struct own_ov { int valid; uint32_t uid, gid; };      /* owner found by a stat: valid = 0 means "use the normal mapping" */
+struct own_ov { int valid; uint32_t uid, gid; int hasmode; uint32_t mode; };      /* owner found by a stat: valid = 0 means "use the normal mapping"; mode: permission bits the host file does not have (ext2 mount) */
+static int e2m_sown(const char *h, int set, uint32_t *u, uint32_t *g);             /* owners of symlinks, FIFOs, sockets in an ext2 mount (ext2mount.inc.h) */
 static int own_off = -1;                              /* -1: not decided yet (the environment is read once) */
 static int own_on(void) {
     if (!fakeroot || !core_on) return 0;
@@ -103,10 +104,10 @@ static void own_chown(const char *host, int follow, int fd, unsigned long uid, u
      * would lose one half.  The lock covers that read-modify-write (a plain read, as stat does, is one atomic getxattr and
      * needs none).  Between separate pemu processes (a fork) only the inode's xattr is shared, so there it stays best effort. */
     while (__sync_lock_test_and_set(&ownlk, 1)) sched_yield();
-    if (own_get(host, follow, fd, &u, &g) != 0) { u = PEMU_UID(st.st_uid); g = PEMU_GID(st.st_gid); }   /* what the guest saw until now */
+    if (own_get(host, follow, fd, &u, &g) != 0 && (fd >= 0 || e2m_sown(host, 0, &u, &g) != 0)) { u = PEMU_UID(st.st_uid); g = PEMU_GID(st.st_gid); }   /* what the guest saw until now */
     if (nu != (uint32_t) -1) u = nu;
     if (ng != (uint32_t) -1) g = ng;
-    (void) own_set(host, follow, fd, u, g);
+    if (own_set(host, follow, fd, u, g) != 0 && fd < 0) (void) e2m_sown(host, 1, &u, &g);
     __sync_lock_release(&ownlk);
 }
 /* stat by descriptor: fill *ov when the file has a record */

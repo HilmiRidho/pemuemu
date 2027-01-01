@@ -20,7 +20,7 @@ static long fl_h2g(long f) {
 static void cv_stat(const struct stat*s, u8*g, const struct own_ov*ov) {   /* ov: fake owner of the file, or NULL */
     memset(g, 0, 144);
     *(u64*)(g + 0) = s->st_dev; *(u64*)(g + 8) = s->st_ino; *(u64*)(g + 16) = s->st_nlink;
-    *(u32*)(g + 24) = s->st_mode; *(u32*)(g + 28) = ov && ov->valid ? ov->uid : PEMU_UID(s->st_uid); *(u32*)(g + 32) = ov && ov->valid ? ov->gid : PEMU_GID(s->st_gid);
+    *(u32*)(g + 24) = ov && ov->hasmode ? (s->st_mode & ~07777u) | ov->mode : s->st_mode; *(u32*)(g + 28) = ov && ov->valid ? ov->uid : PEMU_UID(s->st_uid); *(u32*)(g + 32) = ov && ov->valid ? ov->gid : PEMU_GID(s->st_gid);
     *(u64*)(g + 40) = s->st_rdev; *(s64*)(g + 48) = s->st_size; *(s64*)(g + 56) = s->st_blksize; *(s64*)(g + 64) = s->st_blocks;
     *(s64*)(g + 72) = s->st_atim.tv_sec; *(s64*)(g + 80) = s->st_atim.tv_nsec;
     *(s64*)(g + 88) = s->st_mtim.tv_sec; *(s64*)(g + 96) = s->st_mtim.tv_nsec;
@@ -44,7 +44,7 @@ static long g_stat(long dirfd, const char*p, u8*out, long flags) {
     struct stat st;
     struct own_ov ov = {0};
     long r = callat_ov(HOP_newfstatat, dirfd, p, !(flags & 0x100), (long) &st, flags, 0, 0, &ov);
-    if (r == 0) { proc_owner(p, &st, &ov); cv_stat(&st, out, &ov); }
+    if (r == 0) { e2m_devfix(dirfd, p, (int) dirfd, !(flags & 0x100), &st); proc_owner(p, &st, &ov); cv_stat(&st, out, &ov); }
     return r;
 }
 #ifndef MAP_FIXED_NOREPLACE

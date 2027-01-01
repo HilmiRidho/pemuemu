@@ -140,8 +140,9 @@ static long fcap_list(const char *path, int fd, int follow, uint64_t gbuf, uint6
     for (long i = 0; i < n; i += (long) strlen(raw + i) + 1) {
         const char *s = raw + i;
         if (core_on) {
-            if (!strcmp(s, PEMU_OWN_XA) || !strcmp(s, "security.capability")) continue;
+            if (!strcmp(s, PEMU_OWN_XA) || !strcmp(s, "security.capability") || !strcmp(s, "user.pemu.dev")) continue;
             if (!strcmp(s, PEMU_FCAP_XA)) s = "security.capability";
+            else if (!strncmp(s, "user.pemu.x.", 12)) s += 12;               /* security.* / trusted.* in an ext2 mount (ext2mount.inc.h) */
         }
         size_t l = strlen(s) + 1; if (k + l > sizeof out) return -E2BIG;
         memcpy(out + k, s, l); k += l;

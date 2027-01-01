@@ -136,12 +136,12 @@ struct fuse_tab_e { volatile uint32_t used; char g[PATH_MAX], h[PATH_MAX]; char 
 #define FUSE_OPT_DEFAULT_PERMS 2u
 struct fuse_minfo { char fs[64], src[128]; uint32_t flags, uid, gid, opts; int idx; };
 #define SQ_NLOOP 32                                         /* loop devices of a session (loopdev.inc.h) */
-struct sq_loop { volatile uint32_t used, kind, ino, flags, mounts; uint64_t off, szlimit, size; char h[PATH_MAX], name[64]; };      /* kind: 0 = no backing file, 1 = a host file (h), 2 = a file of the image (ino) */
+struct sq_loop { volatile uint32_t used, kind, ino, flags, mounts, gone; uint64_t off, szlimit, size, hdev, hino; char h[PATH_MAX], name[64]; };      /* kind: 0 = no backing file, 1 = a host file (h), 2 = a file of the image (ino) */
 /* virtual scheduling of rtemu.inc.h: shared by the processes of the session */
 #define RTE_N 256
 struct rte_ent { int tid, policy, prio, nice, has_policy, has_nice; uint64_t start; };
 struct rte_shared { volatile uint32_t lock; struct rte_ent e[RTE_N]; };
-struct fuse_tab { struct rte_shared rte; volatile uint32_t gen, lpseen; struct fuse_tab_e e[FUSE_NTAB]; struct sq_loop lp[SQ_NLOOP]; volatile uint32_t no_mntns; };       /* lpseen: a loop device was ever opened (loopdev.inc.h) */       /* the shared table of mounts: gen is odd while an edit runs */
+struct fuse_tab { struct rte_shared rte; volatile uint32_t gen, lpseen; struct fuse_tab_e e[FUSE_NTAB]; struct sq_loop lp[SQ_NLOOP]; volatile uint32_t no_mntns; int64_t e2free[FUSE_NTAB], e2bs[FUSE_NTAB], e2ifree[FUSE_NTAB], e2dir[FUSE_NTAB]; volatile uint32_t e2ndev, e2ndacl, e2nmode, e2nspec, e2nosync, nsqm; };       /* lpseen: a loop device was ever opened (loopdev.inc.h) */       /* the shared table of mounts: gen is odd while an edit runs */
 static char fuse_base[PATH_MAX];                        /* "<tmp>/.pemu-fuse-<uid>-<pid>/" (trailing slash, a real path); "" = FUSE off */
 static size_t fuse_bl;
 static pid_t fuse_owner;                                /* the launching pemu: removes fuse_base when the session ends */
@@ -162,7 +162,12 @@ static struct fuse_srv fuse_s[4]; static int fuse_nsrv;                         
 static inline int sqm_on(const char *h) { return fuse_bl && !memcmp(h, fuse_base, fuse_bl) && h[fuse_bl] == 'm' && h[fuse_bl + 1] == 'n' && h[fuse_bl + 2] == 't' && h[fuse_bl + 3] == '/'; }
 static inline int fuse_on(const char *host) { return fuse_bl && !memcmp(host, fuse_base, fuse_bl) && !(host[fuse_bl] == 'm' && host[fuse_bl + 1] == 'n' && host[fuse_bl + 2] == 't' && (host[fuse_bl + 3] == '/' || !host[fuse_bl + 3])); }
 static uint64_t fuse_h64(const char *s, size_t n) { uint64_t h = 1469598103934665603ULL; for (size_t i = 0; i < n; i++) { h ^= (uint8_t) s[i]; h *= 1099511628211ULL; } return h; }
-static void fuse_atfork_child(void) { fuse_lk = 0; fuse_slk = 0; }
+static volatile int e2m_lk;                             /* ext2mount.inc.h */
+static long e2m_statfs(long r, const char *gpath, int fd, uint64_t *sf);
+static void e2m_devfix(long dfd, const char *p, int fd, int follow, struct stat *st);
+static void e2m_devdirents(int fd, uint8_t *buf, long len);
+static __thread int e2m_lazy;                           /* this umount2 has MNT_DETACH: no busy check */
+static void fuse_atfork_child(void) { fuse_lk = 0; fuse_slk = 0; e2m_lk = 0; }
 static void fuse_slock(void) { while (__sync_lock_test_and_set(&fuse_slk, 1)) sched_yield(); }
 static void fuse_sunlock(void) { __sync_lock_release(&fuse_slk); }
 

@@ -74,6 +74,7 @@ static int l2s_link(long od, const char *o, int ofol, long nd, const char *n, lo
     if (rc == 0 && symlink(inter, hn) < 0) rc = -errno;
     *x = rc; return 1;
 }
+static void e2m_ovfix(const char *h, int fd, uint32_t mode, struct own_ov *ov);      /* ext2mount.inc.h */
 /* ov != NULL (stat family): *ov is filled with the fake owner of the file when it has one (see fake_owner.inc.h) */
 static long callat_ov(long nr, long dfd, const char *p, int follow, long a2, long a3, long a4, long a5, struct own_ov *ov) {
     char host[PEMU_HP]; int tfd; unsigned long own_u = 0, own_g = 0;
@@ -101,6 +102,7 @@ static long callat_ov(long nr, long dfd, const char *p, int follow, long a2, lon
             uint64_t dk = nr == HOP_newfstatat ? dev_key(((const struct stat *) a2)->st_dev)                       /* host struct stat: st_dev first */
                         : dev_key_mm(((const uint32_t *) a4)[34], ((const uint32_t *) a4)[35]);                  /* statx: stx_dev_major @136, stx_dev_minor @140 */
             ov->valid = own_get_dev(host, follow, -1, dk, &ov->uid, &ov->gid) == 0;
+            e2m_ovfix(host, -1, nr == HOP_newfstatat ? ((const struct stat *) a2)->st_mode : *(const uint16_t *) ((const char *) a4 + 28), ov);
         }
     }
     if (tfd >= 0) host_close(tfd);

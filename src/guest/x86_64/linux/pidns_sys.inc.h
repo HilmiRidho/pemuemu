@@ -740,7 +740,13 @@ static long pcap_statfd(const char *path, long hostflags) {
     }
     return bytes_fd("pemu-procstatus", out, o, hostflags);
 }
+static long gsys_nowt(CPU*c, int*noset);
 static long gsys_body(CPU*c, int*noset) {
+    long r = gsys_nowt(c, noset);
+    if (lp_on()) e2m_wt_flush();                                              /* ext2 mounted -o sync (proot/ext2mount.inc.h) */
+    return r;
+}
+static long gsys_nowt(CPU*c, int*noset) {
     if (!pns_dir[0]) return gsys_raw(c, noset);
     u64 n = c->r[RAX];
     if (n == 272 && (c->r[RDI] & (PNS_CLONE_NEWPID | PNS_CLONE_NEWNS))) return pns_unshare(c, noset);

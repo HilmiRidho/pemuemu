@@ -183,12 +183,29 @@ static long core_mount_any(const char *src, const char *tgt, const char *fstype,
     { long sr; if (sqm_mount(src, tgt, fstype, flags, data, &sr)) return sr; }              /* squashfs, tmpfs, remount, propagation, pseudo file systems (loopdev.inc.h) */
     return core_mount(src, tgt, flags);
 }
+static int e2m_in_use(const char *root);
+static long core_ext2_writeback(const char *gc) {
+    char fh[PATH_MAX]; fh[0] = 0; int best = -1;
+    core_lock();
+    for (int i = 1; i < core_nb; i++) if (!core_b[i].off && !strcmp(core_b[i].g, gc) && (best < 0 || core_b[i].ord > core_b[best].ord)) best = i;
+    if (best >= 0) snprintf(fh, sizeof fh, "%s", core_b[best].h);
+    core_unlock();
+    if (!fh[0] || !lp_on() || !sqm_on(fh)) return 0;
+    int whole = !fh[sqm_rootlen(fh)];                     /* the mount itself, not a bind of a directory in it */
+    fh[sqm_rootlen(fh)] = 0;
+    char meta[PATH_MAX + 8]; snprintf(meta, sizeof meta, "%s.meta", fh);
+    if (whole && !e2m_lazy && access(meta, F_OK) == 0 && e2m_in_use(fh)) return -EBUSY;
+    long r = e2m_writeback(fh);
+    if (r < 0) log_error("umount %s: the ext2 file system could not be saved: %s", gc, strerror((int) -r));
+    return r;
+}
 static long core_umount(const char *tgt) {
     if (!core_on || !tgt || !PEMU_CAPABLE(PCAP_SYS_ADMIN)) return PLOG_REFUSE(EPERM, "umount: needs a rootfs and fake root");
     char h[PEMU_HP], gc[PATH_MAX];
     long r = core_path(AT_FDCWD, tgt, 0, h, sizeof h, gc); if (r < 0) return r;
     if (r == 1) return PLOG_REFUSE(EPERM, "umount: target is a raw bind (/dev /proc /sys)");
     char fh[PATH_MAX]; fh[0] = 0; int tb = 0;
+    if ((r = core_ext2_writeback(gc)) < 0) return r;       /* before the mount goes: when it cannot be saved, it stays */
     core_lock();
     int best = -1;                                   /* the most recent mount of this path is the one on top: it goes first */
     for (int i = 1; i < core_nb; i++)

@@ -23,6 +23,8 @@ static int proc_task_dir(const char *p) {
     }
     return 0;
 }
+static __thread const void *e2m_walker;        /* set while a permission check resolves a path (ext2mount.inc.h): every directory walked through needs search permission */
+static long e2m_search(const char *gdir);
 static long canon(const char *base, const char *path, int follow, char *cur, unsigned rf) {
     char rest[PEMU_HP], nr[PEMU_HP]; int links = 0;
     const unsigned conf = rf & (PEMU_RS_BENEATH | PEMU_RS_IN_ROOT);
@@ -45,6 +47,7 @@ static long canon(const char *base, const char *path, int follow, char *cur, uns
         size_t n = (size_t)(e - p);
         char *q = e; while (*q == '/') q++;
         int last = !*q, slash = last && *e == '/';
+        if (e2m_walker) { long se = e2m_search(cur); if (se) return se; }
         if (n == 1 && p[0] == '.') { p = e; continue; }
         if (n == 2 && p[0] == '.' && p[1] == '.') {
             if (conf && !strcmp(cur, anchor)) { if (rf & PEMU_RS_BENEATH) return -EXDEV; p = e; continue; }   /* IN_ROOT: ".." stays put */

@@ -173,6 +173,10 @@ static long sendmsg1(long fd, const struct msghdr *g, long flags) {
     return r;
 }
 /* 1 = handled (*res set), 0 = let the normal translation run. Same argument order as the syscall. */
+#ifdef PEMU_HAVE_TRACE   /* only with the Linux layer (not in tests/unit) */
+static int e2m_bind_watch(void);                                 /* a writable ext2 mount: note who binds what in it (ext2mount.inc.h) */
+static void e2m_bound(uint64_t addr, uint64_t len);
+#endif
 static int sock_hook(int op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, long *res) {
 #define RET(x) do { *res = (x); return 1; } while (0)
     struct sockaddr_un su; unsigned sl = 0; int tfd = -1, e; long r;
@@ -196,8 +200,16 @@ static int sock_hook(int op, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
         if (g_trace && op == PEMU_S_CONNECT) core_tr("pemu: connect prep=%d host=\"%s\"\n", e, e == 1 ? su.sun_path : "");
 #endif
         if (e < 0) RET(e);
-        if (e == 0) return 0;
+        if (e == 0) {                                            /* the address as it is (a relative name) */
+#ifdef PEMU_HAVE_TRACE
+            if (op == PEMU_S_BIND && e2m_bind_watch()) { r = hs(HOP_bind, (long) a0, (long) a1, (long) a2, 0, 0, 0); if (r == 0) e2m_bound(a1, a2); RET(r); }
+#endif
+            return 0;
+        }
         r = hs(op == PEMU_S_BIND ? HOP_bind : HOP_connect, (long) a0, (long) &su, (long) sl, 0, 0, 0);
+#ifdef PEMU_HAVE_TRACE
+        if (op == PEMU_S_BIND && r == 0 && e2m_bind_watch()) e2m_bound(a1, a2);
+#endif
 #ifdef PEMU_HAVE_TRACE   /* core_tr / g_trace exist only with the Linux layer (not in tests/unit) */
         if (g_trace && op == PEMU_S_CONNECT) core_tr("pemu: connect host result=%ld\n", r);
 #endif

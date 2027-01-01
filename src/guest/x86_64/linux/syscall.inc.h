@@ -161,7 +161,7 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     if ((n == 21 || n == 269 || n == 439) && core_fuse_access(n, a0, a1, a2, a3, res)) return 1;                  /* access of a FUSE mount: ACCESS (mount.inc.h) */
     if (n == 8 && core_fuse_lseek(a0, a1, a2, res)) return 1;                                                      /* SEEK_DATA / SEEK_HOLE of a FUSE file: LSEEK */
     switch (n) {
-    case 217: RET(hs(HOP_getdents64, (long) a0, (long) a1, (long) a2, 0, 0, 0));
+    case 217: { long r = hs(HOP_getdents64, (long) a0, (long) a1, (long) a2, 0, 0, 0); e2m_devdirents((int) a0, (uint8_t*) a1, r); RET(r); }
     case 2:   { long hf = fl_g2h((long) a1); if (is_cpuinfo(p0, hf)) return 0;
                 RET(core_open(AT_FDCWD, p0, hf, (long) a2, 0)); }
     case 85:  RET(core_open(AT_FDCWD, p0, O_CREAT | O_WRONLY | O_TRUNC, (long) a1, 0));
@@ -188,7 +188,7 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     case 161: RET(core_chroot(p0));
     case 472: RET(core_fchroot((long) a0, (unsigned) a1));      /* fchroot(fd, flags): chroot() by fd, emulated like chroot (mount.inc.h) */
     case 165: RET(core_mount_any(p0, p1, (const char*) a2, (unsigned long) a3, (const char*) a4));   /* mount: MS_BIND (edits the bind table) and "fuse" (fuse.inc.h) */
-    case 166: RET(core_umount(p0));                              /* umount2 */
+    case 166: e2m_lazy = (a1 & 2 /* MNT_DETACH */) != 0; RET(core_umount(p0));  /* umount2 */
 #ifdef HOP_fanotify_mark
     case 301: RET(core_fanotify_mark(HOP_fanotify_mark, (long) a0, (long) a1, (long) a2, (long) a3, (const char*) a4));
 #endif
@@ -213,9 +213,15 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     case 280: RET(core_callat(HOP_utimensat, (long) a0, p1, !(a3 & 0x100), (long) a2, (long) a3, 0, 0));
     case 332: { struct own_ov ov = {0}; long r = callat_ov(HOP_statx, (long) a0, p1, !(a2 & 0x100), (long) a2, (long) a3, (long) a4, 0, &ov);
                 if (r == 0 && fakeroot) { u32 *b = (u32*) a4; b[5] = ov.valid ? ov.uid : PEMU_UID(b[5]); b[6] = ov.valid ? ov.gid : PEMU_GID(b[6]); }
+                if (r == 0 && ov.hasmode) { uint8_t *b = (uint8_t*) a4; uint16_t md; memcpy(&md, b + 28, 2); md = (uint16_t) ((md & ~07777u) | ov.mode); memcpy(b + 28, &md, 2); }
+                if (r == 0) {                                                     /* a device node of an ext2 mount */
+                    struct stat st; memset(&st, 0, sizeof st); uint8_t *b = (uint8_t*) a4; uint16_t md; memcpy(&md, b + 28, 2); st.st_mode = md; memcpy(&st.st_size, b + 40, 8);
+                    e2m_devfix((long) a0, (const char*) a1, (int) a0, !(a2 & 0x100), &st);
+                    if ((st.st_mode & S_IFMT) != (md & S_IFMT)) { md = (uint16_t) st.st_mode; memcpy(b + 28, &md, 2); uint32_t d[2] = { (uint32_t) (((st.st_rdev >> 8) & 0xfff) | ((st.st_rdev >> 32) & ~0xfffULL)), (uint32_t) ((st.st_rdev & 0xff) | ((st.st_rdev >> 12) & ~0xffULL)) }; memcpy(b + 128, d, 8); }
+                }
                 RET(r); }
-    case 137: RET(cg_sfg_fix(pis_host_sf_fix(call1(HOP_statfs, p0, 1, (long) a1, 0, 0, 0, 0), (u8*) a1), p0, (u8*) a1));      /* a host path on the image's own host file system reports the image's size */
-    case 138: RET(cg_fsf_fix(pis_host_sf_fix(hs(HOP_fstatfs, (long) a0, (long) a1, 0, 0, 0, 0), (u8*) a1), (long) a0, (u8*) a1));
+    case 137: RET(e2m_statfs(cg_sfg_fix(pis_host_sf_fix(call1(HOP_statfs, p0, 1, (long) a1, 0, 0, 0, 0), (u8*) a1), p0, (u8*) a1), p0, -1, (uint64_t*) a1));      /* a host path on the image's own host file system reports the image's size */
+    case 138: RET(e2m_statfs(cg_fsf_fix(pis_host_sf_fix(hs(HOP_fstatfs, (long) a0, (long) a1, 0, 0, 0, 0), (u8*) a1), (long) a0, (u8*) a1), NULL, (int) a0, (uint64_t*) a1));
 #ifdef HOP_setxattr
     case 188: case 189: { const char *xn; long e = fcap_xname(a1, &xn, 1, a2, a3); if (e) RET(e);      /* security.capability of a host file: PEMU_FCAP_XA (fake_cap.inc.h) */
                           RET(call1(n == 188 ? HOP_setxattr : HOP_lsetxattr, p0, n == 188, (long) xn, (long) a2, (long) a3, (long) a4, 0)); }
@@ -248,6 +254,14 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
     }
     return 0;
 #undef RET
+}
+/* for proot/ext2mount.inc.h: size and position of the source of a copy, also when it is a file of the image; -1: unknown */
+static void e2m_gsrc(int fd, int64_t *size, int64_t *pos) {
+    u64 st[18] = { 0 }; long r = 0;
+    *size = -1; if (!core_sys(5, (u64) fd, (u64) (uintptr_t) st, 0, 0, 0, 0, &r)) r = hs(HOP_fstat, fd, (long) st, 0, 0, 0, 0);
+    if (r == 0) *size = (int64_t) st[6];
+    r = 0; if (!core_sys(8, (u64) fd, 0, 1, 0, 0, 0, &r)) r = hs(HOP_lseek, fd, 0, 1, 0, 0, 0);
+    *pos = r < 0 ? 0 : r;
 }
 
 /* the guest's own seccomp filter, on the guest's numbers and its architecture (a32: an int 0x80 call, i386 numbers; 0: x86_64).  1 = the call is answered
@@ -516,7 +530,7 @@ static long gsys_raw(CPU*c, int*noset) {
     selfexe_patch(n, &a0, &a1);                                              /* /proc/self/exe -> the guest program (see is_selfexe) */
     if (sysv_hook(n, a0, a1, a2, a3, a4, &r)) return r;                           /* System V shm / semaphores / message queues: answered here, not by the host kernel, with or without a rootfs (shm.inc.h, sysv_ipc.inc.h) */
     if (aud_on && aud_sys(n, a0, a1, a2, a3, a4, &r)) return r;                  /* --audio: ALSA /dev/snd (proot/audio.inc.h) */
-    if (lp_on() && lp_sys(n, a0, a1, a2, a3, a4, &r)) return r;                  /* /dev/loop-control and /dev/loopN for snapd (proot/loopdev.inc.h) */
+    if (lp_on() && lp_sys(n, a0, a1, a2, a3, a4, a5, &r)) return r;                  /* /dev/loop-control and /dev/loopN for snapd (proot/loopdev.inc.h) */
     if ((core_on || fakeroot || kset) && core_sys(n, a0, a1, a2, a3, a4, a5, &r)) return r;
     if (n == 202 && ((a1 & 127) == 3 || (a1 & 127) == 4)) __atomic_add_fetch(&g_futex_rq, 1, __ATOMIC_SEQ_CST);     /* FUTEX_REQUEUE / CMP_REQUEUE: see below */
     if (n == 202 && !g_internal && !a3 && ((a1 & 127) == 0 || ((a1 & 127) == 9 && (u32) a5 == 0xffffffffu))) {
@@ -571,7 +585,7 @@ static long gsys_raw(CPU*c, int*noset) {
     case 4: return g_stat(AT_FDCWD, (const char*) a0, (u8*) a1, 0);
     case 6: return g_stat(AT_FDCWD, (const char*) a0, (u8*) a1, AT_SYMLINK_NOFOLLOW);
     case 262: return g_stat((long) a0, (const char*) a1, (u8*) a2, (long) a3);
-    case 5: { struct stat st; r = hs(HOP_fstat, (long) a0, (long) &st, 0, 0, 0, 0); if (r == 0) { struct own_ov ov = {0}; l2s_fix_fd((int) a0, &st); own_fstat((int) a0, &ov, (uint64_t) st.st_dev); cv_stat(&st, (u8*) a1, &ov); } return r; }
+    case 5: { struct stat st; r = hs(HOP_fstat, (long) a0, (long) &st, 0, 0, 0, 0); if (r == 0) { struct own_ov ov = {0}; l2s_fix_fd((int) a0, &st); e2m_devfix(0, NULL, (int) a0, 0, &st); own_fstat((int) a0, &ov, (uint64_t) st.st_dev); e2m_ovfix(NULL, (int) a0, st.st_mode, &ov); cv_stat(&st, (u8*) a1, &ov); } return r; }
     case 7: { struct timespec ts, *tp = NULL; if ((int) a2 >= 0) { ts.tv_sec = (int) a2 / 1000; ts.tv_nsec = ((int) a2 % 1000) * 1000000L; tp = &ts; }
               return hs(HOP_ppoll, (long) a0, (long) a1, (long) tp, 0, 8, 0); }
     case 21: return hs(HOP_faccessat, AT_FDCWD, (long) a0, (long) a1, 0, 0, 0);
