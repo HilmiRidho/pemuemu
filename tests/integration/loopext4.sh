@@ -7,7 +7,7 @@ skip() { echo "loopext4: $1, skipping"; [ -z "$PEMU_REQUIRE_TESTS" ] || exit 1; 
 fail() { cat "$T/out" 2>/dev/null; echo "loopext4: FAILED, $1"; exit 1; }
 B=${1:-${OUT:-build}}
 PATH=$PATH:/usr/sbin:/sbin
-[ "$(uname -m)" = x86_64 ] || skip "x86_64 host required"
+[ "$(uname -m)" = x86_64 ] || { echo "loopext4: x86_64 host required, skipping"; exit 0; }   # an arch skip is never a failure
 for t in mkfs.ext2 mkfs.ext4 e2fsck debugfs python3 sha256sum; do command -v $t >/dev/null || skip "no $t"; done
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 rf=$T/rf; mkdir -p "$rf/bin" "$rf/etc" "$rf/mnt" "$rf/host" "$T/host" "$T/t" "$T/src/dir/many"

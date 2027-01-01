@@ -32,6 +32,9 @@ jobs:
         run: chmod +x build.sh packaging/build-deb.sh tests/run.sh tests/integration/*.sh tests/manual/*.sh
       - name: Install toolchain
         run: apt-get update && apt-get install -y --no-install-recommends build-essential dpkg-dev clang lld python3
+      # tools the loop mount tests (tests/integration/loop*.sh) copy into their rootfs or run on the host
+      - name: Install test tools
+        run: apt-get install -y --no-install-recommends acl attr e2fsprogs fdisk mount procps
       # i386 guests (tests/integration/i386*.sh) are built with -m32, which only an x86_64 runner can do
       - name: Install 32-bit toolchain
         if: matrix.arch == 'amd64'
