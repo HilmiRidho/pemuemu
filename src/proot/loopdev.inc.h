@@ -416,10 +416,14 @@ static unsigned sqm_seq;
 static long sqm_new(char *dir, size_t sz) {
     char b[PATH_MAX + 8]; snprintf(b, sizeof b, "%smnt", fuse_base);
     if (host_mkdir(b, 0700) != 0 && errno != EEXIST) return -errno;
-    int n = snprintf(dir, sz, "%smnt/%d-%u", fuse_base, (int) host_getpid(), ++sqm_seq);
-    if (n < 0 || (size_t) n >= sz) return -ENAMETOOLONG;
-    if (host_mkdir(dir, 0700) != 0) return -errno;
-    return 0;
+    /* execve keeps the host pid but starts sqm_seq at 0 again: a name can belong to a mount made before it, so take the next free one */
+    for (int tries = 0; tries < 4096; tries++) {
+        int n = snprintf(dir, sz, "%smnt/%d-%u", fuse_base, (int) host_getpid(), ++sqm_seq);
+        if (n < 0 || (size_t) n >= sz) return -ENAMETOOLONG;
+        if (host_mkdir(dir, 0700) == 0) return 0;
+        if (errno != EEXIST) return -errno;
+    }
+    return -ENOSPC;
 }
 static size_t sqm_rootlen(const char *h) {                                    /* the length of "<base>mnt/<id>" at the front of h */
     const char *p = h + fuse_bl + 4; const char *e = strchr(p, '/'); return e ? (size_t) (e - h) : strlen(h);

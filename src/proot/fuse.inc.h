@@ -1109,9 +1109,12 @@ static long fuse_new_mount(const char *data, char *root, size_t rsz) {
     struct stat st;
     if (host_fstat((int) fdn, &st) != 0 || (uint64_t) st.st_dev != s->dev || (uint64_t) st.st_ino != s->ino) return -EINVAL;   /* that number is another file now */
     char d[PATH_MAX + 64], t[PATH_MAX + 96]; long r;
-    snprintf(s->id, sizeof s->id, "%d-%u", (int) host_getpid(), ++fuse_ids);
-    snprintf(d, sizeof d, "%s%s", fuse_base, s->id);
-    if (host_mkdir(d, 0700) != 0) return -errno;
+    for (int tries = 0;; tries++) {     /* as in sqm_new(): after an execve fuse_ids starts at 0 again under the same host pid */
+        snprintf(s->id, sizeof s->id, "%d-%u", (int) host_getpid(), ++fuse_ids);
+        snprintf(d, sizeof d, "%s%s", fuse_base, s->id);
+        if (host_mkdir(d, 0700) == 0) break;
+        if (errno != EEXIST || tries >= 4096) { r = -errno; s->id[0] = 0; return r; }
+    }
     snprintf(t, sizeof t, "%s/root", d); if (host_mkdir(t, 0755) != 0) { r = -errno; goto bad; }
     snprintf(t, sizeof t, "%s/mk", d);   if (host_mkdir(t, 0700) != 0) { r = -errno; goto bad; }
     snprintf(t, sizeof t, "%s/lock", d); { int lf = host_open(t, O_WRONLY | O_CREAT | O_CLOEXEC, 0600); if (lf < 0) { r = -errno; goto bad; } host_close(lf); }
