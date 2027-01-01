@@ -14,8 +14,8 @@
  * Saved: files, directories, symbolic links, FIFOs, hard links, mode, mtime, owner (fake_owner.inc.h).  Device nodes are shown (an empty file stands for each, E2M_DEV);
  * opening one is refused.  Sockets are shown and saved (where the host refuses to make one, it stays hidden and is left as it is).  Extended attributes: user.*, security.*, trusted.* and POSIX ACLs are shown and
  * saved (below); a new object takes its directory's security.selinux.
- * ext4 (extents, 64bit, flex_bg, metadata_csum) is written too.  Extent trees are never edited: a file or directory that needs other blocks is changed
- * to a block map (ext4 reads both).  A changed hash directory becomes a linear one.  Refused altogether: an unrecovered journal, inline_data,
+ * ext4 (extents, 64bit, flex_bg, metadata_csum) is written too.  Extent trees are not edited in place: a file or directory that needs other blocks gets a block map
+ * while it is changed, and a new extent tree before the copy back (e4_reextent; it keeps the map when the tree blocks do not fit).  A changed hash directory becomes a linear one.  Refused altogether: an unrecovered journal, inline_data,
  * encryption, bigalloc.  Read-only: meta_bg, ea_inode, quota, project, verity, mmp, orphan_present and other features not kept up to date. */
 #define E2M_CHUNK 65536u
 #define E2M_DEPTH 64

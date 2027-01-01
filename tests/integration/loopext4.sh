@@ -73,6 +73,7 @@ for v in 1024 4096 gdt plain; do
     n=0; while [ $n -lt 400 ]; do echo $n > /mnt/new/file-number-$n; n=$((n+1)); done
     (cd /mnt && find . -type f -print0 | sort -z | xargs -0 sha256sum) > /host/w-$v.sums
     umount /mnt || no "ext4 write-back $v"
+    cat $i > /host/k-$v.img                      # as written back, before the deletions below
     mount -o loop,ro $i /mnt || no "ext4 again $v"
     (cd /mnt && sha256sum -c --quiet /host/w-$v.sums) || no "ext4 new content $v"
     rm -rf /mnt/new 2>/dev/null; umount /mnt
@@ -99,4 +100,12 @@ TMPDIR=$T/t PEMU_TMPDIR=$T/t PEMU_ROOTFS_DIR=$T/img timeout 250 "$B/pemu" login 
 (cd "$T/host" && sha256sum -c --quiet "$T/before") || fail "a read-only image was changed"
 for f in /small /fresh /other /nd/sub /nd/sub/file; do debugfs -R "ea_get $f security.selinux" "$T/host/x.img" 2>/dev/null | grep -q system_file || fail "label of $f"; done
 for i in x e2 w-1024 w-4096 w-gdt w-plain; do e2fsck -fn "$T/host/$i.img" > "$T/out" 2>&1 || fail "e2fsck after write-back: $i"; done
+# what was changed or created has an extent tree (again)
+for v in 1024 4096 gdt plain; do
+    k=$T/host/k-$v.img
+    e2fsck -fn "$k" > "$T/out" 2>&1 || fail "e2fsck of the written-back image: $v"
+    for f in /small /big /frag /new /new/deep/copy /new/file-number-7 /new/moved; do
+        debugfs -R "stat $f" "$k" 2>/dev/null | grep -q '^EXTENTS:' || fail "no extent tree: $v $f"
+    done
+done
 echo "loopext4: ok"
