@@ -363,12 +363,14 @@ static void e2m_wt(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a
 static void e2m_wt_flush(void);
 static long e2m_full(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
 static int e2m_rofs(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
+static long e2m_verity(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2);
 static int e2m_xsys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, long *res);
 static int e2m_dsys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, long *res);
 static int lp_sys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, long *res) {
     int k; struct lp_rec rc;
 #define LP_FD(fd) (lp_find((long) (int) (fd), &rc) && rc.kind == 2)
     if (e2m_rofs(n, a0, a1, a2, a3)) { *res = -EROFS; return 1; }
+    { long e = e2m_verity(n, a0, a1, a2); if (e) { *res = e; return 1; } }
     e2m_wt(n, a0, a1, a2, a3, a4);
     { long e = e2m_perm(n, a0, a1, a2, a3, a4, a5); if (e) { *res = e; return 1; } }
     { long e = e2m_full(n, a0, a1, a2, a3, a4); if (e) { *res = e; return 1; } }
@@ -627,7 +629,7 @@ static int sqm_mount(const char *src, const char *tgt, const char *fstype, unsig
     if (!PEMU_CAPABLE(PCAP_SYS_ADMIN)) { *res = PLOG_REFUSE(EPERM, "mount: needs a rootfs and fake root"); return 1; }
     if (ps) { *res = sqm_visible(src, tgt, fstype, flags); return 1; }
     if (!lp_on()) { *res = PLOG_REFUSE(ENODEV, "mount squashfs / tmpfs: no pemu temp directory (set PEMU_TMPDIR)"); return 1; }
-    *res = ex ? sqm_ext2(src, tgt, flags) : sq ? sqm_squashfs(src, tgt, flags) : sqm_tmpfs(src, tgt, fstype, flags, data);
+    *res = ex ? sqm_ext2(src, tgt, flags, data) : sq ? sqm_squashfs(src, tgt, flags) : sqm_tmpfs(src, tgt, fstype, flags, data);
     return 1;
 }
 /* umount of the bind (gc -> fh): a squashfs / tmpfs mount frees its loop device and its directory once nothing refers to the directory any more */
@@ -648,7 +650,7 @@ static void sqm_umounted(const char *gc, const char *fh, const struct fuse_minfo
     if (!sqm_refs(root, rl)) {
         e2m_retire(root);
         fuse_rmrf(root);
-        char t[PATH_MAX + 16]; snprintf(t, sizeof t, "%s.meta", root); host_unlink(t); snprintf(t, sizeof t, "%s.stage", root); host_unlink(t); snprintf(t, sizeof t, "%s.stage.tmp", root); host_unlink(t);
+        char t[PATH_MAX + 16]; snprintf(t, sizeof t, "%s.meta", root); host_unlink(t); snprintf(t, sizeof t, "%s.stage", root); host_unlink(t); snprintf(t, sizeof t, "%s.stage.tmp", root); host_unlink(t); snprintf(t, sizeof t, "%s.quota", root); host_unlink(t);
     }
 }
 

@@ -35,6 +35,7 @@ struct img_bc { uint32_t blk; uint32_t use; uint8_t valid, dirty, fresh; unsigne
 #define IMG_DXMIN  4              /* blocks: a smaller directory is scanned as ever */
 struct img_dxe { uint32_t h, lb1; };       /* hash of a name, its block + 1 (0: never used, ~0: removed) */
 struct img_dx { struct img_dx *next; struct img_dxe *tab; uint16_t *room; uint32_t ino, cap, used, nb, nbcap; };   /* room[lb]: the longest name entry that fits */
+struct img_qtime { uint32_t type, id; uint64_t b, i; };   /* the grace timers of one id */
 struct img_mnt {
     int fd, nolock, mounted;
     uint32_t bs, ipg, bpg, isz, ngrp, fdb, ninodes, nblocks, gdtb, firstino, sbblk, sboff;
@@ -46,6 +47,9 @@ struct img_mnt {
     uint32_t itab[IMG_MAXG];
     volatile int lk; int held; uint32_t tick; int werr;
     uint8_t *rex;                /* bit per inode: written with a block map, gets an extent tree again at img_seal (ext4) */
+    uint8_t *dxre;               /* bit per inode: a hash directory made linear, indexed again at img_seal */
+    int eain, proj;              /* features ea_inode and project */
+    struct img_qtime *qt; uint32_t nqt;   /* NULL, or: timers for the quota files, taken at img_seal */
     int dxon; struct img_dx *dx[IMG_DXB];   /* dxon: nobody else writes this image while it is open: names of large directories are indexed in memory */
     long (*reopen)(void);       /* NULL, or: the image fd was closed behind our back (a guest's close_range): open it again, put the new fd in imgfs.fd, return 0 */
     struct img_bc bc[IMG_BCN];
@@ -256,7 +260,7 @@ static uint32_t extfs_gdblk(uint32_t g) {                                   /* t
     return imgfs.fdb + m * dpb * imgfs.bpg + (uint32_t) extfs_hasbk(m * dpb);
 }
 static uint32_t extfs_gbase(uint32_t g) {                                   /* blocks at the start of group g, in front of its block bitmap: super block copy, descriptor table or block */
-    uint32_t dpb = imgfs.bs / 32, n = (uint32_t) extfs_hasbk(g);
+    uint32_t dpb = imgfs.bs / imgfs.dsz, n = (uint32_t) extfs_hasbk(g);
     if (!imgfs.meta || g / dpb < imgfs.fmb) { if (extfs_hasbk(g)) n += imgfs.meta ? imgfs.fmb : imgfs.gdtn; }
     else { uint32_t r = g % dpb; if (r == 0 || r == 1 || r == dpb - 1) n++; }
     return n;
@@ -435,7 +439,7 @@ static long extfs_ifree(uint32_t ino, int wasdir) {
 /* does i_block hold block pointers?  Device nodes keep their number there and a fast symlink its target: freeing "blocks" of those would
  * release random blocks of the image. */
 static inline uint32_t extfs_xsec(const struct img_ii *in) { return in->acl ? imgfs.bs / 512 : 0; }       /* the sectors of the xattr block, counted in nb512 */
-static inline int extfs_fastlnk(const struct img_ii *in) { return S_ISLNK(in->mode) && in->nb512 - extfs_xsec(in) == 0; }   /* target kept in i_block (as Linux: i_blocks minus the xattr block is 0) */
+static inline int extfs_fastlnk(const struct img_ii *in) { return S_ISLNK(in->mode) && (imgfs.eain ? in->size < 60 && !(in->flags & 0x80000u) : in->nb512 - extfs_xsec(in) == 0); }   /* target kept in i_block (as Linux: i_blocks minus the xattr block is 0) */
 static int extfs_hasblocks(const struct img_ii *in) {
     return S_ISREG(in->mode) || S_ISDIR(in->mode) || (S_ISLNK(in->mode) && !extfs_fastlnk(in));
 }
@@ -714,7 +718,7 @@ static void extfs_dxdrop(uint32_t ino) {
     for (struct img_dx **p = &imgfs.dx[ino % IMG_DXB]; *p; p = &(*p)->next) if ((*p)->ino == ino) { struct img_dx *x = *p; *p = x->next; free(x->tab); free(x->room); free(x); return; }
 }
 static void extfs_dxfree(struct img_mnt *m) {
-    free(m->rex); m->rex = NULL;
+    free(m->rex); m->rex = NULL; free(m->dxre); m->dxre = NULL; free(m->qt); m->qt = NULL; m->nqt = 0;
     for (int i = 0; i < IMG_DXB; i++) while (m->dx[i]) { struct img_dx *x = m->dx[i]; m->dx[i] = x->next; free(x->tab); free(x->room); free(x); }
 }
 static int extfs_dxadd(struct img_dx *x, uint32_t h, uint32_t lb) {           /* 0, or -1: no memory */
@@ -789,6 +793,8 @@ static long extfs_dfind(struct img_ii *d, const char *nm, size_t nl, uint32_t *i
 static long e4_linear(struct img_ii *d) {
     if (!(d->flags & IMG_INDEX_FL)) return 0;
     d->flags &= ~IMG_INDEX_FL;
+    if (!imgfs.dxre) imgfs.dxre = calloc(1, imgfs.ninodes / 8 + 1);
+    if (imgfs.dxre && d->ino) imgfs.dxre[(d->ino - 1) / 8] |= (uint8_t) (1u << ((d->ino - 1) % 8));
     for (uint32_t lb = 0, nb = extfs_dnb(d), bs = imgfs.bs; imgfs.csum && lb < nb; lb++) {
         uint32_t phys, off = 0, rl = 0; long r = extfs_bmap(d, lb, 0, 0, &phys, NULL); if (r < 0) return r;
         if (!phys) continue;
@@ -884,6 +890,7 @@ static void extfs_setrdev(struct img_ii *in, uint64_t major, uint64_t minor) {
 }
 
 /* ================= public operations: one call = one atomic change ================= */
+static uint32_t e4_crc(uint32_t c, const void *buf, size_t n);
 static long img_mount(int fd) {
     unsigned char sb[1024]; imgfs.fd = fd; imgfs.mounted = 0; imgfs.lk = 0; imgfs.nolock = 0; imgfs.held = 0;
     if (extfs_pread(sb, 1024, 1024) < 0) return -EIO;
@@ -895,11 +902,11 @@ static long img_mount(int fd) {
     uint32_t dsz = 32;
     if (imgfs.ext4) {
         /* Refused: a journal that needs recovery (0x4), inline_data, encryption, compression, a journal device, bigalloc ...  */
-        if (incompat & ~(0x2u | 0x10u | 0x40u /* extents */ | 0x80u /* 64bit */ | 0x200u /* flex_bg */ | 0x400u /* ea_inode */ | 0x2000u /* csum_seed */ | 0x4000u /* large_dir */)) return -ENOTSUP;
+        if (incompat & ~(0x2u | 0x10u | 0x40u /* extents */ | 0x80u /* 64bit */ | 0x200u /* flex_bg */ | 0x100u /* mmp */ | 0x400u /* ea_inode */ | 0x2000u /* csum_seed */ | 0x4000u /* large_dir */)) return -ENOTSUP;
         if (rocompat & 0x200u /* bigalloc */) return -ENOTSUP;
-        if (incompat & 0x80u) { dsz = extfs_r16(sb + 254); if ((incompat & 0x10u) || dsz < 64 || dsz > (1024u << lbs) || (dsz & (dsz - 1)) || extfs_r32(sb + 336)) return -ENOTSUP; }
+        if (incompat & 0x80u) { dsz = extfs_r16(sb + 254); if (dsz < 64 || dsz > (1024u << lbs) || (dsz & (dsz - 1)) || extfs_r32(sb + 336)) return -ENOTSUP; }
         if (imgfs.allow_ext4 > 1) {                                     /* to be written: only what is kept up to date */
-            if ((incompat & (0x400u | 0x10u)) || (rocompat & ~(0x1u | 0x2u | 0x8u /* huge_file */ | 0x10u /* gdt_csum */ | 0x20u | 0x40u /* extra_isize */ | 0x400u /* metadata_csum */))) return -ENOTSUP;
+            if (rocompat & ~(0x1u | 0x2u | 0x8u /* huge_file */ | 0x10u /* gdt_csum */ | 0x20u | 0x40u /* extra_isize */ | 0x100u /* quota */ | 0x400u /* metadata_csum */ | 0x2000u /* project */ | 0x8000u /* verity */ | 0x10000u /* orphan_present */)) return -ENOTSUP;
             imgfs.csum = (rocompat & 0x400u) != 0; imgfs.gcsum = !imgfs.csum && (rocompat & 0x10u);
         }
     } else
@@ -915,10 +922,16 @@ static long img_mount(int fd) {
     imgfs.dsz = dsz;
     imgfs.gdtn = (imgfs.ngrp * dsz + imgfs.bs - 1) / imgfs.bs; imgfs.sparse = (rocompat & 0x1u) != 0;
     imgfs.meta = rev >= 1 && (incompat & 0x10u) != 0; imgfs.fmb = imgfs.meta ? extfs_r32(sb + 260) : 0;
+    imgfs.eain = imgfs.ext4 && (incompat & 0x400u) != 0; imgfs.proj = imgfs.ext4 && (rocompat & 0x2000u) != 0;
+    imgfs.seed = (incompat & 0x2000u) ? extfs_r32(sb + 624) : e4_crc(~0u, sb + 104, 16);
+    if (imgfs.allow_ext4 > 1 && (incompat & 0x100u)) {                  /* mmp: written only when nobody has it in use */
+        unsigned char mmp[8]; if (extfs_pread(mmp, 8, (uint64_t) extfs_r32(sb + 360) * imgfs.bs) < 0) return -EIO;
+        if (extfs_r32(mmp) != 0x004D4D50u || extfs_r32(mmp + 4) != 0xFF4D4D50u) return -ENOTSUP;
+    }
     if (imgfs.meta && imgfs.fmb > imgfs.gdtn) return -EINVAL;
     for (uint32_t g = 0; g < imgfs.ngrp; g++) {
         unsigned char gd[64] = { 0 };
-        uint64_t o = dsz == 32 ? (uint64_t) extfs_gdblk(g) * imgfs.bs + (uint64_t) (g % (imgfs.bs / 32)) * 32 : (uint64_t) imgfs.gdtb * imgfs.bs + (uint64_t) g * dsz;
+        uint64_t o = (uint64_t) extfs_gdblk(g) * imgfs.bs + (uint64_t) (g % (imgfs.bs / dsz)) * dsz;
         if (extfs_pread(gd, dsz == 32 ? 32 : 64, o) < 0) return -EIO;
         if (extfs_r32(gd + 40)) return -ENOTSUP;                                    /* an inode table beyond 2^32 blocks */
         imgfs.itab[g] = extfs_r32(gd + 8);
@@ -983,6 +996,20 @@ static long img_truncate(uint32_t ino, uint64_t size) {
     return img_leave(r);
 }
 /* mode carries the type.  target: symlink contents.  rdev: major<<32|minor for device nodes. */
+/* a new inode of a `project` file system takes the project of a directory that passes it on */
+static long extfs_projinherit(uint32_t dir, uint32_t ino, struct img_ii *ni) {
+    uint32_t blk, off; unsigned char *b; long r;
+    if (!imgfs.proj || imgfs.isz < 160) return 0;
+    if ((r = extfs_iloc(dir, &blk, &off)) < 0) return r;
+    if (!(b = extfs_bget(blk, 1, 0))) return -EIO;
+    if (!(extfs_r32(b + off + 32) & 0x20000000u) || extfs_r16(b + off + 128) < 32) return 0;
+    uint32_t id = extfs_r32(b + off + 156);
+    if (S_ISDIR(ni->mode)) ni->flags |= 0x20000000u;
+    if ((r = extfs_iloc(ino, &blk, &off)) < 0) return r;
+    if (!(b = extfs_bget(blk, 1, 1))) return -EIO;
+    extfs_w16(b + off + 128, 32); extfs_w32(b + off + 156, id);
+    return 0;
+}
 static long img_create(uint32_t dir, const char *nm, size_t nl, uint32_t mode, uint32_t uid, uint32_t gid, uint64_t rdev, const char *target, uint32_t *oino) {
     if (!nl) return -ENOENT;
     if (nl > 255) return -ENAMETOOLONG;
@@ -1020,6 +1047,7 @@ static long img_create(uint32_t dir, const char *nm, size_t nl, uint32_t mode, u
             if (l < 60) memcpy(ni.b, target, l);
             else { uint32_t phys; int isnew; r = extfs_bmap(&ni, 0, 1, gstart, &phys, &isnew); if (r == 0) { unsigned char tmp[IMG_MAXBS]; memset(tmp, 0, imgfs.bs); memcpy(tmp, target, l); r = extfs_pwrite(tmp, imgfs.bs, (uint64_t) phys * imgfs.bs); } }
         } else if (S_ISCHR(mode) || S_ISBLK(mode)) extfs_setrdev(&ni, rdev >> 32, rdev & 0xffffffffu);
+        if (r == 0) r = extfs_projinherit(dir, ino, &ni);
         if (r == 0) r = extfs_iput(ino, &ni);
         if (r == 0 && imgfs.ext4 && (S_ISREG(mode) || S_ISDIR(mode) || S_ISLNK(mode))) { unsigned char *s = extfs_sb(0); if (s && (extfs_r32(s + 96) & 0x40u /* extents */)) e4_mark(ino); }
         if (r == 0) r = extfs_dadd(&d, nm, nl, ino, extfs_ft(mode));
@@ -1033,6 +1061,7 @@ static long img_create(uint32_t dir, const char *nm, size_t nl, uint32_t mode, u
     return img_leave(r);
 }
 static long extfs_xfree(struct img_ii *in);                                       /* below, with the extended attributes */
+static long extfs_xunref(const struct img_ii *in);
 /* free an inode nobody names or holds any more (links == 0): its blocks and the inode itself */
 static long extfs_release(uint32_t ino) {
     struct img_ii in; long r = extfs_iget(ino, &in); if (r < 0) return r;
@@ -1040,6 +1069,7 @@ static long extfs_release(uint32_t ino) {
     int isdir = S_ISDIR(in.mode);
     if (isdir) extfs_dxdrop(ino);
     if (extfs_hasblocks(&in)) { r = extfs_trunc_blocks(&in, 0); if (r < 0) return r; }
+    if (imgfs.eain && !(in.flags & 0x200000u) && (r = extfs_xunref(&in)) < 0) return r;
     if ((r = extfs_xfree(&in)) < 0) return r;
     in.size = 0; in.dtime = extfs_now(); memset(in.b, 0, sizeof in.b); in.nb512 = 0;
     if ((r = extfs_iput(ino, &in)) < 0) return r;
@@ -1163,8 +1193,8 @@ static long img_rename(uint32_t odir, const char *on, size_t ol, uint32_t ndir, 
 #define IMG_XMAXN    256                  /* entries one block can hold, 20 bytes each at least: 203 in 4 KiB */
 #define IMG_XNAMEMAX 255
 #define IMG_XVALMAX  65536                /* XATTR_SIZE_MAX */
-struct img_xe { uint8_t idx, nl; uint32_t vl; const unsigned char *nm, *val; };
-struct img_xs { uint32_t n, refc; struct img_xe e[IMG_XMAXN]; unsigned char blk[IMG_MAXBS], ib[IMG_MAXBS]; };   /* blk: the block as read; nm / val point into it or into the caller's memory */
+struct img_xe { uint8_t idx, nl; uint32_t vl, inum, h; const unsigned char *nm, *val; };   /* inum: ea_inode holding the value (val unused), h: its entry hash */
+struct img_xs { uint32_t n, refc, nold, easec, old[IMG_XMAXN]; struct img_xe e[IMG_XMAXN]; unsigned char blk[IMG_MAXBS], ib[IMG_MAXBS]; };   /* blk: the block as read; nm / val point into it or into the caller's memory */
 static const struct { const char *p; uint8_t l, idx; } extfs_xpfx[] = { { "user.", 5, 1 }, { "trusted.", 8, 4 }, { "security.", 9, 6 } };
 /* full name -> name index and the name without its prefix.  -EOPNOTSUPP: no such name space, -ERANGE: empty or too long */
 static long extfs_xname(const char *full, uint8_t *idx, const char **nm, size_t *nl) {
@@ -1183,8 +1213,9 @@ static uint32_t extfs_ibase(const unsigned char *raw) {
     uint32_t ex = imgfs.isz > 128 ? extfs_r16(raw + 128) : 0;
     return ex >= 4 && !(ex & 3) && 128 + ex + 8 <= imgfs.isz ? 128 + ex : 0;
 }
+static uint32_t extfs_easec(uint32_t vl) { return (vl + imgfs.bs - 1) / imgfs.bs * (imgfs.bs / 512); }
 static long extfs_xload(const struct img_ii *in, struct img_xs *x) {
-    x->n = 0; x->refc = 0;
+    x->n = 0; x->refc = 0; x->nold = 0; x->easec = 0;
     if (imgfs.isz > 128 && in->ino) {
         uint32_t blk, off; long r = extfs_iloc(in->ino, &blk, &off); if (r < 0) return r;
         unsigned char *raw = extfs_bget(blk, 1, 0); if (!raw) return -EIO;
@@ -1195,9 +1226,11 @@ static long extfs_xload(const struct img_ii *in, struct img_xs *x) {
             while (p + 4 <= len && extfs_r32(x->ib + p)) {
                 if (p + 16 > len || x->n >= IMG_XMAXN) return -EIO;
                 uint32_t nl = x->ib[p], vo = extfs_r16(x->ib + p + 2), vl = extfs_r32(x->ib + p + 8), nx = p + ((16 + nl + 3) & ~3u);
-                if (nx > len || extfs_r32(x->ib + p + 4) || vl > len || (vl && vo > len - vl)) return -EIO;   /* (an ea_inode value: not read) */
+                uint32_t inum = extfs_r32(x->ib + p + 4);
+                if (nx > len || (inum ? !imgfs.eain || vl > IMG_XVALMAX : vl > len || (vl && vo > len - vl))) return -EIO;
                 struct img_xe *e = &x->e[x->n++];
-                e->idx = x->ib[p + 1]; e->nl = (uint8_t) nl; e->vl = vl; e->nm = x->ib + p + 16; e->val = x->ib + vo;
+                e->idx = x->ib[p + 1]; e->nl = (uint8_t) nl; e->vl = vl; e->nm = x->ib + p + 16; e->val = inum ? NULL : x->ib + vo; e->inum = inum; e->h = extfs_r32(x->ib + p + 12);
+                if (inum) { x->old[x->nold++] = inum; x->easec += extfs_easec(vl); }
                 p = nx;
             }
         }
@@ -1214,12 +1247,15 @@ static long extfs_xload(const struct img_ii *in, struct img_xs *x) {
         if (!extfs_r32(b + p)) break;                                                  /* the zero word that ends the entries */
         if (p + 16 > bs || x->n >= IMG_XMAXN) return -EIO;
         uint32_t nl = b[p], vo = extfs_r16(b + p + 2), vl = extfs_r32(b + p + 8), nx = p + ((16 + nl + 3) & ~3u);
-        if (nx + 4 > bs || extfs_r32(b + p + 4) || vl > bs || (vl && vo > bs - vl)) return -EIO;
+        uint32_t inum = extfs_r32(b + p + 4);
+        if (nx + 4 > bs || (inum ? !imgfs.eain || vl > IMG_XVALMAX : vl > bs || (vl && vo > bs - vl))) return -EIO;
         struct img_xe *e = &x->e[x->n++];
-        e->idx = b[p + 1]; e->nl = (uint8_t) nl; e->vl = vl; e->nm = b + p + 16; e->val = b + vo;
+        e->idx = b[p + 1]; e->nl = (uint8_t) nl; e->vl = vl; e->nm = b + p + 16; e->val = inum ? NULL : b + vo; e->inum = inum; e->h = extfs_r32(b + p + 12);
+        if (inum) x->easec += extfs_easec(vl);
+        if (inum && x->refc <= 1 && x->nold < IMG_XMAXN) x->old[x->nold++] = inum;           /* a shared block keeps its references */
         p = nx;
     }
-    for (uint32_t i = first; i < x->n; i++) if (x->e[i].vl && (uint32_t) (x->e[i].val - b) < p + 4) return -EIO;     /* a value inside the entries */
+    for (uint32_t i = first; i < x->n; i++) if (!x->e[i].inum && x->e[i].vl && (uint32_t) (x->e[i].val - b) < p + 4) return -EIO;     /* a value inside the entries */
     return 0;
 }
 static int extfs_xfind(const struct img_xs *x, uint8_t idx, const char *nm, size_t nl) {
@@ -1234,17 +1270,18 @@ static int extfs_xcmp(const struct img_xe *a, const struct img_xe *b) {
 /* the entries of x as one block in out (imgfs.bs bytes): -ENOSPC when they do not fit.  Sorts x. */
 static long extfs_xbuild(struct img_xs *x, unsigned char *out) {
     uint32_t bs = imgfs.bs, need = 32 + 4;
-    for (uint32_t i = 0; i < x->n; i++) need += ((16 + x->e[i].nl + 3u) & ~3u) + ((x->e[i].vl + 3u) & ~3u);
+    for (uint32_t i = 0; i < x->n; i++) need += ((16 + x->e[i].nl + 3u) & ~3u) + (x->e[i].inum ? 0 : (x->e[i].vl + 3u) & ~3u);
     if (need > bs) return -ENOSPC;
     for (uint32_t i = 1; i < x->n; i++) { struct img_xe t = x->e[i]; uint32_t j = i; while (j && extfs_xcmp(&x->e[j - 1], &t) > 0) { x->e[j] = x->e[j - 1]; j--; } x->e[j] = t; }
     memset(out, 0, bs); extfs_w32(out, IMG_XMAGIC); extfs_w32(out + 4, 1); extfs_w32(out + 8, 1);
     uint32_t p = 32, vend = bs, bh = 0; int hz = 0;
     for (uint32_t i = 0; i < x->n; i++) {
         const struct img_xe *e = &x->e[i]; uint32_t vo = 0, h = 0;
-        if (e->vl) { vend -= (e->vl + 3u) & ~3u; memcpy(out + vend, e->val, e->vl); vo = vend; }
-        out[p] = e->nl; out[p + 1] = e->idx; extfs_w16(out + p + 2, (uint16_t) vo); extfs_w32(out + p + 8, e->vl); memcpy(out + p + 16, e->nm, e->nl);
+        if (e->vl && !e->inum) { vend -= (e->vl + 3u) & ~3u; memcpy(out + vend, e->val, e->vl); vo = vend; }
+        out[p] = e->nl; out[p + 1] = e->idx; extfs_w16(out + p + 2, (uint16_t) vo); extfs_w32(out + p + 4, e->inum); extfs_w32(out + p + 8, e->vl); memcpy(out + p + 16, e->nm, e->nl);
         for (uint32_t k = 0; k < e->nl; k++) h = (h << 5) ^ (h >> 27) ^ e->nm[k];                  /* the hash e2fsck checks */
-        for (uint32_t k = 0; k < (e->vl + 3) / 4; k++) h = (h << 16) ^ (h >> 16) ^ extfs_r32(out + vo + 4 * k);
+        for (uint32_t k = 0; !e->inum && k < (e->vl + 3) / 4; k++) h = (h << 16) ^ (h >> 16) ^ extfs_r32(out + vo + 4 * k);
+        if (e->inum) h = e->h;
         extfs_w32(out + p + 12, h);
         if (!h) hz = 1; else bh = (bh << 16) ^ (bh >> 16) ^ h;
         p += (16 + e->nl + 3u) & ~3u;
@@ -1264,9 +1301,53 @@ static long extfs_xfree(struct img_ii *in) {
     in->acl = 0; in->nb512 = in->nb512 > xs ? in->nb512 - xs : 0;
     return 0;
 }
+/* ---- ea_inode: a large value lives in an inode of its own.  Its reference count is ctime (high) and i_version (low), one per inode or block
+ * that names it; i_atime holds the hash of the value. */
+static long extfs_earef(uint32_t ino, int delta) {
+    uint32_t blk, off; long r = extfs_iloc(ino, &blk, &off); if (r < 0) return r;
+    unsigned char *b = extfs_bget(blk, 1, 1); if (!b) return -EIO;
+    unsigned char *p = b + off;
+    if (!(extfs_r32(p + 32) & 0x200000u)) return -EIO;
+    uint64_t ref = ((uint64_t) extfs_r32(p + 12) << 32 | extfs_r32(p + 36)) + (uint64_t) (int64_t) delta;
+    extfs_w32(p + 36, (uint32_t) ref); extfs_w32(p + 12, (uint32_t) (ref >> 32));
+    if (ref) return 0;
+    extfs_w16(p + 26, 0);
+    return extfs_release(ino);
+}
+/* a new one, with no reference yet (extfs_xput counts it) */
+static long extfs_eanew(const struct img_ii *par, const void *val, size_t vl, uint32_t *oino, uint32_t *vhash) {
+    uint32_t ino; long r = extfs_ialloc(par->ino, 0, &ino); if (r < 0) return r;
+    uint32_t blk, off; struct img_ii ni; memset(&ni, 0, sizeof ni);
+    if ((r = extfs_iloc(ino, &blk, &off)) < 0) return r;
+    unsigned char *b = extfs_bget(blk, 1, 1); if (!b) return -EIO;
+    memset(b + off, 0, imgfs.isz); if (imgfs.isz >= 160) extfs_w16(b + off + 128, 32);
+    *vhash = e4_crc(imgfs.seed, val, vl);
+    ni.ino = ino; ni.mode = S_IFREG | 0600; ni.uid = par->uid; ni.gid = par->gid; ni.links = 1; ni.flags = 0x200000u;
+    ni.atime = *vhash; ni.mtime = extfs_now(); ni.gen = ni.mtime ^ (ino * 2654435761u);
+    long w = extfs_fwrite(&ni, ((ino - 1) / imgfs.ipg) * imgfs.bpg + imgfs.fdb, 0, val, vl);
+    if (w != (long) vl) { (void) extfs_trunc_blocks(&ni, 0); (void) extfs_ifree(ino, 0); return w < 0 ? w : -ENOSPC; }
+    { unsigned char *s = extfs_sb(0); if (s && (extfs_r32(s + 96) & 0x40u)) e4_mark(ino); }
+    if ((r = extfs_iput(ino, &ni)) < 0) return r;
+    *oino = ino; return 0;
+}
+/* the value of entry e into buf (e->vl bytes) */
+static long extfs_xval(const struct img_xe *e, void *buf) {
+    if (!e->inum) { memcpy(buf, e->val, e->vl); return 0; }
+    struct img_ii v; long r = extfs_iget(e->inum, &v); if (r < 0) return r;
+    if (!(v.flags & 0x200000u) || v.size != e->vl) return -EIO;
+    return extfs_fread(&v, 0, buf, e->vl) == (long) e->vl ? 0 : -EIO;
+}
+/* the inode is going: give up what it refers to (a block shared with others keeps its references) */
+static long extfs_xunref(const struct img_ii *in) {
+    struct img_xs x; if (extfs_xload(in, &x) < 0) return 0;
+    for (uint32_t i = 0; i < x.nold; i++) { long r = extfs_earef(x.old[i], -1); if (r < 0) return r; }
+    return 0;
+}
 /* store the entries of x as the inode's block (none left: no block) and the inode */
 static long extfs_xput(uint32_t ino, struct img_ii *in, struct img_xs *x) {
     unsigned char out[IMG_MAXBS], body[IMG_MAXBS]; long r; uint32_t base = 0, blk = 0, off = 0, len = 0;
+    uint32_t now_[IMG_XMAXN], nnow = 0, nsec = 0;                    /* the ea_inodes referred to afterwards */
+    for (uint32_t i = 0; i < x->n; i++) if (x->e[i].inum) { now_[nnow++] = x->e[i].inum; nsec += extfs_easec(x->e[i].vl); }
     if (imgfs.isz > 128) {
         if ((r = extfs_iloc(ino, &blk, &off)) < 0) return r;
         unsigned char *raw = extfs_bget(blk, 1, 0); if (!raw) return -EIO;
@@ -1277,10 +1358,10 @@ static long extfs_xput(uint32_t ino, struct img_ii *in, struct img_xs *x) {
         uint32_t p = 0, vend = len, keep = 0;
         memset(body, 0, sizeof body);
         for (uint32_t i = 0; i < x->n; i++) {
-            const struct img_xe e = x->e[i]; uint32_t es = (16 + e.nl + 3u) & ~3u, vs = (e.vl + 3u) & ~3u, vo = 0;
-            if (e.vl > len || p + es + vs + 4 > vend) { x->e[keep++] = e; continue; }
-            if (e.vl) { vend -= vs; memcpy(body + vend, e.val, e.vl); vo = vend; }
-            body[p] = e.nl; body[p + 1] = e.idx; extfs_w16(body + p + 2, (uint16_t) vo); extfs_w32(body + p + 8, e.vl); memcpy(body + p + 16, e.nm, e.nl);
+            const struct img_xe e = x->e[i]; uint32_t es = (16 + e.nl + 3u) & ~3u, vs = e.inum ? 0 : (e.vl + 3u) & ~3u, vo = 0;
+            if ((!e.inum && e.vl > len) || p + es + vs + 4 > vend) { x->e[keep++] = e; continue; }
+            if (e.vl && !e.inum) { vend -= vs; memcpy(body + vend, e.val, e.vl); vo = vend; }
+            body[p] = e.nl; body[p + 1] = e.idx; extfs_w16(body + p + 2, (uint16_t) vo); extfs_w32(body + p + 4, e.inum); extfs_w32(body + p + 8, e.vl); if (e.inum) extfs_w32(body + p + 12, e.h); memcpy(body + p + 16, e.nm, e.nl);
             p += es;
         }
         x->n = keep;
@@ -1303,6 +1384,9 @@ static long extfs_xput(uint32_t ino, struct img_ii *in, struct img_xs *x) {
             in->acl = nb;
         }
     }
+    for (uint32_t i = 0; i < nnow; i++) if ((r = extfs_earef(now_[i], 1)) < 0) return r;
+    for (uint32_t i = 0; i < x->nold; i++) if ((r = extfs_earef(x->old[i], -1)) < 0) return r;
+    in->nb512 = in->nb512 + nsec - x->easec; x->nold = 0; x->easec = nsec;
     in->ctime = extfs_now();
     return extfs_iput(ino, in);
 }
@@ -1389,7 +1473,10 @@ static uint32_t extfs_aclmode(const struct img_ae *a, int n, uint32_t mode, int 
 static long extfs_aclload(const struct img_ii *in, uint8_t idx, struct img_ae *a, int *n) {
     struct img_xs x; long r = extfs_xload(in, &x); if (r < 0) return r;
     int i = extfs_xfind(&x, idx, "", 0); if (i < 0) return -ENODATA;
-    return extfs_aclfromdisk(x.e[i].val, x.e[i].vl, a, n);
+    unsigned char tmp[4 + 8 * IMG_ACLMAX];
+    if (x.e[i].vl > sizeof tmp) return -EIO;
+    if ((r = extfs_xval(&x.e[i], tmp)) < 0) return r;
+    return extfs_aclfromdisk(tmp, x.e[i].vl, a, n);
 }
 /* store (n > 0) or drop (n == 0) the ACL of kind idx of the inode and write the inode.  setmode: the mode takes its permission bits from the ACL (set_acl) */
 static long extfs_aclstore(uint32_t ino, struct img_ii *in, uint8_t idx, const struct img_ae *a, int n, int setmode) {
@@ -1401,7 +1488,7 @@ static long extfs_aclstore(uint32_t ino, struct img_ii *in, uint8_t idx, const s
     else {
         extfs_acltodisk(a, n, d, &dl);
         if (i < 0) { if (x.n >= IMG_XMAXN) return -ENOSPC; i = (int) x.n++; x.e[i].idx = idx; x.e[i].nl = 0; x.e[i].nm = (const unsigned char *) ""; }
-        x.e[i].vl = dl; x.e[i].val = d;
+        x.e[i].vl = dl; x.e[i].val = d; x.e[i].inum = 0;
     }
     in->ctime = extfs_now();
     if ((r = extfs_xput(ino, in, &x)) < 0) return r;
@@ -1477,7 +1564,9 @@ static long img_xget(uint32_t ino, const char *full, void *buf, size_t sz) {
         if (i < 0) r = -ENODATA;
         else if (idx == 2 || idx == 3) {                                                 /* a POSIX ACL: the guest gets the posix_acl_xattr form */
             struct img_ae a[IMG_ACLMAX]; int n;
-            if ((r = extfs_aclfromdisk(x.e[i].val, x.e[i].vl, a, &n)) == 0) {
+            unsigned char tmp[4 + 8 * IMG_ACLMAX];
+            r = x.e[i].vl > sizeof tmp ? -EIO : extfs_xval(&x.e[i], tmp);
+            if (r == 0 && (r = extfs_aclfromdisk(tmp, x.e[i].vl, a, &n)) == 0) {
                 size_t gl = 4 + 8 * (size_t) n;
                 if (!buf || !sz) r = (long) gl;
                 else if (sz < gl) r = -ERANGE;
@@ -1486,7 +1575,7 @@ static long img_xget(uint32_t ino, const char *full, void *buf, size_t sz) {
         }
         else if (!buf || !sz) r = (long) x.e[i].vl;
         else if (sz < x.e[i].vl) r = -ERANGE;
-        else { memcpy(buf, x.e[i].val, x.e[i].vl); r = (long) x.e[i].vl; }
+        else if ((r = extfs_xval(&x.e[i], buf)) == 0) r = (long) x.e[i].vl;
     }
     return img_leave(r);
 }
@@ -1538,7 +1627,16 @@ static long img_xset(uint32_t ino, const char *full, const void *val, size_t vl,
         else if (i < 0 && (flags & 2)) r = -ENODATA;
         else {
             if (i < 0) { if (x.n >= IMG_XMAXN) r = -ENOSPC; else { i = (int) x.n++; x.e[i].idx = idx; x.e[i].nl = (uint8_t) nl; x.e[i].nm = (const unsigned char *) nm; } }
-            if (r == 0) { x.e[i].vl = (uint32_t) vl; x.e[i].val = vl ? (const unsigned char *) val : NULL; r = extfs_xput(ino, &in, &x); }
+            if (r == 0) {
+                uint32_t ea = 0, vh = 0;
+                x.e[i].vl = (uint32_t) vl; x.e[i].val = vl ? (const unsigned char *) val : NULL; x.e[i].inum = 0;
+                if (imgfs.eain && vl > imgfs.bs / 4 && (r = extfs_eanew(&in, val, vl, &ea, &vh)) == 0) {
+                    uint32_t h = 0; for (size_t k = 0; k < nl; k++) h = (h << 5) ^ (h >> 27) ^ (unsigned char) nm[k];
+                    x.e[i].inum = ea; x.e[i].h = (h << 16) ^ (h >> 16) ^ vh;
+                }
+                if (r == 0) r = extfs_xput(ino, &in, &x);
+                if (r < 0 && ea) (void) extfs_earef(ea, 0);
+            }
         }
     }
     return img_leave(r);
@@ -1572,6 +1670,7 @@ static long img_create_tmp(uint32_t dir, uint32_t mode, uint32_t uid, uint32_t g
         memset(&ni, 0, sizeof ni);
         if (imgfs.isz > 128) { uint32_t ib, io; unsigned char *ip; if ((r = extfs_iloc(ino, &ib, &io)) == 0) { if ((ip = extfs_bget(ib, 1, 1))) memset(ip + io + 128, 0, imgfs.isz - 128); else r = -EIO; } }
         ni.mode = S_IFREG | (mode & 07777); ni.uid = uid; ni.gid = gid; ni.atime = ni.ctime = ni.mtime = now; ni.links = 0; ni.gen = now ^ (ino * 2654435761u);
+        if (r == 0) r = extfs_projinherit(dir, ino, &ni);
         if (r == 0) r = extfs_iput(ino, &ni);
         if (r < 0) extfs_ifree(ino, 0);
     }
@@ -2471,10 +2570,15 @@ static long e4_seal(void) {
     if (imgfs.csum) { if (!(s = extfs_sb(1))) return -EIO; extfs_w32(s + 1020, e4_crc(~0u, s, 1020)); }
     return 0;
 }
+#include "extfs_keep.inc.h"
 static long img_seal(void) {
-    if (!imgfs.rex && !imgfs.csum && !imgfs.gcsum) return 0;
+    if (!imgfs.ext4 && !imgfs.rex && !imgfs.dxre) return 0;
     img_enter(1);
-    long r = e4_reextent_all();
+    long r = imgfs.ext4 ? e4_orphans() : 0;
+    if (r >= 0) r = e4_dxbuild_all();
+    if (r >= 0) r = e4_reextent_all();
+    if (r >= 0 && imgfs.ext4) r = e4_quota();
+    if (r >= 0) r = e4_reextent_all();                   /* the quota files */
     if (r >= 0 && (imgfs.csum || imgfs.gcsum)) r = e4_seal();
     return img_leave(r);
 }
