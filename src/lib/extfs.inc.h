@@ -35,7 +35,7 @@ struct img_bc { uint32_t blk; uint32_t use; uint8_t valid, dirty, fresh; unsigne
 #define IMG_DXMIN  4              /* blocks: a smaller directory is scanned as ever */
 struct img_dxe { uint32_t h, lb1; };       /* hash of a name, its block + 1 (0: never used, ~0: removed) */
 struct img_dx { struct img_dx *next; struct img_dxe *tab; uint16_t *room; uint32_t ino, cap, used, nb, nbcap; };   /* room[lb]: the longest name entry that fits */
-struct img_qtime { uint32_t type, id; uint64_t b, i; };   /* the grace timers of one id */
+struct img_qtime { uint32_t type, id; uint64_t b, i, ihard, isoft, bhard, bsoft; };   /* timers and limits of one id (blocks in KiB) */
 struct img_mnt {
     int fd, nolock, mounted;
     uint32_t bs, ipg, bpg, isz, ngrp, fdb, ninodes, nblocks, gdtb, firstino, sbblk, sboff;
@@ -49,7 +49,7 @@ struct img_mnt {
     uint8_t *rex;                /* bit per inode: written with a block map, gets an extent tree again at img_seal (ext4) */
     uint8_t *dxre;               /* bit per inode: a hash directory made linear, indexed again at img_seal */
     int eain, proj;              /* features ea_inode and project */
-    struct img_qtime *qt; uint32_t nqt;   /* NULL, or: timers for the quota files, taken at img_seal */
+    struct img_qtime *qt; uint32_t nqt, qgrace[3][2];   /* NULL, or: limits, timers and grace times for the quota files, taken at img_seal */
     int dxon; struct img_dx *dx[IMG_DXB];   /* dxon: nobody else writes this image while it is open: names of large directories are indexed in memory */
     long (*reopen)(void);       /* NULL, or: the image fd was closed behind our back (a guest's close_range): open it again, put the new fd in imgfs.fd, return 0 */
     struct img_bc bc[IMG_BCN];
@@ -1691,9 +1691,10 @@ static long extfs_bpath(uint32_t lb, uint32_t *slot, uint32_t *idx, uint32_t *n,
 /* like extfs_bmap without allocating; an unmapped block also says in *skip how many blocks from lb on are unmapped for sure (an absent indirect block covers many) */
 static long extfs_bmapx(const struct img_ii *in, uint32_t lb, uint32_t *phys, uint64_t *skip) {
     uint32_t apb = imgfs.bs / 4, idx[4], n, slot; uint64_t rel;
+    *skip = 1;
+    if (imgfs.ext4 && (in->flags & 0x80000u /* extents */)) { struct img_ii t = *in; return extfs_extmap(&t, lb, phys); }
     long r = extfs_bpath(lb, &slot, idx, &n, &rel); if (r < 0) return r;
     uint32_t parent = 0, pidx = 0, cur;
-    *skip = 1;
     for (uint32_t lvl = 0; ; lvl++) {
         if (parent == 0) cur = in->b[slot]; else { unsigned char *b = extfs_bget(parent, 1, 0); if (!b) return -EIO; cur = extfs_r32(b + 4 * pidx); }
         if (cur && (cur < imgfs.fdb || cur >= imgfs.nblocks)) return -EIO;
@@ -1708,6 +1709,7 @@ static long extfs_bmapx(const struct img_ii *in, uint32_t lb, uint32_t *phys, ui
 /* make data block lb a hole: the block is freed and its pointer cleared (indirect blocks stay until the file is truncated).  The caller stores *in. */
 static long extfs_unmap(struct img_ii *in, uint32_t lb) {
     uint32_t idx[4], n, slot; uint64_t rel;
+    if (imgfs.ext4 && (in->flags & 0x80000u)) { long x = e4_unextent(in); if (x < 0) return x; }     /* a block map while it changes */
     long r = extfs_bpath(lb, &slot, idx, &n, &rel); if (r < 0) return r;
     uint32_t parent = 0, pidx = 0, cur;
     for (uint32_t lvl = 0; ; lvl++) {

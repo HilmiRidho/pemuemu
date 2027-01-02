@@ -11,7 +11,7 @@ PATH=$PATH:/usr/sbin:/sbin
 for t in mkfs.ext2 mkfs.ext4 e2fsck debugfs python3 sha256sum; do command -v $t >/dev/null || skip "no $t"; done
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 rf=$T/rf; mkdir -p "$rf/bin" "$rf/etc" "$rf/mnt" "$rf/host" "$T/host" "$T/t" "$T/src/dir/many"
-for t in setpriv dd getfattr setfattr xargs tr head wc mkdir rm mv chmod chown touch ln truncate rmdir sh mount umount sha256sum find sort cat readlink grep stat; do
+for t in setpriv dd ln $(command -v setquota repquota >/dev/null 2>&1 && echo setquota repquota) getfattr setfattr xargs tr head wc mkdir rm mv chmod chown touch ln truncate fallocate rmdir sh mount umount sha256sum find sort cat readlink grep stat; do
     p=$(PATH=/usr/bin:/bin:/usr/sbin:/sbin command -v $t) || skip "no $t"
     case $p in /*) ;; *) p=/bin/$t ;; esac
     cp -L "$p" "$rf/bin/$t"
@@ -137,7 +137,7 @@ grep -v ' ./small$' /host/sums > /host/sums2; (cd /mnt && sha256sum -c --quiet /
 umount /mnt
 for v in quota ea_inode verity mmp metabg orphan; do
     i=/host/f-$v.img
-    mount -o loop $i /mnt && grep -q ' /mnt ext2 rw' /proc/mounts || no "rw mount $v"
+    mount -o loop $i /mnt && grep -q ' /mnt ext[24] rw' /proc/mounts || no "rw mount $v"
     { [ $v = verity ] || echo changed > /mnt/small; } && rm /mnt/dir/many/a-rather-long-file-name-00* && mkdir /mnt/nd || no "change $v"
     n=0; while [ $n -lt 300 ]; do echo $n > /mnt/dir/many/another-rather-long-name-$n; n=$((n+1)); done
     [ $v != ea_inode ] || setfattr -n user.large -v "$(cat /mnt/frag | tr -dc a-z | head -c 3000)" /mnt/big || no "large attribute"
@@ -167,7 +167,39 @@ g 'dd if=/dev/zero of=/mnt/g/big bs=1024 count=64' && no "soft limit after the g
 u 'dd if=/dev/zero of=/mnt/p/a bs=1024 count=256' || no "project: within"
 u 'dd if=/dev/zero of=/mnt/p/b bs=1024 count=1024' && no "over the project limit"; edq project
 rm /mnt/p/b
+# a removed file that is still open stays charged until it is closed
+rm -f /mnt/u/* /mnt/p/*
+u 'exec 3>/mnt/u/x; rm /mnt/u/x; dd if=/dev/zero bs=1024 count=900 >&3 || exit 7; dd if=/dev/zero of=/mnt/u/y bs=1024 count=900' && no "a removed open file was not charged"; edq "open file"
+rm -f /mnt/u/y
+u 'dd if=/dev/zero of=/mnt/u/y bs=1024 count=900' || no "room after the close: $(cat /host/err)"
+rm /mnt/u/y
+# projects: no link into another project; what leaves one keeps it
+: > /mnt/u/one
+ln /mnt/u/one /mnt/p/one 2>/host/err && no "link into another project"
+grep -qi 'cross-device' /host/err || no "not EXDEV: $(cat /host/err)"
+dd if=/dev/zero of=/mnt/p/kept bs=1024 count=200 2>/dev/null && ln /mnt/p/kept /mnt/u/kept && rm /mnt/p/kept || no "link out of a project"
+if command -v setquota >/dev/null; then
+    repquota -P /mnt > /host/rq || no "repquota"
+    grep -q '^#42 .* 2[0-9][0-9] *0 *512' /host/rq || no "project usage: $(cat /host/rq)"
+    setquota -u 1000 0 2048 0 0 /mnt || no "setquota"
+    u 'dd if=/dev/zero of=/mnt/u/s bs=1024 count=1500' || no "raised limit: $(cat /host/err)"
+    u 'dd if=/dev/zero of=/mnt/u/t bs=1024 count=1500' && no "over the raised limit"; edq setquota
+    setquota -u 3000 0 64 0 0 /mnt && repquota -vu /mnt > /host/rq && grep -q '^#3000 .* 0 *0 *64' /host/rq || no "limit of a new id: $(cat /host/rq)"
+    rm /mnt/u/s /mnt/u/t
+fi
 umount /mnt || no "quota write-back"
+mount -o loop,usrquota /host/q.img /mnt || no "quota mount again"
+if command -v setquota >/dev/null; then repquota -vu /mnt > /host/rq && grep -q '^#3000 .* 0 *0 *64' /host/rq && grep -q '^#1000 .* 0 *2048' /host/rq || no "limits kept: $(cat /host/rq)"; fi
+umount /mnt || no "umount"
+# blocks of zeros and fallocate are blocks, holes are not; usage during the mount is what the image then has
+mount -o loop,usrquota /host/q.img /mnt || no "quota mount, zeros"
+dd if=/dev/zero of=/mnt/u/z bs=1024 count=100 2>/dev/null && truncate -s 1000000 /mnt/u/hole && fallocate -l 100000 /mnt/u/fa || no "zeros, hole, fallocate"
+[ "$(stat -c %b /mnt/u/z /mnt/u/hole /mnt/u/fa | tr '\n' ' ')" = "200 0 200 " ] || no "blocks before: $(stat -c '%n %b' /mnt/u/*)"
+command -v repquota >/dev/null && repquota -vu /mnt > /host/rq1
+umount /mnt && mount -o loop,usrquota /host/q.img /mnt || no "zeros write-back"
+[ "$(stat -c %b /mnt/u/z /mnt/u/hole /mnt/u/fa | tr '\n' ' ')" = "200 0 200 " ] || no "blocks after: $(stat -c '%n %b' /mnt/u/*)"
+if command -v repquota >/dev/null; then repquota -vu /mnt > /host/rq2; [ "$(grep '^#' /host/rq1)" = "$(grep '^#' /host/rq2)" ] || no "usage changed at write-back: $(cat /host/rq1 /host/rq2)"; fi
+rm /mnt/u/z /mnt/u/hole /mnt/u/fa; umount /mnt || no "umount, zeros"
 mount -o loop /host/v.img /mnt || no "verity mount"
 for c in 'echo x >> /mnt/small' 'echo x > /mnt/small' 'dd if=/dev/zero of=/mnt/small bs=1 count=1 conv=notrunc' 'truncate -s 0 /mnt/small'; do
     (eval "$c") 2>/host/err && no "verity file written: $c"

@@ -218,6 +218,8 @@ static int core_sys(u64 n, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5, long 
                     struct stat st; memset(&st, 0, sizeof st); uint8_t *b = (uint8_t*) a4; uint16_t md; memcpy(&md, b + 28, 2); st.st_mode = md; memcpy(&st.st_size, b + 40, 8);
                     e2m_devfix((long) a0, (const char*) a1, (int) a0, !(a2 & 0x100), &st);
                     if ((st.st_mode & S_IFMT) != (md & S_IFMT)) { md = (uint16_t) st.st_mode; memcpy(b + 28, &md, 2); uint32_t d[2] = { (uint32_t) (((st.st_rdev >> 8) & 0xfff) | ((st.st_rdev >> 32) & ~0xfffULL)), (uint32_t) ((st.st_rdev & 0xff) | ((st.st_rdev >> 12) & ~0xffULL)) }; memcpy(b + 128, d, 8); }
+                    uint64_t qd = e2q_stdev((long) a0, (const char*) a1, (int) a0, !(a2 & 0x100));
+                    if (qd) { uint32_t d[2] = { (uint32_t) (qd >> 8) & 0xfff, (uint32_t) (qd & 0xff) | (uint32_t) ((qd >> 12) & ~0xffULL) }; memcpy(b + 136, d, 8); }
                 }
                 RET(r); }
     case 137: RET(e2m_statfs(cg_sfg_fix(pis_host_sf_fix(call1(HOP_statfs, p0, 1, (long) a1, 0, 0, 0, 0), (u8*) a1), p0, (u8*) a1), p0, -1, (uint64_t*) a1));      /* a host path on the image's own host file system reports the image's size */
@@ -585,7 +587,7 @@ static long gsys_raw(CPU*c, int*noset) {
     case 4: return g_stat(AT_FDCWD, (const char*) a0, (u8*) a1, 0);
     case 6: return g_stat(AT_FDCWD, (const char*) a0, (u8*) a1, AT_SYMLINK_NOFOLLOW);
     case 262: return g_stat((long) a0, (const char*) a1, (u8*) a2, (long) a3);
-    case 5: { struct stat st; r = hs(HOP_fstat, (long) a0, (long) &st, 0, 0, 0, 0); if (r == 0) { struct own_ov ov = {0}; l2s_fix_fd((int) a0, &st); e2m_devfix(0, NULL, (int) a0, 0, &st); own_fstat((int) a0, &ov, (uint64_t) st.st_dev); e2m_ovfix(NULL, (int) a0, st.st_mode, &ov); cv_stat(&st, (u8*) a1, &ov); } return r; }
+    case 5: { struct stat st; r = hs(HOP_fstat, (long) a0, (long) &st, 0, 0, 0, 0); if (r == 0) { struct own_ov ov = {0}; l2s_fix_fd((int) a0, &st); e2m_devfix(0, NULL, (int) a0, 0, &st); own_fstat((int) a0, &ov, (uint64_t) st.st_dev); e2m_ovfix(NULL, (int) a0, st.st_mode, &ov); uint64_t qd = e2q_stdev(0, NULL, (int) a0, 0); if (qd) st.st_dev = qd; cv_stat(&st, (u8*) a1, &ov); } return r; }
     case 7: { struct timespec ts, *tp = NULL; if ((int) a2 >= 0) { ts.tv_sec = (int) a2 / 1000; ts.tv_nsec = ((int) a2 % 1000) * 1000000L; tp = &ts; }
               return hs(HOP_ppoll, (long) a0, (long) a1, (long) tp, 0, 8, 0); }
     case 21: return hs(HOP_faccessat, AT_FDCWD, (long) a0, (long) a1, 0, 0, 0);

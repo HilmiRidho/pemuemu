@@ -211,6 +211,18 @@ static uint32_t extfs_projid(uint32_t ino) {
     return extfs_r32(b + off + 156);
 }
 static uint32_t img_projid(uint32_t ino) { img_enter(0); uint32_t v = extfs_projid(ino); (void) img_leave(0); return v; }
+/* the project of an inode a write-back made anew (a moved file keeps it) */
+static long img_setproj(uint32_t ino, uint32_t id, int inherit) {
+    img_enter(1);
+    struct img_ii in; long r = extfs_iget(ino, &in);
+    if (r == 0 && inherit && S_ISDIR(in.mode)) { in.flags |= 0x20000000u; r = extfs_iput(ino, &in); }
+    uint32_t blk, off; unsigned char *b;
+    if (r == 0 && imgfs.isz >= 160 && (r = extfs_iloc(ino, &blk, &off)) == 0) {
+        if (!(b = extfs_bget(blk, 1, 1))) r = -EIO;
+        else { if (extfs_r16(b + off + 128) < 32) extfs_w16(b + off + 128, 32); extfs_w32(b + off + 156, id); }
+    }
+    return img_leave(r);
+}
 /* space and inodes an inode is charged for: its i_blocks, and one inode for every ea_inode value it refers to */
 static long q_charge(const struct img_ii *in, uint64_t *space, uint64_t *inodes) {
     *space = (uint64_t) in->nb512 * 512; *inodes = 1;
@@ -301,19 +313,26 @@ static long e4_quota(void) {
         r = q_load(&f, 1, 0, &old[t], seen, nblk); free(seen);
         if (r < 0) break;
         int differs = 0;
+        if (imgfs.qt && (extfs_r32(head[t] + 8) != imgfs.qgrace[t][0] || extfs_r32(head[t] + 12) != imgfs.qgrace[t][1])) {
+            extfs_w32(head[t] + 8, imgfs.qgrace[t][0]); extfs_w32(head[t] + 12, imgfs.qgrace[t][1]); differs = 1;
+        }
         for (size_t i = 0; r >= 0 && i < old[t].n; i++) {                  /* keep every id that had an entry: limits may be set */
             struct q_ent *e = q_get(&cur[t], old[t].v[i].id); if (!e) { r = -ENOMEM; break; }
             memcpy(e->lim, old[t].v[i].lim, sizeof e->lim); e->slim = old[t].v[i].slim; e->t[0] = old[t].v[i].t[0]; e->t[1] = old[t].v[i].t[1];
         }
         if (r < 0) break;
         for (uint32_t k = 0; k < imgfs.nqt; k++) if (imgfs.qt[k].type == (uint32_t) t) {
-            struct q_ent *e = q_get(&cur[t], imgfs.qt[k].id); if (!e) { r = -ENOMEM; break; }
+            const struct img_qtime *v = &imgfs.qt[k];
+            int had = 0; for (size_t i = 0; i < cur[t].n && !had; i++) had = cur[t].v[i].id == v->id;
+            if (!had && !(v->ihard | v->isoft | v->bhard | v->bsoft)) continue;
+            struct q_ent *e = q_get(&cur[t], v->id); if (!e) { r = -ENOMEM; break; }
+            e->lim[0] = v->ihard; e->lim[1] = v->isoft; e->lim[2] = v->bhard; e->slim = v->bsoft;
             e->t[0] = e->slim && e->space > e->slim * 1024 ? imgfs.qt[k].b : 0;
             e->t[1] = e->lim[1] && e->inodes > e->lim[1] ? imgfs.qt[k].i : 0;
         }
         if (r < 0) break;
         if (cur[t].n != old[t].n) differs = 1;
-        for (size_t i = 0; !differs && i < cur[t].n; i++) differs = cur[t].v[i].id != old[t].v[i].id || cur[t].v[i].space != old[t].v[i].space || cur[t].v[i].inodes != old[t].v[i].inodes || cur[t].v[i].t[0] != old[t].v[i].t[0] || cur[t].v[i].t[1] != old[t].v[i].t[1];
+        for (size_t i = 0; !differs && i < cur[t].n; i++) differs = cur[t].v[i].id != old[t].v[i].id || cur[t].v[i].space != old[t].v[i].space || cur[t].v[i].inodes != old[t].v[i].inodes || cur[t].v[i].t[0] != old[t].v[i].t[0] || cur[t].v[i].t[1] != old[t].v[i].t[1] || cur[t].v[i].slim != old[t].v[i].slim || memcmp(cur[t].v[i].lim, old[t].v[i].lim, sizeof cur[t].v[i].lim);
         if (differs) r = q_store(qino[t], &cur[t], head[t]);
     }
     for (int t = 0; t < 3; t++) { free(cur[t].v); free(old[t].v); }

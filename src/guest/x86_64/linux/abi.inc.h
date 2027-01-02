@@ -44,7 +44,7 @@ static long g_stat(long dirfd, const char*p, u8*out, long flags) {
     struct stat st;
     struct own_ov ov = {0};
     long r = callat_ov(HOP_newfstatat, dirfd, p, !(flags & 0x100), (long) &st, flags, 0, 0, &ov);
-    if (r == 0) { e2m_devfix(dirfd, p, (int) dirfd, !(flags & 0x100), &st); proc_owner(p, &st, &ov); cv_stat(&st, out, &ov); }
+    if (r == 0) { e2m_devfix(dirfd, p, (int) dirfd, !(flags & 0x100), &st); proc_owner(p, &st, &ov); uint64_t qd = e2q_stdev(dirfd, p, (int) dirfd, !(flags & 0x100)); if (qd) st.st_dev = qd; cv_stat(&st, out, &ov); }
     return r;
 }
 #ifndef MAP_FIXED_NOREPLACE

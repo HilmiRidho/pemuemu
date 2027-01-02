@@ -141,7 +141,7 @@ struct sq_loop { volatile uint32_t used, kind, ino, flags, mounts, gone; uint64_
 #define RTE_N 256
 struct rte_ent { int tid, policy, prio, nice, has_policy, has_nice; uint64_t start; };
 struct rte_shared { volatile uint32_t lock; struct rte_ent e[RTE_N]; };
-struct fuse_tab { struct rte_shared rte; volatile uint32_t gen, lpseen; struct fuse_tab_e e[FUSE_NTAB]; struct sq_loop lp[SQ_NLOOP]; volatile uint32_t no_mntns; int64_t e2free[FUSE_NTAB], e2bs[FUSE_NTAB], e2ifree[FUSE_NTAB], e2dir[FUSE_NTAB]; volatile uint32_t e2ndev, e2ndacl, e2nmode, e2nspec, e2nosync, nsqm, e2nverity, e2nquota; };       /* lpseen: a loop device was ever opened (loopdev.inc.h) */       /* the shared table of mounts: gen is odd while an edit runs */
+struct fuse_tab { struct rte_shared rte; volatile uint32_t gen, lpseen; struct fuse_tab_e e[FUSE_NTAB]; struct sq_loop lp[SQ_NLOOP]; volatile uint32_t no_mntns; int64_t e2free[FUSE_NTAB], e2bs[FUSE_NTAB], e2ifree[FUSE_NTAB], e2dir[FUSE_NTAB]; volatile uint32_t e2ndev, e2ndacl, e2nmode, e2nspec, e2nosync, nsqm, e2nverity, e2nquota, e2nproj; };       /* lpseen: a loop device was ever opened (loopdev.inc.h) */       /* the shared table of mounts: gen is odd while an edit runs */
 static char fuse_base[PATH_MAX];                        /* "<tmp>/.pemu-fuse-<uid>-<pid>/" (trailing slash, a real path); "" = FUSE off */
 static size_t fuse_bl;
 static pid_t fuse_owner;                                /* the launching pemu: removes fuse_base when the session ends */
@@ -166,6 +166,7 @@ static volatile int e2m_lk;                             /* ext2mount.inc.h */
 static long e2m_statfs(long r, const char *gpath, int fd, uint64_t *sf);
 static void e2m_devfix(long dfd, const char *p, int fd, int follow, struct stat *st);
 static void e2m_devdirents(int fd, uint8_t *buf, long len);
+static uint64_t e2q_stdev(long dfd, const char *p, int fd, int follow);
 static __thread int e2m_lazy;                           /* this umount2 has MNT_DETACH: no busy check */
 static void fuse_atfork_child(void) { fuse_lk = 0; fuse_slk = 0; e2m_lk = 0; }
 static void fuse_slock(void) { while (__sync_lock_test_and_set(&fuse_slk, 1)) sched_yield(); }

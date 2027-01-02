@@ -362,8 +362,11 @@ static long e2m_fsync(int fd);
 static void e2m_wt(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
 static void e2m_wt_flush(void);
 static long e2m_full(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
+static int e2m_prealloc(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, long *res);
 static int e2m_rofs(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3);
 static long e2m_verity(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2);
+static int e2q_ctl(uint64_t cmd, uint64_t special, uint64_t id, uint64_t addr, long *res);
+static long e2q_xdev(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
 static int e2m_xsys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, long *res);
 static int e2m_dsys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, long *res);
 static int lp_sys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, long *res) {
@@ -371,9 +374,12 @@ static int lp_sys(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3
 #define LP_FD(fd) (lp_find((long) (int) (fd), &rc) && rc.kind == 2)
     if (e2m_rofs(n, a0, a1, a2, a3)) { *res = -EROFS; return 1; }
     { long e = e2m_verity(n, a0, a1, a2); if (e) { *res = e; return 1; } }
+    if (n == 179 && e2q_ctl(a0, a1, a2, a3, res)) return 1;
+    { long e = e2q_xdev(n, a0, a1, a2, a3, a4); if (e) { *res = e; return 1; } }
     e2m_wt(n, a0, a1, a2, a3, a4);
     { long e = e2m_perm(n, a0, a1, a2, a3, a4, a5); if (e) { *res = e; return 1; } }
     { long e = e2m_full(n, a0, a1, a2, a3, a4); if (e) { *res = e; return 1; } }
+    if (n == 285 && e2m_prealloc(a0, a1, a2, a3, res)) return 1;
     if (e2m_dsys(n, a0, a1, a2, a3, res)) return 1;
     if (e2m_xsys(n, a0, a1, a2, a3, a4, res)) return 1;
     switch (n) {
@@ -490,7 +496,7 @@ static long sqm_target(const char *tgt, char *gt, size_t gsz) {                 
 static int sqm_any(void) { return fuse_tab && __atomic_load_n(&fuse_tab->nsqm, __ATOMIC_SEQ_CST); }
 static long sqm_register(const char *gt, const char *dir, const char *fs, const char *src, uint32_t flags) {
     struct fuse_minfo mi; memset(&mi, 0, sizeof mi);
-    snprintf(mi.fs, sizeof mi.fs, "%s", fs); snprintf(mi.src, sizeof mi.src, "%s", src); mi.flags = flags & 15u;
+    snprintf(mi.fs, sizeof mi.fs, "%s", fs); snprintf(mi.src, sizeof mi.src, "%s", src); mi.flags = flags & 255u;                        /* 16, 32, 64: usrquota, grpquota, prjquota; 128: ext4 with the quota feature */
     __atomic_add_fetch(&fuse_tab->nsqm, 1, __ATOMIC_SEQ_CST);
     long e = fuse_tab_add(gt, dir, &mi);
     if (e == 0) { core_lock(); e = add_bind(dir, gt); core_unlock(); if (e < 0) fuse_tab_del(dir); }
@@ -650,7 +656,7 @@ static void sqm_umounted(const char *gc, const char *fh, const struct fuse_minfo
     if (!sqm_refs(root, rl)) {
         e2m_retire(root);
         fuse_rmrf(root);
-        char t[PATH_MAX + 16]; snprintf(t, sizeof t, "%s.meta", root); host_unlink(t); snprintf(t, sizeof t, "%s.stage", root); host_unlink(t); snprintf(t, sizeof t, "%s.stage.tmp", root); host_unlink(t); snprintf(t, sizeof t, "%s.quota", root); host_unlink(t);
+        char t[PATH_MAX + 16]; snprintf(t, sizeof t, "%s.meta", root); host_unlink(t); snprintf(t, sizeof t, "%s.stage", root); host_unlink(t); snprintf(t, sizeof t, "%s.stage.tmp", root); host_unlink(t); snprintf(t, sizeof t, "%s.quota", root); host_unlink(t); snprintf(t, sizeof t, "%s.marks", root); host_unlink(t); snprintf(t, sizeof t, "%s.qbase", root); host_unlink(t);
     }
 }
 
@@ -665,8 +671,10 @@ static int sq_proc(const char *g, char *b, size_t sz) {                         
 }
 /* one line for a squashfs / tmpfs mount.  egp / esrc / efs: mount point, source and type, already escaped. */
 static size_t sqm_mnt_line(int info, int id, int parent, const struct fuse_minfo *mi, const char *egp, const char *esrc, const char *efs, char *o, size_t sz) {
-    char f[48]; snprintf(f, sizeof f, "%s%s%s%s", mi->flags & 1 ? "ro" : "rw", mi->flags & 2 ? ",nosuid" : "", mi->flags & 4 ? ",nodev" : "", mi->flags & 8 ? ",noexec" : "");
+    char f[80]; snprintf(f, sizeof f, "%s%s%s%s%s%s%s", mi->flags & 1 ? "ro" : "rw", mi->flags & 2 ? ",nosuid" : "", mi->flags & 4 ? ",nodev" : "", mi->flags & 8 ? ",noexec" : "",
+                     mi->flags & 16 ? ",usrquota" : "", mi->flags & 32 ? ",grpquota" : "", mi->flags & 64 ? ",prjquota" : "");
     int loop = !strncmp(mi->src, "/dev/loop", 9); unsigned nr = loop ? (unsigned) strtoul(mi->src + 9, NULL, 10) : 0; int n;
+    if (mi->flags & 128) efs = "ext4";                 /* the quota tools ask the kernel for hidden quota files on ext4 only */
     if (info) n = snprintf(o, sz, "%d %d %s:%u / %s %s,relatime - %s %s %s\n", id, parent, loop ? "7" : "0", loop ? nr : 70u + (unsigned) mi->idx, egp, f, efs, esrc, mi->flags & 1 ? "ro" : "rw");
     else n = snprintf(o, sz, "%s %s %s %s,relatime 0 0\n", esrc, egp, efs, f);
     return n > 0 && (size_t) n < sz ? (size_t) n : 0;

@@ -23,7 +23,9 @@
 struct e2m_meta { uint64_t magic, ino, hdev, hino, off, start, len, bs, blocks, bfree, rblocks, files, ffree, used, nodes; uint32_t kind, nr, ro, xa_lost, ext4; uint64_t sum, pad, osync; };     /* sum: of the used blocks of the partition as the last mount / write-back left them */
 #define E2M_MAGIC 0x314d324555454d50ULL
 struct e2m_hl { uint64_t key, dev; uint32_t ino; char *path; };
-struct e2m { struct e2m_hl *hl; size_t n, cap; uint32_t dirs, maxdirs, xa_lost, sock_lost, *held; size_t nheld; char *del; char **dels; size_t ndel, rootl; uint8_t a[E2M_CHUNK], b[E2M_CHUNK]; };
+/* what a file of the image took at mount, by host inode (<root>.qbase): the kernel's count holds while the file is not changed */
+struct e2q_base { uint64_t ino, size, sec, nsec; int64_t bytes, meta; };
+struct e2m { struct e2m_hl *hl; size_t n, cap; uint32_t dirs, maxdirs, xa_lost, sock_lost, *held; size_t nheld; char *del; char **dels; size_t ndel, rootl; int quota; struct e2q_base *qb; size_t nqb, cqb; uint8_t a[E2M_CHUNK], b[E2M_CHUNK]; };
 static struct img_mnt e2m_img;          /* the file system of the temporary image; one mount or umount at a time (e2m_lk) */
 
 static struct e2m *e2m_begin(void);
@@ -321,15 +323,50 @@ static int e2m_sown(const char *h, int set, uint32_t *u, uint32_t *g) {
     }
     host_close((int) fd); return r;
 }
+/* ---- allocation: a block of zeros the guest wrote is a block, a hole is not.  The host file tells which is which */
+static int64_t e2m_seek(int fd, int64_t off, int whence) { return (int64_t) hs(HOP_lseek, fd, (long) off, whence, 0, 0, 0); }
+/* 0: the host file system does not report holes (a sparse file that shows none): allocation cannot be read from it */
+static int e2m_holes_known(int fd, const struct stat *st) {
+    int64_t h = e2m_seek(fd, 0, 4 /* SEEK_HOLE */);
+    return !st->st_size || (h >= 0 && (h < st->st_size || (int64_t) st->st_blocks * 512 >= st->st_size));
+}
+/* bytes of the blocks of bs that hold data in host file `path`; *ranges: how many runs */
+static int64_t e2q_data(const char *path, const struct stat *st, int64_t bs, uint64_t *ranges) {
+    int64_t size = st->st_size, sum = 0, done = 0, whole = (size + bs - 1) / bs * bs, by = (int64_t) st->st_blocks * 512;
+    *ranges = 0;
+    long fd = host_open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0);
+    if (fd < 0 || !e2m_holes_known((int) fd, st)) { if (fd >= 0) host_close((int) fd); by = (by + bs - 1) / bs * bs; return by < whole ? by : whole; }
+    for (int64_t pos = 0; pos < size;) {
+        int64_t d = e2m_seek((int) fd, pos, 3 /* SEEK_DATA */); if (d < 0 || d >= size) break;
+        int64_t h = e2m_seek((int) fd, d, 4); if (h < 0 || h > size) h = size;
+        int64_t from = d / bs * bs, to = (h + bs - 1) / bs * bs;
+        if (from < done) from = done;
+        if (to > from) { sum += to - from; done = to; ++*ranges; }
+        pos = h;
+    }
+    host_close((int) fd); return sum;
+}
+static void e2q_record(struct e2m *w, const char *path, const struct img_st *st) {
+    struct stat hb; uint64_t n;
+    if (!w->quota || host_lstat(path, &hb) != 0) return;
+    if (w->nqb == w->cqb) { size_t c = w->cqb ? w->cqb * 2 : 256; void *v = realloc(w->qb, c * sizeof *w->qb); if (!v) return; w->qb = v; w->cqb = c; }
+    struct e2q_base *b = &w->qb[w->nqb++];
+    b->ino = (uint64_t) hb.st_ino; b->size = (uint64_t) hb.st_size; b->sec = (uint64_t) hb.st_mtim.tv_sec; b->nsec = (uint64_t) hb.st_mtim.tv_nsec;
+    b->bytes = (int64_t) st->blocks512 * 512; b->meta = 0;
+    if (S_ISREG(hb.st_mode)) { int64_t m = b->bytes - e2q_data(path, &hb, (int64_t) imgfs.bs, &n); if (m > 0) b->meta = m; }
+}
 /* ---- ext2 -> host directory.  path: a buffer of PATH_MAX that holds the directory (length pl) */
 static long e2m_out(struct e2m *w, uint32_t dir, char *path, size_t pl, int depth);
-static void e2q_setattr_(const char *h, const char *name, uint32_t v);
+static void e2q_mark_set(const char *h, char kind, const char *val);
+static int e2q_mark_get(const char *h, int follow, const struct stat *st, const char *root, char kind, char *b);
 /* verity and project marks (ext2quota.inc.h), before the mode takes write permission away */
 static void e2q_mark(const struct img_st *st, const char *path) {
+    char v[16];
     if (!imgfs.ext4 || !(S_ISREG(st->mode) || S_ISDIR(st->mode))) return;
-    if (S_ISREG(st->mode) && (st->iflags & 0x100000u /* verity */)) { e2q_setattr_(path, "user.pemu.verity", st->ino); if (fuse_tab) __atomic_add_fetch(&fuse_tab->e2nverity, 1, __ATOMIC_SEQ_CST); }
-    uint32_t pj = imgfs.proj ? img_projid(st->ino) : 0;
-    if (pj) e2q_setattr_(path, "user.pemu.projid", pj);
+    if (S_ISREG(st->mode) && (st->iflags & 0x100000u /* verity */)) { snprintf(v, sizeof v, "%u", st->ino); e2q_mark_set(path, 'v', v); if (fuse_tab) __atomic_add_fetch(&fuse_tab->e2nverity, 1, __ATOMIC_SEQ_CST); }
+    if (!imgfs.proj) return;
+    uint32_t pj = img_projid(st->ino); int inh = S_ISDIR(st->mode) && (st->iflags & 0x20000000u /* PROJINHERIT */);
+    if (pj || inh) { snprintf(v, sizeof v, "%u%s", pj, inh ? "i" : ""); e2q_mark_set(path, 'p', v); if (fuse_tab) __atomic_add_fetch(&fuse_tab->e2nproj, 1, __ATOMIC_SEQ_CST); }
 }
 static long e2m_out_one(struct e2m *w, const struct img_st *st, char *path, size_t pl, int depth) {
     uint32_t m = st->mode & 07777u; long r = 0;
@@ -344,7 +381,12 @@ static long e2m_out_one(struct e2m *w, const struct img_st *st, char *path, size
         for (uint64_t off = 0; r >= 0 && off < st->size;) {
             size_t n = st->size - off < E2M_CHUNK ? (size_t) (st->size - off) : E2M_CHUNK;
             if ((r = img_read(st->ino, off, w->a, n)) <= 0) { r = r ? r : -EIO; break; }
-            if (!e2m_zero(w->a, (size_t) r)) { long q = extfs_jpwrite((int) fd, w->a, (size_t) r, off); if (q < 0) r = q; }
+            for (uint64_t at = off, end = off + (uint64_t) r, d, h; r >= 0 && at < end; at = h) {      /* the allocated parts */
+                long q = img_seek(st->ino, at, 3, &d); if (q == -ENXIO || (q >= 0 && d >= end)) break;
+                if (q < 0 || (q = img_seek(st->ino, d, 4, &h)) < 0) { r = q; break; }
+                if (h > end) h = end;
+                if ((q = extfs_jpwrite((int) fd, w->a + (d - off), (size_t) (h - d), d)) < 0) r = q;
+            }
             if (r > 0) off += (uint64_t) r;
         }
         if (r >= 0) r = hs(HOP_ftruncate, fd, (long) st->size, 0, 0, 0, 0);
@@ -367,6 +409,7 @@ static long e2m_out_one(struct e2m *w, const struct img_st *st, char *path, size
     if (S_ISREG(st->mode) || S_ISDIR(st->mode)) { int q = e2m_setmode(path, m); if (q < 0) return q; if (q) w->xa_lost = 1; }
     else if (!S_ISLNK(st->mode) && chmod(path, (mode_t) (m | 0600)) != 0) return -errno;
     sq_stamp(path, st->mtime, 1);
+    e2q_record(w, path, st);
     return 0;
 }
 static long e2m_out(struct e2m *w, uint32_t dir, char *path, size_t pl, int depth) {
@@ -489,11 +532,39 @@ static long e2m_data(struct e2m *w, const char *path, uint32_t ino, uint64_t old
     }
     host_close((int) fd); return r;
 }
+/* the blocks of inode ino as host file `path` has its own: data is allocated (zeros too), a hole is not */
+static long e2m_alloc(const char *path, uint32_t ino) {
+    long fd = host_open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0); if (fd < 0) return -errno;
+    struct stat st; long r = 0;
+    if (host_fstat((int) fd, &st) != 0 || !e2m_holes_known((int) fd, &st)) { host_close((int) fd); return 0; }
+    uint64_t size = (uint64_t) st.st_size, pg = imgfs.bs > 4096 ? imgfs.bs : 4096, at;
+    for (uint64_t pos = 0; r >= 0 && pos < size;) {
+        int64_t sd = e2m_seek((int) fd, (int64_t) pos, 3 /* SEEK_DATA */); uint64_t d = sd < 0 || (uint64_t) sd > size ? size : (uint64_t) sd;
+        if (d > pos) {                                                          /* a hole of the host: punched */
+            long q = img_seek(ino, pos, 3, &at);
+            if (q >= 0 && at < d) r = img_falloc(ino, 1 | 2, pos, d - pos); else if (q < 0 && q != -ENXIO) r = q;
+        }
+        if (d >= size) break;
+        int64_t sh = e2m_seek((int) fd, (int64_t) d, 4 /* SEEK_HOLE */); uint64_t h = sh < 0 || (uint64_t) sh > size ? size : (uint64_t) sh;
+        /* host holes are no finer than its pages: a page of data that has no block at all in the image is one the guest wrote */
+        for (uint64_t p = d / pg * pg; r >= 0 && p < h;) {
+            uint64_t end = p + pg < size ? p + pg : size, ih;
+            if ((r = img_seek(ino, p, 4, &ih)) < 0) break;
+            if (ih >= p + pg || ih >= size) { p = ih >= size ? size : ih / pg * pg; continue; }
+            long q = img_seek(ino, p, 3, &at);
+            if (q == -ENXIO || (q >= 0 && at >= end)) { r = img_falloc(ino, 1, p, end - p); if (r == -ENOSPC) r = 0; }
+            else if (q < 0) r = q;
+            p += pg;
+        }
+        pos = h;
+    }
+    host_close((int) fd); return r < 0 ? r : 0;
+}
 /* a renamed verity file keeps its inode (a new one could not be a verity file).  *ino: what has the name now, 0: nothing.  1: linked back */
 static long e2m_revive(struct e2m *w, uint32_t dir, const char *nm, size_t nl, const char *path, uint64_t size, uint32_t *ino, int depth) {
-    char b[16]; long n = hs(HOP_lgetxattr, (long) path, (long) "user.pemu.verity", (long) b, sizeof b - 1, 0, 0), r;
-    if (n <= 0) return 0;
-    b[n] = 0; uint32_t was = (uint32_t) strtoul(b, NULL, 10); struct img_st st;
+    char b[16], root[PEMU_HP]; struct stat hs_; long r; snprintf(root, sizeof root, "%.*s", (int) w->rootl, path);
+    if (host_lstat(path, &hs_) != 0 || !e2q_mark_get(path, 0, &hs_, root, 'v', b)) return 0;
+    uint32_t was = (uint32_t) strtoul(b, NULL, 10); struct img_st st;
     if (!was || was == *ino || img_stat(was, &st) != 0 || !(st.iflags & 0x100000u) || !S_ISREG(st.mode)) return 0;
     if ((r = e2m_data(w, path, was, st.size, size, 1)) != 0) return r < 0 ? r : 0;
     if (*ino && (r = e2m_drop(w, dir, nm, nl, *ino, 0, depth)) < 0) return r;
@@ -565,17 +636,20 @@ static long e2m_in_one(struct e2m *w, uint32_t dir, uint32_t ino, const char *nm
         if (S_ISLNK(type)) { long a = readlink(path, t, IMG_MAXBS); if (a < 0) { r = -errno; goto out; } t[a] = 0; }
         if ((r = img_create(dir, nm, nl, type | (S_ISLNK(type) ? 0777 : perm), uid, gid, rdev, t, &ino)) < 0) goto out;
         if ((r = img_stat(ino, &es)) < 0) goto out;
+        char pv[16], root[PEMU_HP]; snprintf(root, sizeof root, "%.*s", (int) w->rootl, path);
+        if (imgfs.proj && !S_ISLNK(type) && e2q_mark_get(path, 0, &hb, root, 'p', pv) && (r = img_setproj(ino, (uint32_t) strtoul(pv, NULL, 10), strchr(pv, 'i') != NULL)) < 0) goto out;
     }
     if (S_ISREG(type)) {
         if (hb.st_nlink > 1 && (r = e2m_remember(w, (uint64_t) hb.st_dev, (uint64_t) hb.st_ino, ino, NULL)) < 0) goto out;
         if ((r = e2m_data(w, path, ino, es.size, (uint64_t) hb.st_size, 0)) < 0) goto out;
+        if (!(es.iflags & (0x100000u /* verity */ | 0x30u /* immutable, append-only */)) && (r = e2m_alloc(path, ino)) < 0) goto out;
     } else if (S_ISDIR(type) && ((r = e2m_attrs(w, dir, ino, path, !have)) < 0 || (r = e2m_in(w, ino, path, pl, depth + 1)) < 0)) goto out;
     /* a directory has its label and default ACL before what is in it is created */
     if (S_ISREG(type) && (r = e2m_attrs(w, dir, ino, path, !have)) < 0) goto out;
     {   /* mode, owner, mtime.  An access ACL written above may have changed the mode in the image: look again */
         struct img_st cur; if ((r = img_stat(ino, &cur)) < 0) goto out;
         uint32_t mode = want, mt = (uint32_t) hb.st_mtime;
-        unsigned mask = (!S_ISLNK(type) && mode != (cur.mode & 07777u) ? 1u : 0) | (uid != es.uid ? 2u : 0) | (gid != es.gid ? 4u : 0) | (mt != es.mtime || !have ? 16u : 0);
+        unsigned mask = (!S_ISLNK(type) && mode != (cur.mode & 07777u) ? 1u : 0) | (uid != es.uid ? 2u : 0) | (gid != es.gid ? 4u : 0) | (mt != cur.mtime || !have ? 16u : 0);
         if (mask) r = img_setattr(ino, mask, mode, uid, gid, 0, mt);
     }
 out:
@@ -604,7 +678,7 @@ static long e2m_in(struct e2m *w, uint32_t dir, char *path, size_t pl, int depth
 }
 
 /* ---- the two halves of a mount.  <root>: the unpacked directory; <root>.meta: where it came from; <root>.stage: the temporary image */
-static void e2m_free(struct e2m *w) { for (size_t i = 0; i < w->n; i++) free(w->hl[i].path); free(w->hl); free(w->del); free(w->dels); free(w->held); free(w); }
+static void e2m_free(struct e2m *w) { for (size_t i = 0; i < w->n; i++) free(w->hl[i].path); free(w->hl); free(w->del); free(w->dels); free(w->held); free(w->qb); free(w); }
 static struct e2m *e2m_begin(void) {
     struct e2m *w = malloc(sizeof *w); if (!w) return NULL;
     memset(w, 0, sizeof *w);
@@ -634,7 +708,8 @@ static void e2m_du(char *path, size_t pl, uint64_t bs, uint64_t *blocks, uint64_
     closedir(dp);
 }
 static long e2q_init(const char *root, unsigned opts);
-static void e2q_timers(const char *root);
+static void e2q_export(const char *root);
+static long e2q_save(struct e2m *w, const char *root);
 static long e2m_unpack(const struct sq_loop *d, uint64_t start, uint64_t len, const char *root, struct e2m_meta *m, unsigned qopts) {
     struct e2m *w = e2m_begin(); if (!w) return -ENOMEM;
     char path[PATH_MAX]; long r = -ENAMETOOLONG, fd = -1;
@@ -647,12 +722,14 @@ static long e2m_unpack(const struct sq_loop *d, uint64_t start, uint64_t len, co
     struct img_st st; struct img_sf sf;
     if (r >= 0 && (r = img_statfs(&sf)) >= 0) { m->bs = sf.bsize; m->blocks = sf.blocks; m->bfree = sf.bfree; m->rblocks = sf.rblocks; m->files = sf.files; m->ffree = sf.ffree; }
     if (r >= 0) r = img_stat(IMG_ROOT, &st);
+    if (r >= 0 && imgfs.ext4) { img_enter(0); unsigned char *s = extfs_sb(0); w->quota = s && (extfs_r32(s + 100) & 0x100u); (void) img_leave(0); }
     if (r >= 0) {
         size_t pl = strlen(root); memcpy(path, root, pl + 1);
         r = e2m_out(w, IMG_ROOT, path, pl, 0);
         if (r >= 0) e2m_xout(w, IMG_ROOT, root);
         if (r >= 0) e2q_mark(&st, root);
-        if (r >= 0 && !m->ro) { img_enter(0); r = e2q_init(root, qopts); r = img_leave(r); }
+        if (r >= 0) { e2q_record(w, root, &st); r = e2q_save(w, root); }
+        if (r >= 0) { img_enter(0); r = e2q_init(root, qopts); r = img_leave(r); }
         if (r >= 0) { memcpy(path, root, pl + 1); e2m_du(path, pl, m->bs, &m->used, &m->nodes, 0); m->xa_lost = w->xa_lost; m->pad = w->sock_lost; }
         if (r >= 0) { (void) own_set(root, 0, -1, st.uid, st.gid); int q = e2m_setmode(root, st.mode); if (q < 0) r = q; else if (q) m->xa_lost = 1; }
     }
@@ -700,7 +777,7 @@ static long e2m_writeback(const char *root) {
             if (mode != (st_new.mode & 07777u) || uid != rs.uid || gid != rs.gid) r = img_setattr(IMG_ROOT, 1 | 2 | 4, mode, uid, gid, 0, 0);     /* no change, no write */
         }
     }
-    if (r >= 0) { e2q_timers(root); r = img_seal(); }                            /* ext4 checksums, after the last change */
+    if (r >= 0) { e2q_export(root); r = img_seal(); }                            /* ext4 checksums, after the last change */
     img_cur = NULL;
     if (r >= 0 && !again) r = hs(HOP_renameat2, AT_FDCWD, (long) work, AT_FDCWD, (long) stage, 0, 0);
     if (r < 0) { if (!again) host_unlink(work); }                               /* a half-merged image is worth nothing */
@@ -727,6 +804,8 @@ static void e2m_retire(const char *root) {
     if (snprintf(meta, sizeof meta, "%s.del", root) < (int) sizeof meta) host_unlink(meta);
     if (snprintf(meta, sizeof meta, "%s.sown", root) < (int) sizeof meta) host_unlink(meta);
     if (snprintf(meta, sizeof meta, "%s.quota", root) < (int) sizeof meta) host_unlink(meta);
+    if (snprintf(meta, sizeof meta, "%s.marks", root) < (int) sizeof meta) host_unlink(meta);
+    if (snprintf(meta, sizeof meta, "%s.qbase", root) < (int) sizeof meta) host_unlink(meta);
     __sync_lock_release(&e2m_lk);
 }
 /* the directory of the i-th entry of the mount table if it belongs to a mount of ours, else 0 */
@@ -1481,6 +1560,32 @@ static int64_t e2m_holes(const char *path, int64_t pos, int64_t end, int64_t bs)
     }
     host_close((int) f); return sum;
 }
+/* fallocate inside a mount (room already checked): the holes of the range are written with zeros, so that the host file shows them as blocks, as the
+ * image will have them.  1: done here.  Room past the end kept with FALLOC_FL_KEEP_SIZE is left to the host */
+static int e2m_prealloc(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, long *res) {
+    int fd = (int) a0; struct stat st; int64_t off = (int64_t) a2, len = (int64_t) a3;
+    if ((a1 & ~1ULL) || off < 0 || len <= 0 || len > INT64_MAX - off || !e2m_any_rw() || host_fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return 0;
+    long fl = hs(HOP_fcntl, fd, 3 /* F_GETFL */, 0, 0, 0, 0); if (fl < 0 || !(fl & O_ACCMODE)) return 0;
+    char l[64], h[PEMU_HP]; snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
+    long hn = readlink(l, h, sizeof h - 1); if (hn <= 0) return 0;
+    h[hn] = 0; if (!sqm_on(h) || e2m_slot(h) < 0) return 0;
+    long w = host_open(l, O_WRONLY | O_CLOEXEC, 0); if (w < 0) return 0;          /* its own description: no O_APPEND, no shared offset */
+    long r = host_open(l, O_RDONLY | O_CLOEXEC, 0);
+    int64_t end = off + len, stop = (a1 & 1) && end > st.st_size ? st.st_size : end, err = 0;
+    static const uint8_t zero[65536];
+    if (r < 0 || !e2m_holes_known((int) r, &st)) { host_close((int) w); if (r >= 0) host_close((int) r); return 0; }
+    for (int64_t pos = off; !err && pos < stop;) {
+        int64_t hole = pos < st.st_size ? e2m_seek((int) r, pos, 4 /* SEEK_HOLE */) : pos; if (hole < 0 || hole >= stop) break;
+        int64_t data = hole < st.st_size ? e2m_seek((int) r, hole, 3 /* SEEK_DATA */) : -1, to = data < 0 || data > stop ? stop : data;
+        while (!err && hole < to) {
+            long q = extfs_jpwrite((int) w, zero, (size_t) (to - hole < (int64_t) sizeof zero ? to - hole : (int64_t) sizeof zero), (uint64_t) hole);
+            if (q < 0) err = q; else hole += to - hole < (int64_t) sizeof zero ? to - hole : (int64_t) sizeof zero;
+        }
+        pos = to;
+    }
+    host_close((int) w); host_close((int) r);
+    *res = (long) err; return 1;
+}
 static long e2m_full(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
     int fd;
     { long e = e2m_newnode(n, a0, a1, a2); if (e) return e; }
@@ -1528,7 +1633,7 @@ static long e2m_full(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
     if (sparse) need += e2m_holes(h, pos, pos + len < st.st_size ? pos + len : st.st_size, bs);
     if (n == 9 && need > (int64_t) (a1 / (uint64_t) bs) + 1) need = (int64_t) (a1 / (uint64_t) bs) + 1;
     if (need > 0 && fuse_tab->e2nquota) {
-        uint32_t u, g, cu, cg; e2m_owner(h, &u, &g);
+        uint32_t u = 0, g = 0, cu, cg; if (own_get(l, 1, -1, &u, &g) != 0) u = g = 0;
         long e = e2q_charge(h, u, g, e2q_project(h), 7, need * bs, 0, pv_cred(&cu, &cg)); if (e) return e;
     }
     if (need <= 0 || __atomic_sub_fetch(&fuse_tab->e2free[i], need, __ATOMIC_SEQ_CST) >= 0) return 0;
@@ -1538,6 +1643,7 @@ static long e2m_full(uint64_t n, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t
     __atomic_store_n(&fuse_tab->e2free[i], now >= need ? now - need : now, __ATOMIC_SEQ_CST);
     return now < need ? -ENOSPC : 0;
 }
+static int e2q_has(const char *root) { char f[PEMU_HP + 8]; struct stat st; snprintf(f, sizeof f, "%s.quota", root); return host_lstat(f, &st) == 0; }
 static unsigned e2q_options(const char *data) {                              /* bit per quota type whose limits are enforced */
     unsigned o = 0;
     for (const char *p = data; p && *p;) {
@@ -1573,7 +1679,7 @@ static long sqm_ext2(const char *src, const char *tgt, unsigned long flags, cons
         if (fd < 0) r = -errno; else { r = extfs_jpwrite((int) fd, &m, sizeof m, 0); host_close((int) fd); }
     }
     if (r >= 0 && m.osync) __atomic_add_fetch(&fuse_tab->e2nosync, 1, __ATOMIC_SEQ_CST);
-    if (r >= 0) r = sqm_register(gt, dir, "ext2", srcname, (uint32_t) (flags & 14u) | m.ro);
+    if (r >= 0) r = sqm_register(gt, dir, "ext2", srcname, (uint32_t) (flags & 14u) | m.ro | (e2q_options(data) << 4) | (e2q_has(dir) ? 128u : 0));
     if (r < 0) {
         fuse_rmrf(dir); host_unlink(meta);
         log_error("mount: ext2 %s on %s: %s (ext4 needs a clean journal; some features allow read-only only)", srcname, gt, strerror((int) -r));
